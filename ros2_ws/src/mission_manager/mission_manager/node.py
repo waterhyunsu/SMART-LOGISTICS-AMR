@@ -16,6 +16,7 @@ from rclpy.utilities import remove_ros_args
 
 from logistics_msgs.msg import TaskStep
 from logistics_msgs.srv import OptimizeRoute
+from rcl_interfaces.msg import ParameterDescriptor
 from mission_manager.persistence import PersistentMission
 
 
@@ -54,6 +55,10 @@ class MissionManager(Node):
         super().__init__('mission_manager', **kwargs)
         mission_id = self.declare_parameter('mission_id', str(uuid4())).value
         database = self.declare_parameter('database_path', ':memory:').value
+        self.max_payload_bags = self.declare_parameter(
+            'max_payload_bags', 0, ParameterDescriptor(read_only=True)).value
+        if self.max_payload_bags < 0:
+            raise ValueError('max_payload_bags must be nonnegative')
         self.state = PersistentMission(database, mission_id)
         self.timeout = self.declare_parameter('optimizer_timeout_sec', 5.0).value
         if not isfinite(self.timeout) or self.timeout <= 0:
@@ -130,6 +135,10 @@ class MissionManager(Node):
         if not self.state.valid_candidate(result):
             self._reject('rejected', result.failure_reason or 'candidate does not match mission')
             return
+        current = [self.state.current] if self.state.current else []
+        if not self._fits_capacity([*current, *result.ordered_step_ids]):
+            self._reject('rejected', 'candidate exceeds the payload capacity')
+            return
         self._stop_call()
         self.candidate = result
         if self.state.current:
@@ -137,7 +146,15 @@ class MissionManager(Node):
         else:
             self._apply_candidate()
 
+    def _fits_capacity(self, order):
+        return (self.max_payload_bags == 0
+                or self.state.fits_payload_capacity(order, self.max_payload_bags))
+
     def _apply_candidate(self):
+        if not self._fits_capacity(self.candidate.ordered_step_ids):
+            self.candidate = None
+            self._reject('rejected', 'candidate exceeds the payload capacity')
+            return
         accepted = self.state.apply(self.candidate)
         self.candidate = None
         self.plan_status = 'applied' if accepted else 'rejected'
@@ -188,7 +205,13 @@ class MissionManager(Node):
             return None
         if self.candidate is not None:
             self._apply_candidate()
-        if self.state.order:
+        order = self.state.order
+        if order:
+            if not self._fits_capacity(order):
+                if self.plan_status != 'rejected':
+                    self.get_logger().warning('Active plan exceeds the payload capacity')
+                self.plan_status = 'rejected'
+                return None
             self.state.start_next()
         elif self.mission_status == 'returning_home':
             self.state.start_home_return()
