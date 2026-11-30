@@ -62,14 +62,18 @@ function renderMission(a, handoffs) {
       <dt>실행</dt><dd>${a.run_authorized ? badge('run_on') : badge('run_off')}</dd>
       <dt>현재 목표</dt><dd>${esc(a.current_goal ? (a.current_goal.step_id || 'HOME 복귀') : '-')}</dd>
     </dl>` : '<span class="muted">미션 없음</span>';
-  const canRun = (a.steps || []).length > 0 && !a.run_authorized && a.mission_status !== 'completed';
+  const canRun = (a.steps || []).length > 0 && !a.run_authorized
+    && !a.recovery_required && a.mission_status !== 'completed';
   $('#run-btn').disabled = !canRun;
   $('#run-btn').textContent = a.run_authorized ? '미션 실행 중' : '미션 실행 요청';
 
   const box = $('#current-step');
   const goal = a.current_goal;
   const step = goal && goal.step_id ? (a.steps || []).find((x) => x.step_id === goal.step_id) : null;
-  if (step && a.waiting_confirmation) {
+  if (a.recovery_required) {
+    const target = goal ? `<b>${esc(goal.waypoint_id)}</b> · ` : '';
+    box.innerHTML = `<div class="box waiting"><p>${target}복구 확인 중</p></div>`;
+  } else if (step && a.waiting_confirmation) {
     // 도착 → A가 인계 대기로 전환. 이 단계에 대한 E의 최근 발신 기록
     const last = (handoffs || []).find((h) => h.mission_id === a.mission_id && h.step_id === step.step_id);
     const open = last && ['PENDING_SEND', 'UNCONFIRMED', 'RECOVERY_PENDING'].includes(last.status);
