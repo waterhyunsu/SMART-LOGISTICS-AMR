@@ -42,6 +42,30 @@ POST 본문은 `application/json`으로 보낸다. E는 최초 전송 전에 A�
 E의 운영 어댑터와 UI 설정 반영은 E 담당이다. A 계약 시험은 `python3 -m pytest -q src/mission_manager/test/test_web_gateway.py`로 실행한다(빌드한 `ros2_ws`에서 실행).
 
 
+## 공동 웹 시연 순서
+
+위의 공항 SIM 환경과 동일한 ROS 도메인에서 아래 순서로 진행한다. 각 실행 터미널에서 ROS 2 Jazzy 및 워크스페이스 환경을 적용한다.
+
+1. 공항 Gazebo·Nav2를 띄우고 초기 자세를 HOME으로 설정한다. 공항 시뮬레이션 문서의 `verify_airport.py init`으로 시계·센서·TF·Nav2 준비 상태를 확인한다. A와 C가 같은 공항 비용표를 사용하고, D의 Waypoint는 그 비용표를 만든 지도와 일치해야 한다. 재현에 쓰는 13개 지점 비용표는 [PR #24의 원본 기록](https://github.com/waterhyunsu/SMART-LOGISTICS-AMR/blob/9751721d79a9fc3baafb358c8534e79e4a068f6f/experiments/airport_sim/results/measurement_inputs.zip) 안의 `cost_snapshot.json`이다.
+2. C·D와 A 게이트웨이를 실행한다. E 서버가 A의 `/v1/state`를 읽을 수 있는지 E 서버가 실행되는 PC에서 확인한다. 같은 PC 또는 SSH 터널을 쓰는 경우 `curl -fsS http://127.0.0.1:8765/v1/state`로 조회한다. 새 시연은 새 A 미션 DB로 시작한다.
+3. E를 SIM용 어댑터로 띄운 뒤 브라우저에서 S4 수거·G8 전달 주문을 등록한다. 웹에서 계획이 적용되고 아직 출발하지 않은 상태를 확인한 다음 **미션 실행**을 누른다.
+4. S4 도착 후 **적재 확인**, G8 도착 후 **하역 확인**을 한 번씩 누른다. 누르기 전에는 각 지점에서 인계 대기가 유지되어야 한다. 마지막 HOME 도착 후 화면에서 미션 완료를 확인한다.
+5. 결과는 브라우저의 완료 상태, D 로그의 목표 3개 송신·성공 UUID, E의 인계 기록 2건을 함께 대조한다.
+
 ## 2026-11-26 검증 범위
 
 Ubuntu 24.04 ARM64 UTM에서 기존 E FastAPI 앱에 시험용 HTTP 어댑터와 공항 지점 설정을 주입했다. 시험 클라이언트가 웹 페이지에서 사용하는 API로 주문·실행·적재·하역을 요청했다. 실제 A·C·D와 Gazebo Nav2가 S4, G8, HOME 목표 각각을 한 번씩 송신·완료했다. S4와 G8에서는 각 2초간 인계 대기를 확인했고, 같은 이벤트 재전송 후에도 A 파일 DB의 수락 기록은 2건이었다. 마지막 상태는 `completed`였다. 연주님이 운영 중인 웹 서버 배포와 사람이 브라우저 버튼으로 누르는 시연은 후속 연동 범위다.
+
+## 2026-11-30 재검증
+
+PR #25의 코드 커밋 `e5cd612`에서 Jazzy 패키지 5개를 빌드했다. `colcon test-result --verbose --all`은 138건, 오류·실패·건너뜀 0건이었다. 웹 회귀 테스트는 43건이 통과했다. UTM의 시스템에는 `python3-aiohttp`가 설치되어 있지 않아 검증 시 격리된 Python 환경의 aiohttp를 사용했다.
+
+별도의 UTM 공항 Gazebo·Nav2 세션에서 A 게이트웨이에 HTTP 요청을 보내 단일 주문을 확인했다. 실행 승인 전 출발 대기, S4·G8에서 각 2초 인계 대기, 같은 이벤트의 결과 재사용, HOME 도착 후 `completed`를 확인했다. D의 송신과 성공 UUID는 목표별로 일치했고 SQLite에 확정된 인계 기록은 2건이었다.
+
+| 목표 | 송신·성공 UUID |
+| --- | --- |
+| S4 | `c5925c84ea314b93bb391b902d80dba6` |
+| G8 | `0301366bd6484f88b2d7636c7b3d59dc` |
+| HOME | `601aa3cd9b984c9a83b91c550d6ea91a` |
+
+공동 시연은 E의 SIM 어댑터가 연결된 브라우저에서 위 절차로 확인한다.
