@@ -5,6 +5,7 @@ from dataclasses import asdict
 import os
 import sqlite3
 import sys
+from time import monotonic
 
 from aiohttp import web
 import rclpy
@@ -18,6 +19,9 @@ from mission_manager.persistence import RecoveryPending
 from route_optimizer.cost_snapshot import load_snapshot
 
 
+RECOVERY_LOOKUP_INTERVAL_SEC = 1.0
+
+
 class InputConflict(ValueError):
     """The client supplied a stale identity or changed a registered job."""
 
@@ -29,6 +33,7 @@ class WebMission:
         self.revision = revision
         self.waypoints = waypoints
         self.authorized = False
+        self.next_recovery_lookup = 0.0
         if 'HOME' not in waypoints or manager.state.cost_revision not in (None, revision):
             raise ValueError('cost snapshot must contain HOME and match the stored mission')
 
@@ -80,10 +85,18 @@ class WebMission:
         return {'outcome': 'rejected' if reason else 'accepted', 'reason': reason}
 
     def advance(self):
+        state = self.manager.state
+        if state.recovery_required:
+            self.authorized = False
+            now = monotonic()
+            if (state.nav_goal_id and now >= self.next_recovery_lookup
+                    and self.navigation.lookup_client.service_is_ready()):
+                self.next_recovery_lookup = now + RECOVERY_LOOKUP_INTERVAL_SEC
+                self.navigation.lookup()
+            return
         if not self.authorized:
             return
-        state = self.manager.state
-        if state.recovery_required or self.manager.mission_status == 'completed':
+        if self.manager.mission_status == 'completed':
             self.authorized = False
             return
         if state.waiting or state.nav_goal_id or not self.ready():

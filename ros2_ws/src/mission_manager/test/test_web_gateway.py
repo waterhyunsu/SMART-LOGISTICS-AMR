@@ -119,3 +119,38 @@ def test_restart_recovers_ack_and_holds_new_operator_requests(tmp_path):
                 assert node.state.completed == {step} and node.current_goal() == next_goal
 
         asyncio.run(retry())
+
+
+def test_gateway_checks_bound_goal_during_recovery_without_authorizing_run(monkeypatch):
+    from mission_manager import web_gateway
+
+    clock = [10.0]
+    monkeypatch.setattr(web_gateway, 'monotonic', lambda: clock[0])
+    state = SimpleNamespace(recovery_required=True, nav_goal_id='stored-uuid',
+                            waiting=True, cost_revision='r1')
+    manager = SimpleNamespace(state=state, mission_status='recovery_required')
+    service = SimpleNamespace(service_is_ready=lambda: False)
+    checks = []
+    navigation = SimpleNamespace(lookup_client=service, lookup=lambda: checks.append(state.nav_goal_id))
+    bridge = web_gateway.WebMission(manager, navigation, 'r1', {'HOME', 'G8'})
+    bridge.authorized = True
+
+    bridge.advance()
+    assert checks == [] and not bridge.authorized
+
+    service.service_is_ready = lambda: True
+    bridge.advance()
+    bridge.advance()
+    assert checks == ['stored-uuid']
+
+    # An inconclusive observation leaves recovery required.
+    clock[0] += web_gateway.RECOVERY_LOOKUP_INTERVAL_SEC
+    bridge.advance()
+    assert checks == ['stored-uuid', 'stored-uuid'] and not bridge.authorized
+
+    # D later confirms arrival. The operator must authorize execution again.
+    state.recovery_required = False
+    manager.mission_status = 'active'
+    clock[0] += web_gateway.RECOVERY_LOOKUP_INTERVAL_SEC
+    bridge.advance()
+    assert len(checks) == 2 and not bridge.authorized
