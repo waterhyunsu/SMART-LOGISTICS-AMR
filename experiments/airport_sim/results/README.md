@@ -30,4 +30,17 @@ FIFO는 11,970개, 최적화는 8,095개의 샘플을 기록했다. 가장 긴 �
 
 이 결과의 적용 범위는 이 지도와 다섯 주문이다. 공차 감소율의 반복 재현성, 승객·실제 가방을 포함한 하중의 영향, 웹에서 사람이 직접 인계하는 과정과 강의실 실차 주행은 별도 검증 대상이다.
 
+### 저장된 원본으로 거리 다시 계산하기
+
+빌드한 ROS2 워크스페이스의 `ros2_ws/install/setup.bash`를 적용하고 저장소 루트에서 실행한다. 두 명령으로 보관한 비용표, 약 30 Hz 궤적, D의 목표 송신·성공 기록에서 표의 수치를 다시 계산하고 대조한다.
+
+```bash
+evidence="$(mktemp -d)"
+unzip -q experiments/airport_sim/results/measurement_inputs.zip -d "$evidence"
+python3 experiments/airport_sim/report_runs.py "$evidence" > "$evidence/comparison.json"
+diff -u experiments/airport_sim/results/comparison.json "$evidence/comparison.json"
+```
+
+2026-11-30에 위 절차로 재계산한 결과가 보관된 `comparison.json`과 일치했다. 공항 테스트 5건과 생성된 SDF 검사도 통과했다.
+
 [구간별 거리와 목표 ID](legs.csv) · [검증 결과 JSON](comparison.json) · [실행 방법](../README.md) · [재계산용 계측 원본](measurement_inputs.zip)
