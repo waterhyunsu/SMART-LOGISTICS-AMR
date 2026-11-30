@@ -11,7 +11,7 @@ git pull --ff-only origin main
 git switch -c feat/c-route-optimizer
 ```
 
-이미 원격에 담당 브랜치가 있다면 `git fetch origin` 후 `git switch --track origin/브랜치명`으로 받는다. 로컬 브랜치가 이미 있다면 `git switch 브랜치명`으로 이어간다. 예를 들어 B가 처음 클론했다면 `git switch --track origin/feat/b-path-planner`로 기존 실험 작업을 받는다.
+진행 중인 PR에 해당하는 원격 브랜치가 있다면 `git fetch origin` 후 `git switch --track origin/브랜치명`으로 받는다. 로컬 브랜치가 이미 있다면 `git switch 브랜치명`으로 이어간다. 병합을 마친 실험은 최신 `main`에서 확인한다.
 
 공항 SIM은 13개 지점의 다중 주문을, 강의실 REAL은 5개 지점의 실차·인계를 검증한다. 모두 [MOVEIT 공항 시나리오와 기준점](../MOVEIT_AIRPORT.md)을 읽고 담당 가이드를 적용한다.
 
