@@ -15,7 +15,7 @@ ROS2 Jazzy·Nav2 기반 TurtleBot3 Waffle Pi를 활용한 5인 졸업 프로젝�
 - **아키텍처:** v1.0 승인
 - **현재 단계:** Phase 1 — 팀원별 담당 기능 개발
 
-> TurtleBot3의 Raspberry Pi 4에 Ubuntu 24.04 ARM64와 ROS2 Jazzy를 설치하고 OpenCR·LDS-02 연결 및 센서 수신을 확인했다. 바퀴 구동과 다른 PC와의 DDS 통신은 검증 대기다. [실차 환경·Bringup 기록](docs/TURTLEBOT3_BRINGUP.md)
+> TurtleBot3의 Raspberry Pi 4에 Ubuntu 24.04 ARM64와 ROS2 Jazzy를 설치하고 OpenCR·LDS-02 연결 및 센서 수신을 확인했다. 이후 D 담당이 공용 PC에서 센서·TF 수신과 Cartographer 확인용 지도 저장을 확인했다. 강의실 정식 지도와 실차 자율주행 검증은 예정되어 있다. [실차 환경·Bringup 기록](docs/TURTLEBOT3_BRINGUP.md)
 
 ## 처음 개발을 시작한다면
 
