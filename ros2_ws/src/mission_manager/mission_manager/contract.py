@@ -88,6 +88,25 @@ class MissionState:
         self.latest_request_id = request.request_id
         return request
 
+    def fits_payload_capacity(self, order, limit):
+        """Check a route from the last confirmed handoff, including any current step."""
+        picked = {self.steps[key].job_id for key in self.completed
+                  if self.steps[key].kind == TaskStep.PICKUP}
+        delivered = {self.steps[key].job_id for key in self.completed
+                     if self.steps[key].kind == TaskStep.DROPOFF}
+        onboard = picked - delivered
+        if len(onboard) > limit:
+            return False
+        for key in order:
+            step = self.steps[key]
+            if step.kind == TaskStep.PICKUP:
+                onboard.add(step.job_id)
+                if len(onboard) > limit:
+                    return False
+            else:
+                onboard.discard(step.job_id)
+        return True
+
     def valid_candidate(self, result):
         """Validate the suffix that starts after the protected current step."""
         if (not result.success or result.mission_id != self.mission_id
