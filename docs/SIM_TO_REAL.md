@@ -103,6 +103,8 @@ MOCK의 성공은 실제 주행 가능성을 의미하지 않는다.
 
 ### 3.2. SIM
 
+기존 TurtleBot3 샌드박스는 통합 회귀 기준으로 사용한다. 별도 가상 공항에서는 HOME·S1~S4·G1~G8을 대상으로 비용표와 복수 주문을 검증한다. 공항 SIM에서 수집한 경로와 좌표는 강의실 실차용으로 전용하지 않는다. [공항 시연 계획](MOVEIT_AIRPORT.md#두-시연-환경)
+
 **목적:** Gazebo Harmonic 및 ROS2 Jazzy·Nav2를 이용한 주행·통합 검증
 
 검증 대상:
@@ -114,7 +116,7 @@ MOCK의 성공은 실제 주행 가능성을 의미하지 않는다.
 - 다중 지점 미션
 - 알고리즘 비교
 
-시뮬레이션 실행 시 ROS 시간과 통신 영역을 실제 로봇 환경과 혼동하지 않도록 설정한다. 초기 UTM ARM64 환경에서는 Gazebo Harmonic 기본 월드와 RViz2 GUI 실행만 확인했으며, 가상 TurtleBot3·Nav2 통합 주행은 미검증 상태다. 비가속 llvmpipe 렌더링에서 동작했지만 GPU 가속 VirGL 환경은 불안정했다.
+시뮬레이션 실행 시 ROS 시간과 통신 영역을 실제 로봇 환경과 혼동하지 않도록 설정한다. UTM ARM64에서는 공항 지도에서 TurtleBot3·Nav2로 5건 주행과 HOME 복귀를 확인했다. 웹 연동은 시험용 어댑터로 단일 주문까지 확인했다. [공항 SIM PR #24](https://github.com/waterhyunsu/SMART-LOGISTICS-AMR/pull/24) · [웹 연동 PR #25](https://github.com/waterhyunsu/SMART-LOGISTICS-AMR/pull/25)
 
 ### 3.3. REAL
 
@@ -359,7 +361,7 @@ Gate 통과 여부는 실제 시험 기록으로 판단한다.
 - 안전 정지 수단 확인
 - 장비 준비 절차 문서화
 
-2026-11-19에 로봇 내부에서 Jazzy Bringup, OpenCR·LDS-02 연결과 `/scan`·`/odom` 수신을 확인했다. Gate 0 전체 판정에는 필수 TF, 개발 PC↔로봇 DDS 및 안전 정지 확인이 남아 있다. [실차 환경·Bringup 기록](TURTLEBOT3_BRINGUP.md)
+2026-11-19에 로봇 내부에서 Jazzy Bringup, OpenCR·LDS-02 연결과 `/scan`·`/odom` 수신을 확인했다. 이후 D 담당이 공용 PC에서 개발 PC↔로봇 DDS로 `/scan`, `/odom`, `/tf`, `/tf_static` 수신과 확인용 지도 저장을 확인했다. Gate 0 전체 판정에는 필수 TF 연결과 장비·안전 정지 확인이 남아 있다. [실차 환경·Bringup 기록](TURTLEBOT3_BRINGUP.md)
 
 ### Gate 1 — 기본 저속 구동
 
@@ -406,7 +408,7 @@ Gate 통과 여부는 실제 시험 기록으로 판단한다.
 
 목표:
 
-- HOME 및 작업 지점 A~D 방문
+- 강의실 HOME·S1·S2·G1·G2 방문
 - 복수 목표의 순차 실행
 - 마지막 HOME 복귀
 
@@ -627,7 +629,8 @@ TF, 위치 추정, Lifecycle, Controller 및 구동 경로까지 확인한 후 �
 
 - [x] Raspberry Pi 4 ARM64에서 Ubuntu 24.04 / ROS2 Jazzy 실행
 - [x] OpenCR 펌웨어 업로드 및 LDS-02 기본 수신
-- [ ] 개발 PC↔로봇 DDS 통신 및 공용 ROS_DOMAIN_ID
+- [x] 공용 PC↔로봇 DDS에서 센서·오도메트리·TF 토픽 수신 (도메인 3, D 담당 보고)
+- [x] Cartographer 확인용 지도 작성·저장 (D 담당 보고)
 - [x] LDS-02와 드라이버 `ld08_driver` 확인
 - [ ] 센서 드라이버의 설치 버전 기록
 - [ ] 필수 Topic 및 TF Frame
@@ -637,7 +640,7 @@ TF, 위치 추정, Lifecycle, Controller 및 구동 경로까지 확인한 후 �
 - [ ] 실차 최대 속도 및 안전 제한
 - [ ] E-Stop 작동과 복구 절차
 - [ ] 통신 단절 시 실제 정지 동작
-- [ ] 지도 및 HOME·A~D 목표 Pose
+- [ ] 공식 강의실 지도 및 HOME·S1·S2·G1·G2 목표 Pose
 - [ ] DWB·RPP 실제 구동 가능 여부
 - [ ] 최종 계획 경로 비용표 유효성
 

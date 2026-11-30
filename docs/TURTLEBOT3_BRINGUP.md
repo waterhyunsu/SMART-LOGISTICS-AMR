@@ -40,7 +40,27 @@ ros2 topic type /cmd_vel
 - **D의 실차 연동 기준**은 관측된 `/cmd_vel` 타입인 `geometry_msgs/msg/TwistStamped`다. 연결 전 Nav2 출력 타입과 현재 로봇 구독 타입을 대조한다. [ROBOTIS Jazzy 속도 메시지 안내](https://emanual.robotis.com/docs/en/platform/turtlebot3/bringup/)
 - A↔D의 별도 프로세스 MOCK은 기존 통합 순서대로 진행한다. 실차 검증에 앞서 C·D가 개발 PC와 로봇 사이의 DDS, TF, 안전 정지 수단을 확인한다. [A↔D 인수인계](INTEGRATION_A_D_HANDOFF.md) · [실차 검증 기준](SIM_TO_REAL.md)
 
-**미검증**은 바퀴 구동 및 속도 명령, SLAM·지도, Nav2 주행·장애물 회피, 물류 미션, 재부팅 후 자동 Bringup, 다른 PC와의 DDS 통신이다. 따라서 실차 Gate 0 전체 통과 판정은 보류한다.
+**후속 검증**은 필수 TF 연결과 안전 정지, 강의실 정식 지도, Nav2 단일 목표 주행 및 물류 미션이다. 실차 Gate 0 전체 판정은 현장 검증 후 기록한다.
+
+## 공용 PC 수신과 확인용 지도
+
+D 담당이 공용 PC에서 `ROS_DOMAIN_ID=3`으로 LDS-02의 `/scan`을 약 9.7 Hz로 받았다(`base_scan`). `/odom`, `/tf`, `/tf_static`도 수신했다. 메시지 수신과 필수 TF 연결 검증은 별도 항목이다.
+
+당시 SLAM Toolbox에서는 스캔당 점 개수가 233개와 234개로 바뀌면서 스캔이 폐기되어 지도가 생성되지 않았다. 동일한 장비에서 Cartographer로 전환한 뒤 확인용 지도 생성과 `~/maps/lidar_check` 저장을 확인했다. 강의실 정식 지도는 현장 배치 후 별도로 생성한다.
+
+공용 PC에서 Jazzy와 TurtleBot3 패키지 환경을 적용한 후 실행한다. 로봇 쪽은 앞 절의 Bringup 환경에 `ROS_DOMAIN_ID=3`을 추가한다.
+
+```bash
+export ROS_DOMAIN_ID=3 TURTLEBOT3_MODEL=waffle_pi
+ros2 launch turtlebot3_cartographer cartographer.launch.py use_sim_time:=False
+```
+
+같은 환경을 적용한 별도 터미널에서 정식 지도용 경로에 저장한다.
+
+```bash
+mkdir -p ~/maps
+ros2 run nav2_map_server map_saver_cli -f ~/maps/classroom --ros-args -p save_map_timeout:=10.0
+```
 
 ## 설정 중 해결한 문제
 

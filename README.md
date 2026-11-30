@@ -1,6 +1,8 @@
-# SMART-LOGISTICS AMR
+# MOVEIT · SMART-LOGISTICS-AMR
 
-**실주행 데이터 기반 다중 물류 작업 최적화 및 동적 미션 관리 시스템**
+**교통약자 이동지원을 위한 지능형 수하물 운반 로봇 시스템**
+
+사람은 사람을 지원하고, 로봇은 짐을 운반한다.
 
 ROS2 Jazzy·Nav2 기반 TurtleBot3 Waffle Pi를 활용한 5인 졸업 프로젝트.
 
@@ -9,11 +11,11 @@ ROS2 Jazzy·Nav2 기반 TurtleBot3 Waffle Pi를 활용한 5인 졸업 프로젝�
 - **시뮬레이션:** Gazebo Harmonic (Gazebo Sim 8)
 - **개발 플랫폼:** macOS Apple Silicon + UTM Ubuntu ARM64 가상머신
 - **실차 환경:** TurtleBot3 Waffle Pi 1대, 기존 교육 강의실
-- **기획 기준:** 2026-11-17 최종 기획 제안서
+- **기획 기준:** [MOVEIT 공항 기획](docs/MOVEIT_AIRPORT.md) 및 2026-11-17 기술 제안서
 - **아키텍처:** v1.0 승인
 - **현재 단계:** Phase 1 — 팀원별 담당 기능 개발
 
-> TurtleBot3의 Raspberry Pi 4에 Ubuntu 24.04 ARM64와 ROS2 Jazzy를 설치하고 OpenCR·LDS-02 연결 및 센서 수신을 확인했다. 바퀴 구동과 다른 PC와의 DDS 통신은 검증 대기다. [실차 환경·Bringup 기록](docs/TURTLEBOT3_BRINGUP.md)
+> TurtleBot3의 Raspberry Pi 4에 Ubuntu 24.04 ARM64와 ROS2 Jazzy를 설치하고 OpenCR·LDS-02 연결 및 센서 수신을 확인했다. 이후 D 담당이 공용 PC에서 센서·TF 수신과 Cartographer 확인용 지도 저장을 확인했다. 강의실 정식 지도와 실차 자율주행 검증은 예정되어 있다. [실차 환경·Bringup 기록](docs/TURTLEBOT3_BRINGUP.md)
 
 ## 처음 개발을 시작한다면
 
@@ -28,7 +30,9 @@ cd SMART-LOGISTICS-AMR
 
 ## 1. 프로젝트 목표
 
-복수의 물류 작업을 등록하고 수거·전달 선후 관계와 Nav2 계획 경로 비용을 기반으로 방문 순서를 최적화한다.
+이동지원 직원은 승객 지원을 맡고, 공유 로봇 한 대가 접수 거점에서 탑승구 역할 지점까지 소형 수하물을 운반하는 프로토타입이다. 수거·전달 선후 관계와 Nav2 계획 경로 비용을 바탕으로 여러 요청의 방문 순서를 계산하고 공차 구간을 비교한다.
+
+가상 공항 SIM은 HOME 1곳, 수거 4곳, 전달 8곳으로 순서와 재계획을 검증한다. 강의실 REAL은 HOME·수거 2곳·전달 2곳에서 실제 로봇과 사람의 인계를 검증한다. 기존 샌드박스는 통합 기준으로 사용한다. [사용자 시나리오·구현 근거](docs/MOVEIT_AIRPORT.md)
 
 로봇은 계산된 순서에 따라 작업 지점을 방문하며, 작업자가 물품 인계를 확인하면 다음 작업을 수행한다.
 
@@ -112,13 +116,13 @@ ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST python3 -m pytest -q src/mission_manager
 
 테스트는 메모리 내 상태 검증, 파일 SQLite 복구, 테스트용 OptimizeRoute 서버와의 ROS2 DDS 왕복, D·E 대역을 사용하는 미션 시나리오를 포함한다. 공통 테스트에는 실제 Nav2 서버, 지도, Gazebo, 로봇이 필요 없다.
 
-| 담당 | 개발 시작 위치 | 첫 연동 지점 |
+| 담당 | 개발 위치 | 현재 기준과 다음 확인 |
 |---|---|---|
-| A | `mission_manager`, `logistics_msgs` | 독립 MOCK 구현 완료. D 연동 계약 검토 대기 |
-| B | `experiments/path_planner/` | 작업 중인 원격 `feat/b-path-planner`를 추적해 비교 실험을 이어간다 |
-| C | `route_optimizer`, `amr_bringup` | 최적화는 OptimizeRoute 서비스로 입출력을 맞추고, Bringup은 별도로 센서·TF 점검 |
-| D | `amr_navigation` | 지도 없는 별도 프로세스 MOCK부터 준비. [A↔D 인수인계](docs/INTEGRATION_A_D_HANDOFF.md) |
-| E | `web_control/` | 작업 등록·인계 요청과 A가 제공할 상태를 기준으로 웹·DB 개발 |
+| A | `mission_manager`, `logistics_msgs` | C·D와 공항 SIM 미션을 검증했다. E와 웹에서 단일 주문을 공동 확인한다. |
+| B | `experiments/path_planner/` | NavFn Dijkstra를 통합 기준으로 사용한다. 정식 강의실 지도에서 비교 조건을 재확인한다. |
+| C | `route_optimizer`, `amr_bringup` | 공항 비용표와 OptimizeRoute를 SIM에서 사용했다. 강의실 좌표가 정해지면 비용표를 다시 만든다. |
+| D | `amr_navigation` | Nav2 목표 송신·도착·복구를 SIM에서 검증했다. 현장 배치 후 정식 지도와 단일 목표를 확인한다. |
+| E | `web_control/` | 웹 주문·인계는 MOCK 검증을 마쳤다. 배포용 어댑터 연결과 브라우저 검증이 남았다. |
 
 개별 패키지와 의존 패키지를 빌드할 때는 워크스페이스에서 `colcon build --symlink-install --packages-up-to mission_manager`의 마지막 인자를 해당 패키지명으로 바꾼다. 공통 타입 변경 후에는 전체 빌드와 테스트를 수행한다. 필드 의미와 승인 범위는 [인터페이스 문서](docs/INTERFACES.md)를 따른다.
 
@@ -249,7 +253,8 @@ LIBGL_ALWAYS_SOFTWARE=1 rviz2
 | 문서 | 목적 |
 |---|---|
 | `AGENTS.md` | Codex 공통 규칙 및 개발 원칙 |
-| `docs/reference/ORIGINAL_PROPOSAL.md` | 최종 기획 제안서 — 최상위 요구사항 |
+| [MOVEIT 공항 기획](docs/MOVEIT_AIRPORT.md) | 승인된 서비스 목적·시연 조건·실행 결과 (ADR-016) |
+| `docs/reference/ORIGINAL_PROPOSAL.md` | 기술 목표·역할·일정의 기준이 되는 초기 제안서 |
 | `docs/PRD.md` | 기능 요구사항 및 Priority P0/Priority P1/Priority P2 우선순위 |
 | `docs/ARCHITECTURE.md` | 승인된 시스템 아키텍처 v1.0 |
 | `docs/INTERFACES.md` | 공통 데이터·통신 계약 |
@@ -303,10 +308,11 @@ DWB·RPP 비교, 고급 예외 처리, 실험 분석 고도화, 필요 시 ArUco
 | 패키지 빌드 | colcon 빌드 및 노드 실행 | 확인 |
 | 시뮬레이터 | Gazebo 기본 월드 실행 | 확인 |
 | 시각화 | RViz 기본 실행 | 확인 |
-| 실차 기본 Bringup | Raspberry Pi 4·OpenCR·LDS-02, `/scan`·`/odom` 수신 | 로봇 내부에서 확인. [환경·토픽 기록](docs/TURTLEBOT3_BRINGUP.md) |
+| 실차 기본 Bringup | Raspberry Pi 4·OpenCR·LDS-02, `/scan`·`/odom` 수신 | 로봇 내부와 공용 PC에서 수신. [환경·토픽 기록](docs/TURTLEBOT3_BRINGUP.md) |
 | 실차 Nav2 | AMCL·목표 주행 | 미검증 |
-| A 미션 실행 | 주문·재계획·인계·HOME 완료 및 복구 | MOCK 검증 완료([PR #8](https://github.com/waterhyunsu/SMART-LOGISTICS-AMR/pull/8)) |
-| 실제 모듈 통합 | A↔C 실제 서버, A↔D 전송·복구, A↔E 웹 인계 | 통합 대기 |
+| A·C·D 미션 실행 | 새 주문 추가, 수거·전달 인계, HOME 복귀 | 공항 Gazebo에서 5건 완료. 인계 이벤트는 A에 시험 입력했다. [주행 기록 #24](https://github.com/waterhyunsu/SMART-LOGISTICS-AMR/pull/24) |
+| A↔D 복구 | 주행 중 D 재시작 | 기존 목표 식별자 유지와 추가 송신 보류를 SIM에서 확인했다. [복구 기록 #19](https://github.com/waterhyunsu/SMART-LOGISTICS-AMR/pull/19) |
+| A↔E 웹 인계 | S4 수거·G8 전달·HOME 복귀 | 시험용 어댑터로 단일 주문을 확인했다. 운영 웹의 공동 브라우저 시연은 대기 중이다. [연동 시험 #25](https://github.com/waterhyunsu/SMART-LOGISTICS-AMR/pull/25) |
 
 Gazebo·RViz 기본 동작은 초기 UTM 환경에서 확인했다. 새 강의실 지도·Waypoint Pose와 실제 물류 주행 검증은 별도 단계에서 다룬다.
 
