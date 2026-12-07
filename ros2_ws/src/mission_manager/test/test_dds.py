@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 from rclpy.context import Context
 from rclpy.executors import SingleThreadedExecutor
+from rclpy.parameter import Parameter
 
 from logistics_msgs.msg import TaskStep
 from mission_manager.node import MissionManager
@@ -21,11 +22,13 @@ def until(condition, *executors):
 
 
 @pytest.fixture
-def endpoints():
+def endpoints(request):
     context = Context()
     context.init(args=[])
     namespace = '/test_' + uuid4().hex
-    manager = MissionManager(context=context, namespace=namespace)
+    manager = MissionManager(
+        context=context, namespace=namespace,
+        parameter_overrides=[Parameter('max_payload_bags', value=getattr(request, 'param', 0))])
     server = MockOptimizer(context=context, namespace=namespace)
     client_exec = SingleThreadedExecutor(context=context)
     server_exec = SingleThreadedExecutor(context=context)
@@ -147,3 +150,48 @@ def test_timeout_preserves_running_mission(endpoints):
     assert not m.state.completed
     assert m.handoff('done', m.state.mission_id, 'one-p') == 'accepted'
     assert m.state.start_next() == 'one-d'
+
+
+@pytest.mark.parametrize('endpoints', [1], indirect=True)
+def test_capacity_rejects_initial_overfill(endpoints):
+    manager, server, client, remote = endpoints
+    server.overrides = {'ordered_step_ids': ['one-p', 'two-p', 'one-d', 'two-d']}
+    manager.register_jobs(job('one') + job('two'), 'HOME', 'r1')
+    until(lambda: manager.plan_status in ('applied', 'rejected'), client, remote)
+    assert manager.plan_status == 'rejected' and manager.state.active_version == 0
+    assert manager.claim_next_goal() is None
+
+
+@pytest.mark.parametrize('endpoints', [1], indirect=True)
+def test_capacity_counts_protected_pickup_before_replan(endpoints):
+    manager, server, client, remote = endpoints
+    manager.register_jobs(job('one'), 'HOME', 'r1')
+    until(lambda: manager.plan_status == 'applied', client, remote)
+    goal = manager.claim_next_goal()
+    server.overrides = {'ordered_step_ids': ['two-p', 'one-d', 'two-d']}
+    manager.register_jobs(job('two'), 'A', 'r1')
+    until(lambda: manager.plan_status in ('deferred', 'rejected'), client, remote)
+    assert manager.plan_status == 'rejected' and manager.candidate is None
+    assert manager.current_goal() == goal and manager.state.active_version == 1
+
+    server.overrides = {'ordered_step_ids': ['one-d', 'two-p', 'two-d']}
+    manager.request_plan('A', 'r1')
+    until(lambda: manager.plan_status == 'deferred', client, remote)
+    assert manager.arrive('one-p')
+    assert manager.handoff('loaded', manager.state.mission_id, 'one-p') == 'accepted'
+    assert manager.state.active_version == 2
+    assert manager.claim_next_goal().step_id == 'one-d'
+
+
+@pytest.mark.parametrize('endpoints', [1], indirect=True)
+def test_capacity_blocks_previously_approved_unsafe_plan_at_claim(endpoints):
+    manager, _, _, _ = endpoints
+    from test_contract import mock_optimizer
+
+    manager.state.add_steps(job('one') + job('two'))
+    request = manager.state.request('HOME', 'r1')
+    response = mock_optimizer(request)
+    response.ordered_step_ids = ['one-p', 'two-p', 'one-d', 'two-d']
+    assert manager.state.apply(response)
+    assert manager.claim_next_goal() is None
+    assert manager.state.current is None and manager.state.active_version == 1
