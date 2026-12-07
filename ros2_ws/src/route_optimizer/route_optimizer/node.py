@@ -3,14 +3,66 @@
 from functools import partial
 
 import rclpy
+from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 
+from logistics_msgs.msg import TaskStep
 from logistics_msgs.srv import OptimizeRoute
 
 from route_optimizer.cost_snapshot import load_snapshot
 from route_optimizer.mock_costs import COST, COST_REVISION, WAYPOINTS
 from route_optimizer.planner import RouteUnavailable, find_best_order
+
+
+def make_capacity_check(pending_steps, satisfied, limit):
+    """Build a candidate check starting just after the current handoff."""
+    steps = {step.step_id: step for step in pending_steps}
+    pickups = {
+        step.job_id: step.step_id
+        for step in pending_steps
+        if step.kind == TaskStep.PICKUP
+    }
+    onboard = set()
+
+    for step in pending_steps:
+        if step.kind == TaskStep.PICKUP:
+            continue
+        if step.kind != TaskStep.DROPOFF:
+            raise RouteUnavailable(f"Invalid task kind: {step.step_id}")
+
+        pickup_id = pickups.get(step.job_id)
+        if pickup_id is not None:
+            if pickup_id not in step.prerequisite_ids:
+                raise RouteUnavailable(
+                    f"Missing pickup prerequisite: {step.step_id}"
+                )
+        elif satisfied.intersection(step.prerequisite_ids):
+            onboard.add(step.job_id)
+        else:
+            raise RouteUnavailable(f"Cannot confirm pickup for job: {step.job_id}")
+
+    def fits(order):
+        loaded = onboard.copy()
+        if len(loaded) > limit:
+            return False
+
+        for step_id in order:
+            step = steps[step_id]
+            job = step.job_id
+
+            if step.kind == TaskStep.PICKUP:
+                if job in loaded or len(loaded) >= limit:
+                    return False
+                loaded.add(job)
+            else:
+                if job not in loaded:
+                    return False
+                loaded.remove(job)
+
+        return not loaded
+
+    return fits
 
 
 def optimize_route(
@@ -20,6 +72,7 @@ def optimize_route(
     costs=COST,
     cost_revision=COST_REVISION,
     waypoint_ids=WAYPOINTS,
+    max_payload_bags=0,
 ):
     response.request_id = request.request_id
     response.mission_id = request.mission_id
@@ -56,13 +109,21 @@ def optimize_route(
     prerequisites = {
         step.step_id: step.prerequisite_ids for step in request.pending_steps
     }
+
     try:
+        order_allowed = None
+        if max_payload_bags:
+            order_allowed = make_capacity_check(
+                request.pending_steps, satisfied, max_payload_bags
+            )
+
         order, distance = find_best_order(
             waypoints,
             prerequisites,
             costs,
             request.start_waypoint_id,
             satisfied=satisfied,
+            order_allowed=order_allowed,
         )
     except RouteUnavailable as error:
         response.failure_reason = str(error)
@@ -77,16 +138,26 @@ def optimize_route(
 class RouteOptimizer(Node):
     def __init__(self):
         super().__init__("route_optimizer")
+
         path = self.declare_parameter("cost_snapshot_path", "").value
         revision, waypoint_ids, costs = (
             load_snapshot(path) if path else (COST_REVISION, WAYPOINTS, COST)
         )
+
+        max_payload_bags = self.declare_parameter(
+            "max_payload_bags",
+            0,
+            ParameterDescriptor(read_only=True),
+        ).value
+        if max_payload_bags < 0:
+            raise ValueError("max_payload_bags must be nonnegative")
 
         callback = partial(
             optimize_route,
             costs=costs,
             cost_revision=revision,
             waypoint_ids=waypoint_ids,
+            max_payload_bags=max_payload_bags,
         )
         self.service = self.create_service(OptimizeRoute, "optimize_route", callback)
         self.get_logger().info(f"Using cost revision: {revision}")
