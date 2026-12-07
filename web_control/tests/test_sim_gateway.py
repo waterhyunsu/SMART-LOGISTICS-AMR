@@ -7,12 +7,16 @@ FakeGateway 는 A `mission_web_gateway` 의 HTTP 규칙만 흉내 낸다 (web_ga
   - 복구 중 새 요청은 409 recovery_pending, 저장 예외는 503 unconfirmed
 실제 A·C·D와의 확인은 PR #25 병합 전 공동 확인 항목으로 따로 한다.
 """
+import asyncio
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from app.db import Database
 from app.http_mission import HttpMissionClient
 from app.main import BASE_DIR, create_app, waypoint_config
+from app.requests_service import RequestService
 
 AIRPORT = BASE_DIR.parent / "experiments" / "airport_sim" / "assets" / "waypoints.yaml"   # 공용 원본
 
@@ -257,6 +261,57 @@ def test_resend_uses_stored_mission_id_not_a_new_one(sim, gw):
     rec = sim.post(f"/api/job-requests/{rec['request_id']}/retry").json()
     assert posts(gw, "/v1/jobs")[-1]["mission_id"] == first
     assert rec["status"] == "CONFLICT"        # A가 409 conflict → E가 추측해 새 미션에 넣지 않음
+
+
+@pytest.mark.parametrize("first_unconfirmed", [False, True], ids=["final", "unconfirmed"])
+def test_concurrent_job_retry_cannot_change_mission(db_path, gw, first_unconfirmed):
+    async def scenario():
+        original_mission = gw.mission_id
+        first_lookup = asyncio.Event()
+        retry_lookup = asyncio.Event()
+        release_first = asyncio.Event()
+        release_retry = asyncio.Event()
+
+        async def handle(request):
+            response = gw.handle(request)
+            if request.url.path == "/v1/state":
+                if response.json()["mission_id"] == original_mission:
+                    first_lookup.set()
+                    await release_first.wait()
+                else:
+                    retry_lookup.set()
+                    await release_retry.wait()
+            return response
+
+        db = Database(db_path)
+        client = HttpMissionClient("http://a-gateway", transport=httpx.MockTransport(handle))
+        try:
+            service = RequestService(db, client)
+            async with asyncio.TaskGroup() as tasks:
+                initial = tasks.create_task(service.request_job("S4", "G8"))
+                await first_lookup.wait()
+                request_id = service.list_job_requests(1)[0]["request_id"]
+                gw.mission_id = "MISSION-SIM-2"
+                retry = tasks.create_task(service.retry_job(request_id))
+                await retry_lookup.wait()
+
+                gw.fail_next = first_unconfirmed
+                release_first.set()
+                first = await initial
+                assert first["status"] == ("UNCONFIRMED" if first_unconfirmed else "CONFLICT")
+                release_retry.set()
+
+            assert gw.order is None, "the old order was accepted into the new mission"
+            sent = posts(gw, "/v1/jobs")
+            assert len(sent) == (2 if first_unconfirmed else 1)
+            assert all(body["mission_id"] == original_mission and body["job_id"] == first["job_id"] for body in sent)
+            assert retry.result()["mission_id"] == original_mission
+            assert retry.result()["status"] == "CONFLICT"
+        finally:
+            await client.stop()
+            db.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
 
 
 def test_503_unconfirmed_is_not_failure(sim, gw):

@@ -64,15 +64,14 @@ class RequestService:
         return await self._send_job(rid)
 
     async def retry_job(self, request_id: str) -> dict:
-        row = self.get_job_request(request_id)
-        if row is None:
-            raise KeyError(request_id)
-        if row["status"] in FINAL_STATUSES:
-            return row  # 이미 결과가 있음 — 다시 보내지 않는다
         return await self._send_job(request_id)
 
     async def _send_job(self, request_id: str) -> dict:
         row = self.get_job_request(request_id)
+        if row is None:
+            raise KeyError(request_id)
+        if row["status"] in FINAL_STATUSES:
+            return row
         self.db.execute("UPDATE job_requests SET attempts=attempts+1, updated_at=? WHERE request_id=?",
                         (now(), request_id))
         steps = job_steps(row["job_id"], row["pickup"], row["dropoff"])
@@ -80,17 +79,25 @@ class RequestService:
         if getattr(self.client, "requires_mission_id", False) and not mission_id:
             # 처음 보내기 전에 A가 정한 mission_id를 읽어 기록에 저장 → 재전송에도 같은 값 (WEB_SIM.md)
             try:
-                mission_id = (await self.client.snapshot()).get("mission_id")
+                observed_mission_id = (await self.client.snapshot()).get("mission_id")
             except Exception as e:
-                mission_id, err = None, f"A 상태 조회 실패 ({type(e).__name__}: {e})"
+                observed_mission_id, err = None, f"A 상태 조회 실패 ({type(e).__name__}: {e})"
             else:
                 err = "A 상태에 mission_id가 없음"
+            if observed_mission_id:
+                self.db.execute(
+                    "UPDATE job_requests SET mission_id=? WHERE request_id=? AND mission_id IS NULL "
+                    f"AND status IN {_OPEN_SQL}", (observed_mission_id, request_id),
+                )
+            # 조회 중 다른 전송이 미션 ID 또는 최종 결과를 저장했을 수 있다.
+            row = self.get_job_request(request_id)
+            if row["status"] in FINAL_STATUSES:
+                return row
+            mission_id = row["mission_id"]
             if not mission_id:
                 self._mark("job_requests", "request_id", request_id, "UNCONFIRMED", err)
                 await self._changed()
                 return self.get_job_request(request_id)
-            self.db.execute("UPDATE job_requests SET mission_id=? WHERE request_id=? AND mission_id IS NULL",
-                            (mission_id, request_id))
         try:
             if mission_id:
                 await self.client.register_jobs(steps, self.start_waypoint_id, self.cost_revision, mission_id=mission_id)
