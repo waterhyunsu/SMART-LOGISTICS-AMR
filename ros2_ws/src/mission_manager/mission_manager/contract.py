@@ -18,6 +18,7 @@ class MissionState:
         self.pending_request_id = None
         self.handoff_results = {}
         self.add_steps(steps)
+        self.slot_jobs = None
         self.completed = set()
         self.current = None
         self.waiting = False
@@ -88,13 +89,16 @@ class MissionState:
         self.latest_request_id = request.request_id
         return request
 
-    def fits_payload_capacity(self, order, limit):
-        """Check a route from the last confirmed handoff, including any current step."""
+    def onboard_jobs(self):
         picked = {self.steps[key].job_id for key in self.completed
                   if self.steps[key].kind == TaskStep.PICKUP}
         delivered = {self.steps[key].job_id for key in self.completed
                      if self.steps[key].kind == TaskStep.DROPOFF}
-        onboard = picked - delivered
+        return picked - delivered
+
+    def fits_payload_capacity(self, order, limit):
+        """Check a route from the last confirmed handoff, including any current step."""
+        onboard = self.onboard_jobs()
         if len(onboard) > limit:
             return False
         for key in order:
@@ -181,9 +185,21 @@ class MissionState:
         self.waiting = True
         return True
 
-    def confirm(self, mission_id, step_id):
+    def target_slot(self):
+        if self.slot_jobs is None or not self.current:
+            return None
+        step = self.steps[self.current]
+        key = None if step.kind == TaskStep.PICKUP else step.job_id
+        return self.slot_jobs.index(key) + 1 if key in self.slot_jobs else None
+
+    def confirm(self, mission_id, step_id, *, verified_slot=None):
         if mission_id != self.mission_id or step_id != self.current or not self.waiting:
             return False
+        if self.slot_jobs is not None:
+            if not verified_slot or verified_slot != self.target_slot():
+                return False
+            step = self.steps[step_id]
+            self.slot_jobs[verified_slot - 1] = step.job_id if step.kind == TaskStep.PICKUP else None
         self.completed.add(step_id)
         self.attempt_id = None
         self.nav_goal_id = None
@@ -192,14 +208,15 @@ class MissionState:
         self.waiting = False
         return True
 
-    def handoff(self, event_id, mission_id, step_id):
+    def handoff(self, event_id, mission_id, step_id, *, verified_slot=None):
         """Process one operator event; replay the recorded outcome in this MOCK instance."""
         if not event_id.strip() or mission_id != self.mission_id:
             return 'rejected'
         if event_id in self.handoff_results:
             original_step, outcome = self.handoff_results[event_id]
             return outcome if original_step == step_id else 'conflict'
-        outcome = 'accepted' if self.confirm(mission_id, step_id) else 'rejected'
+        confirmed = self.confirm(mission_id, step_id, verified_slot=verified_slot)
+        outcome = 'accepted' if confirmed else 'rejected'
         self.handoff_results[event_id] = (step_id, outcome)
         return outcome
 

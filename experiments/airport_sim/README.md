@@ -128,3 +128,19 @@ A와 C는 모두 `max_payload_bags=1`로 동작한다. 초기 주문은 S1→G2�
 - `one-bag.json`과 `one-bag.trajectory.csv`에 미션과 궤적이 기록된다. 실행기는 이를 D 로그와 대조한 뒤 `one-bag.audit.json`을 생성한다. 실패 시 같은 폴더의 초기화·주행 로그를 확인한다. 다시 실행할 때는 새 폴더를 사용한다.
 
 이 절차는 Gazebo SIM과 실제 ROS 2 서비스의 통합 검증이다. 웹 인계와 강의실 실차 주행은 별도 검증으로 진행한다.
+
+## 7. 두 칸의 감지 상태와 작업자 인계 분리
+
+§6과 같은 격리 환경에서 다음을 실행한다. A와 C의 동시 적재 상한은 2이며, A에서만 `monitor_bag_slots:=true`를 사용한다.
+
+```bash
+evidence="$(mktemp -d)"
+unzip -p experiments/airport_sim/results/measurement_inputs.zip cost_snapshot.json \
+  > "$evidence/cost_snapshot.json"
+python3 experiments/airport_sim/run_case.py two-slots "$evidence"
+cat "$evidence/two-slots.audit.json"
+```
+
+초기 주문 S4→G8, S3→G7을 등록하고 첫 전달 주행 중 S4→G6을 추가한다. 가상 적재함 두 칸이 동시에 차는 구간이 있어야 한다. 각 도착에서 실행기가 독립적으로 관리하는 가상 가방 위치와 A의 지정 칸을 대조하고, 감지 신호 변경 후에도 인계 대기 상태인지 검사한 뒤 작업자 확인을 주입한다. 인계 6건, 첫 전달 인계 후 재계획 적용, HOME 포함 서로 다른 UUID 7건의 송신과 성공, 궤적과 비용표를 검증한다. 슬롯 기록은 `two-slots.json`의 각 인계 구간에서 `slot`, `slots_after`로 확인한다.
+
+Gazebo와 Nav2에서 실제로 시뮬레이션하는 부분은 주행이다. 적외선 광학, 실물 가방, GPIO, 직접 누르는 웹 화면, 물리적 정지는 이 실행 범위에 포함되지 않는다.

@@ -26,7 +26,7 @@ def stop(group):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("policy", choices=("fifo", "optimized", "one-bag"))
+    parser.add_argument("policy", choices=("fifo", "optimized", "one-bag", "two-slots"))
     parser.add_argument("results", type=Path)
     args = parser.parse_args()
     if (not os.getenv("GZ_PARTITION")
@@ -36,7 +36,7 @@ def main():
     root = args.results.resolve()
     root.mkdir(parents=True, exist_ok=True)
     prefix = "opt" if args.policy == "optimized" else args.policy
-    one_bag = args.policy == "one-bag"
+    limit = {"one-bag": 1, "two-slots": 2}.get(args.policy)
     result_path = root / (args.policy + ".json")
     snapshot = root / "cost_snapshot.json"
     check = [sys.executable, "-u", str(HERE / "verify_airport.py")]
@@ -70,24 +70,28 @@ def main():
         else:
             server = ["ros2", "run", "route_optimizer", "route_optimizer", "--ros-args",
                       "-p", f"cost_snapshot_path:={snapshot}"]
-            if one_bag:
-                server.extend(("-p", "max_payload_bags:=1"))
+            if limit:
+                server.extend(("-p", f"max_payload_bags:={limit}"))
         start(server, prefix + ".c.log")
         start([sys.executable, "-m", "amr_navigation.gate1_mock", "d", "--ros-args",
                "-p", "use_sim_time:=true", "-p", "wait_for_nav2_before_dispatch:=true",
                "-p", f"waypoints_file:={HERE / 'assets' / 'waypoints.yaml'}"], prefix + ".d.log")
-        scenario = "one-bag" if one_bag else "multi"
+        scenario = args.policy if limit else "multi"
         with (root / (args.policy + ".log")).open("x") as stream:
             subprocess.run([*check, "mission", scenario, str(snapshot), str(result_path)],
                            stdout=stream, stderr=subprocess.STDOUT, check=True)
-    if one_bag:
+    if limit:
         from report_runs import audit
-        from verify_airport import ONE_BAG_EXTRA, ONE_BAG_ORDERS
+        from verify_airport import SCENARIOS
+
+        initial, extra = SCENARIOS[scenario]
 
         evidence = audit(result_path, result_path.with_suffix(".trajectory.csv"), snapshot,
-                         root / (prefix + ".d.log"), orders=(*ONE_BAG_ORDERS, ONE_BAG_EXTRA),
-                         limit=1)
-        with (root / "one-bag.audit.json").open("x") as stream:
+                         root / (prefix + ".d.log"), orders=(*initial, extra),
+                         limit=limit)
+        if limit == 2 and evidence["peak_bags"] != 2:
+            raise RuntimeError("Both slots must be occupied together during this trial")
+        with (root / f"{scenario}.audit.json").open("x") as stream:
             json.dump(evidence, stream, indent=2)
             stream.write("\n")
         print(f"PASS: {evidence['goals']} goals, {evidence['accepted_handoffs']} handoffs, "

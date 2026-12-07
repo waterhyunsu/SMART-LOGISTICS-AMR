@@ -36,7 +36,10 @@ ASSETS = Path(__file__).resolve().parent / "assets"
 STARTUP_TIMEOUT = 45
 ONE_BAG_ORDERS = (("S1", "G2"), ("S1", "G1"))
 ONE_BAG_EXTRA = ("S2", "G1")
+TWO_SLOT_ORDERS = (("S4", "G8"), ("S3", "G7"))
+TWO_SLOT_EXTRA = ("S4", "G6")
 SCENARIOS = {
+    "two-slots": (TWO_SLOT_ORDERS, TWO_SLOT_EXTRA),
     "one-bag": (ONE_BAG_ORDERS, ONE_BAG_EXTRA),
     "single": ([("S4", "G8")], None),
     "multi": (INITIAL_ORDERS, EXTRA_ORDER),
@@ -263,7 +266,12 @@ def run_mission(manager, scenario, snapshot, goal_timeout, waypoints, trajectory
     manager.register_jobs(work, "HOME", revision)
     state = manager.state
     wait(manager, lambda: state.active_version == 1, 20, "C initial plan not applied")
-    limit = 1 if scenario == "one-bag" else 4
+    slots = [None, None] if scenario == "two-slots" else None
+    limit = {"one-bag": 1, "two-slots": 2}.get(scenario, 4)
+    if slots is not None:
+        def sample():
+            manager.observe_slots(*(item is not None for item in slots))
+        manager.create_timer(0.1, sample)
     check_payload(state.order, state.steps, loaded, limit=limit)
     initial_order = list(state.order)
     events = []
@@ -277,6 +285,8 @@ def run_mission(manager, scenario, snapshot, goal_timeout, waypoints, trajectory
     leg_start_stamp = last_stamp
     for _ in range(2 * (len(initial) + (extra is not None)) + 1):
         start_position = odom
+        if slots is not None:
+            sample()
         goal = manager.claim_next_goal()
         if goal is None or not bridge.dispatch(goal):
             raise RuntimeError(f"Goal not dispatched: {goal}")
@@ -328,6 +338,17 @@ def run_mission(manager, scenario, snapshot, goal_timeout, waypoints, trajectory
         if not is_home:
             if manager.claim_next_goal() is not None:
                 raise RuntimeError("A claimed a goal before handoff")
+            if slots is not None:
+                task = state.steps[goal.step_id]
+                index = slots.index(None if task.kind == TaskStep.PICKUP else task.job_id)
+                if manager.slot_status()["target_slot"] != index + 1:
+                    raise RuntimeError("A selected the wrong bag slot")
+                slots[index] = task.job_id if task.kind == TaskStep.PICKUP else None
+                sample()
+                if not state.waiting or not manager.slot_status()["handoff_ready"]:
+                    raise RuntimeError("Expected operator handoff after simulated beam change")
+                event["slot"] = index + 1
+                event["slots_after"] = slots.copy()
             answer = manager.handoff(f"event-{goal.step_id}", state.mission_id, goal.step_id)
             if answer != "accepted":
                 raise RuntimeError(f"Handoff rejected: {answer}")
@@ -339,6 +360,8 @@ def run_mission(manager, scenario, snapshot, goal_timeout, waypoints, trajectory
                 max_loaded = max(max_loaded, len(loaded))
             else:
                 loaded.remove(step.job_id)
+            if slots is not None and state.slot_jobs != slots:
+                raise RuntimeError("Committed slot mapping differs from simulated load")
             event["handoff"] = answer
         events.append(event)
         leg_start_stamp, leg_origin, departure = last_stamp, traveled, goal.waypoint_id
@@ -385,6 +408,9 @@ def main():
             parameters = [parameter]
             if args.scenario == "one-bag":
                 parameters.append(Parameter("max_payload_bags", value=1))
+            if args.scenario == "two-slots":
+                parameters.extend([Parameter("max_payload_bags", value=2),
+                                   Parameter("monitor_bag_slots", value=True)])
             node = MissionManager(parameter_overrides=parameters)
         else:
             node = rclpy.create_node("airport_verifier", parameter_overrides=[parameter])
