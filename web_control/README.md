@@ -9,9 +9,9 @@ E 가이드([E_WEB_DASHBOARD.md](../docs/TEAM_GUIDES/E_WEB_DASHBOARD.md)) 1·2�
 - A가 재시작 후 복구 확인 중(`RecoveryPending`)이면 새 인계는 처리되지 않으므로 `RECOVERY_PENDING`으로 두고, 복구 후 같은 ID로 재전송한다 ([mission_manager README](../ros2_ws/src/mission_manager/README.md) "D·E 복구 연동 경계" 3번).
 - 화면의 미션·Job·TaskStep 상태는 **A가 준 값만** 표시한다. E의 기록으로 상태를 확정하지 않는다 (INTERFACES §5.3, §11.4).
 
-## SIM 연결 (A HTTP/JSON 게이트웨이, 공항 단일 주문)
+## SIM 연결 (A HTTP/JSON 게이트웨이, 공항 다중 주문)
 
-계약: [WEB_SIM.md](../ros2_ws/src/mission_manager/WEB_SIM.md) (PR #25 "A↔E 연결 계약"). 첫 연동 단위는 **미션 1개·주문 1건**이다.
+계약: [WEB_SIM.md](../ros2_ws/src/mission_manager/WEB_SIM.md) (PR #25 "A↔E 연결 계약"). 주문을 한 건씩 여러 번 등록할 수 있다. 첫 주문 출발 후에도 **작업 요청**으로 새 주문을 추가한다. 자세한 순서와 통과 기준은 위 문서의 공항 웹 다중 주문 재현 절을 따른다.
 
 ```
 브라우저 ─(기존 E 주소·WebSocket)─▶ E FastAPI ─HTTP/JSON─▶ A 게이트웨이 127.0.0.1:8765 ─▶ C·D·Nav2
@@ -54,7 +54,7 @@ env -u PYTHONPATH RUN_MODE=SIM DB_PATH=/tmp/web_control_sim.db uvicorn app.main:
 **확인 범위**
 - 가짜 게이트웨이(`tests/test_sim_gateway.py`의 `FakeGateway`, PR #25 `web_gateway.py` `54528af`의 HTTP·복구 규칙을 흉내 냄)로 단위 테스트, 브라우저 클릭 시험(정상 주문, G8 하역 대기 중 A 재시작 → D 확인 → 재실행 → 하역 → `completed`)
 - **SIM (VM 2코어, 2026-11-26~27, PR #25 `e5cd612` + 공항 SIM `9751721` + C + D + Gazebo):** 브라우저로 S4 → G8 → HOME `completed`. 연결 계약 점검 85개(거부·충돌·동시 요청·응답 유실 재전송·A/C/D/E 재시작) 기대대로, 같은 요청이 두 번 반영된 경우 없음. 정상 주행 completed 27/36(실패는 모두 VM 과부하로 인한 Nav2 경로 계산 시간 초과)
-- **아직 실제 A로 하지 않은 것:** PR #25 `54528af`(재시작 시 D 조회 복구)와의 연결 — 공동 확인 항목
+- PR #25·#30 통합 시 G8 하역 대기에서 A를 재시작하고 D의 도착 확인과 재승인 후 HOME 복귀를 확인했다.
 
 ## 빠른 재현 (MOCK, A 테스트 대역)
 
@@ -102,7 +102,7 @@ curl -s -X POST localhost:8000/api/mission/run -H 'Content-Type: application/jso
 
 - 등록된 작업이 없거나, 완료된 미션이거나, A가 복구 확인 중이거나, 준비 상태가 정상이 아니면 `"outcome":"rejected"`와 사유가 온다.
   응답을 받지 못하면(504) 같은 요청을 다시 보낸다. 이미 허용된 미션에 다시 보내도 `accepted`다.
-- **A 코드(main 92ce3eb)에는 아직 미션 실행 요청이 없다.** 문서 기준으로 MOCK 대역에 넣었고, A 구현이 올라오면 호출 이름·결과 값을 맞춘다.
+- SIM에서는 E가 A의 `POST /v1/run`을 호출한다.
 - E는 주문 1건을 A의 `TaskStep` 두 개로 보낸다: `<job_id>-PICKUP`(수거)과 `<job_id>-DROPOFF`(전달, 수거가 선행 조건).
   A `register_jobs(steps, start_waypoint_id, cost_revision)`과 같은 모양이다.
 - 지점은 `config/waypoints.json`의 `HOME`, `PICKUP_1`, `DROP_1` (D 공용 지점 파일 `ros2_ws/src/amr_navigation/config/waypoints.yaml`(main 반영)의 tb3_sandbox 좌표를 화면 표시용으로 복사, P-014).

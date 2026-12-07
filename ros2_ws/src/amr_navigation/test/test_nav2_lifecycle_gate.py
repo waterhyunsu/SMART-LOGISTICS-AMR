@@ -1,11 +1,13 @@
 """Gate 2: D sends to Nav2 only while bt_navigator is active (fake Nav2 lifecycle)."""
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+import signal
 import subprocess
 import sys
 from time import monotonic
 from uuid import uuid4
 
+import pytest
 from rcl_interfaces.srv import SetParameters
 from rclpy.context import Context
 from rclpy.executors import SingleThreadedExecutor
@@ -90,6 +92,26 @@ def lookup(node, executor, ctx):
     response = call(executor, client, request)
     assert response.check_id == request.check_id
     return response
+
+
+@pytest.mark.parametrize('stop_signal', [signal.SIGINT, signal.SIGTERM])
+def test_dispatcher_exits_cleanly_after_lookup(tmp_path, monkeypatch, stop_signal):
+    monkeypatch.setenv('ROS_AUTOMATIC_DISCOVERY_RANGE', 'LOCALHOST')
+    namespace = '/gate2_' + uuid4().hex
+    command = [sys.executable, str(D_SCRIPT), 'd', '--ros-args', '-r', f'__ns:={namespace}']
+    log_path = tmp_path / 'shutdown.log'
+    with client_node(namespace) as (node, executor), log_path.open('wb') as log:
+        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            # A real reply proves that D has entered spin before we stop it.
+            lookup(node, executor, context())
+            process.send_signal(stop_signal)
+            assert process.wait(timeout=5) == 0, log_path.read_text()
+            assert 'Traceback' not in log_path.read_text()
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
 
 
 def test_dispatch_service_waits_for_active_bt_navigator(tmp_path, monkeypatch):

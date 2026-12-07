@@ -118,11 +118,11 @@ ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST python3 -m pytest -q src/mission_manager
 
 | 담당 | 개발 위치 | 현재 기준과 다음 확인 |
 |---|---|---|
-| A | `mission_manager`, `logistics_msgs` | C·D와 공항 SIM 미션을 검증했다. E와 웹에서 단일 주문을 공동 확인한다. |
+| A | `mission_manager`, `logistics_msgs` | 공항 SIM에서 웹 주문을 접수하고 현재 인계 후 새 방문 순서를 적용한다. |
 | B | `experiments/path_planner/` | NavFn Dijkstra를 통합 기준으로 사용한다. 정식 강의실 지도에서 비교 조건을 재확인한다. |
 | C | `route_optimizer`, `amr_bringup` | 공항 비용표와 OptimizeRoute를 SIM에서 사용했다. 강의실 좌표가 정해지면 비용표를 다시 만든다. |
 | D | `amr_navigation` | Nav2 목표 송신·도착·복구를 SIM에서 검증했다. 현장 배치 후 정식 지도와 단일 목표를 확인한다. |
-| E | `web_control/` | 웹 주문·인계는 MOCK 검증을 마쳤다. 배포용 어댑터 연결과 브라우저 검증이 남았다. |
+| E | `web_control/` | SIM에서 A와 HTTP로 주문·실행·인계를 처리하고 브라우저에 A의 상태를 표시한다. |
 
 개별 패키지와 의존 패키지를 빌드할 때는 워크스페이스에서 `colcon build --symlink-install --packages-up-to mission_manager`의 마지막 인자를 해당 패키지명으로 바꾼다. 공통 타입 변경 후에는 전체 빌드와 테스트를 수행한다. 필드 의미와 승인 범위는 [인터페이스 문서](docs/INTERFACES.md)를 따른다.
 
@@ -312,7 +312,7 @@ DWB·RPP 비교, 고급 예외 처리, 실험 분석 고도화, 필요 시 ArUco
 | 실차 Nav2 | AMCL·목표 주행 | 미검증 |
 | A·C·D 미션 실행 | 새 주문 추가, 수거·전달 인계, HOME 복귀 | 공항 Gazebo에서 5건 완료. 인계 이벤트는 A에 시험 입력했다. [주행 기록 #24](https://github.com/waterhyunsu/SMART-LOGISTICS-AMR/pull/24) |
 | A↔D 복구 | 주행 중 D 재시작 | 기존 목표 식별자 유지와 추가 송신 보류를 SIM에서 확인했다. [복구 기록 #19](https://github.com/waterhyunsu/SMART-LOGISTICS-AMR/pull/19) |
-| A↔E 웹 인계 | S4 수거·G8 전달·HOME 복귀 | 시험용 어댑터로 단일 주문을 확인했다. 운영 웹의 공동 브라우저 시연은 대기 중이다. [연동 시험 #25](https://github.com/waterhyunsu/SMART-LOGISTICS-AMR/pull/25) |
+| A↔E 웹 인계 | 공항 SIM 단일 주문 및 초기 2건 + 주행 중 1건 | [웹 실행·인계·재계획 재현](ros2_ws/src/mission_manager/WEB_SIM.md) · [E 어댑터](web_control/README.md) |
 
 Gazebo·RViz 기본 동작은 초기 UTM 환경에서 확인했다. 새 강의실 지도·Waypoint Pose와 실제 물류 주행 검증은 별도 단계에서 다룬다.
 
