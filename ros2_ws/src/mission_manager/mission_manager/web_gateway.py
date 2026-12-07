@@ -1,4 +1,4 @@
-"""Loopback HTTP entry point for an operator-driven, single-order airport SIM."""
+"""Loopback HTTP entry point for operator-driven airport SIM missions."""
 import argparse
 import asyncio
 from dataclasses import asdict
@@ -20,6 +20,8 @@ from route_optimizer.cost_snapshot import load_snapshot
 
 
 RECOVERY_LOOKUP_INTERVAL_SEC = 1.0
+# C's exhaustive optimizer counts only the suffix after the protected goal.
+MAX_PENDING_STEPS = 8
 
 
 class InputConflict(ValueError):
@@ -50,13 +52,37 @@ class WebMission:
         unload = TaskStep(job_id=job_id, step_id=f'{job_id}-DROPOFF',
                           kind=TaskStep.DROPOFF, waypoint_id=dropoff,
                           prerequisite_ids=[load.step_id])
-        stored = self.manager.state.steps
-        if stored:
+        state = self.manager.state
+        stored = state.steps
+        if any(step.job_id == job_id for step in stored.values()):
             if stored.get(load.step_id) != load or stored.get(unload.step_id) != unload:
-                raise InputConflict('single-order mission already contains a different order')
+                raise InputConflict('job_id already registered with different waypoints')
         else:
-            self.manager.register_jobs([load, unload], 'HOME', self.revision)
+            if state.recovery_required:
+                raise RecoveryPending('external step reconciliation required')
+            if state.work_completed:
+                raise InputConflict('mission is returning home or complete')
+            if len(self._pending()) + 2 > MAX_PENDING_STEPS:
+                raise InputConflict('optimizer supports at most eight pending steps')
+            self.manager.register_jobs([load, unload], self._start(), self.revision)
         return {'outcome': 'accepted', 'mission_id': mission_id, 'job_id': job_id}
+
+    def _pending(self):
+        state = self.manager.state
+        return state.steps.keys() - state.completed - {state.current}
+
+    def _start(self):
+        state = self.manager.state
+        if state.current:
+            return state.steps[state.current].waypoint_id
+        if not state.completed:
+            return 'HOME'
+        # The web gateway completes steps exclusively through the append-only
+        # handoff ledger. JSON round trips preserve its insertion order.
+        for step, outcome in reversed(state.handoff_results.values()):
+            if outcome == 'accepted':
+                return state.steps[step].waypoint_id
+        raise InputConflict('last confirmed waypoint unavailable')
 
     def ready(self):
         return (self.manager.optimizer.service_is_ready()
@@ -75,10 +101,10 @@ class WebMission:
             return {'outcome': 'accepted', 'reason': 'already authorized'}
         elif not self.ready():
             reason = 'C or D service is unavailable'
-        elif not state.active_version:
-            # A process can stop after intake but before C returns the first plan.
+        elif self._pending() != set(state.order) and self.manager.candidate is None:
+            # A crash or failed optimization can leave an older, partial route.
             if self.manager.request is None:
-                self.manager.request_plan('HOME', self.revision)
+                self.manager.request_plan(self._start(), self.revision)
             reason = 'waiting for an approved plan'
         else:
             self.authorized = True
@@ -100,6 +126,10 @@ class WebMission:
             self.authorized = False
             return
         if state.waiting or state.nav_goal_id or not self.ready():
+            return
+        if not state.current and self._pending() != set(state.order):
+            if self.manager.request is None:
+                self.authorized = False
             return
         # If D disappeared between discovery and dispatch, the in-process claim
         # can still be unbound. A bound UUID always takes the recovery path.

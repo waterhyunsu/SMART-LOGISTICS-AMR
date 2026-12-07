@@ -2,6 +2,7 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from test_dds import endpoints, until
@@ -109,6 +110,8 @@ def test_restart_recovers_ack_and_holds_new_operator_requests(tmp_path):
                 for path, data, status, field, value in [
                     ('jobs', {'job_id': 'bag', 'pickup': 'S4', 'dropoff': 'G8'},
                      200, 'outcome', 'accepted'),
+                    ('jobs', {'job_id': 'new', 'pickup': 'S4', 'dropoff': 'G8'},
+                     409, 'error', 'recovery_pending'),
                     ('handoffs', {'event_id': 'loaded', 'step_id': step}, 200, 'outcome', 'accepted'),
                     ('handoffs', {'event_id': 'unload', 'step_id': next_goal.step_id},
                      409, 'error', 'recovery_pending'),
@@ -154,3 +157,147 @@ def test_gateway_checks_bound_goal_during_recovery_without_authorizing_run(monke
     clock[0] += web_gateway.RECOVERY_LOOKUP_INTERVAL_SEC
     bridge.advance()
     assert len(checks) == 2 and not bridge.authorized
+
+
+def airport_bridge(node, sends):
+    from mission_manager.web_gateway import WebMission
+
+    service = SimpleNamespace(service_is_ready=lambda: True)
+    nav = SimpleNamespace(dispatch_client=service, lookup_client=service,
+                          dispatch=lambda goal: sends.append(goal) or True)
+    return WebMission(node, nav, 'r1', {'HOME', 'S1', 'S2', 'G1', 'G2'})
+
+
+@pytest.mark.parametrize('endpoints', [1], indirect=True)
+def test_two_web_orders_and_third_during_delivery(endpoints):
+    from mission_manager.web_gateway import InputConflict
+
+    node, server, executor, optimizer = endpoints
+    sends = []
+    web = airport_bridge(node, sends)
+    mid = node.state.mission_id
+    web.register(mid, 'A', 'S1', 'G2')
+    until(lambda: node.plan_status == 'applied', executor, optimizer)
+    web.register(mid, 'B', 'S1', 'G1')
+    assert web.run(mid)['outcome'] == 'rejected'  # v1 omits B
+    until(lambda: node.plan_status == 'applied', executor, optimizer)
+    assert web.run(mid)['outcome'] == 'accepted'
+    for index, point in enumerate(['S1', 'G2', 'S2', 'G1', 'S1', 'G1', 'HOME']):
+        web.advance()
+        goal = node.current_goal()
+        assert goal.waypoint_id == point and len(sends) == index + 1
+        if point == 'G2':
+            server.overrides['ordered_step_ids'] = [
+                'C-PICKUP', 'C-DROPOFF', 'B-PICKUP', 'B-DROPOFF']
+            added = web.register(mid, 'C', 'S2', 'G1')
+            assert web.register(mid, 'C', 'S2', 'G1') == added
+            with pytest.raises(InputConflict):
+                web.register(mid, 'C', 'S1', 'G1')
+            until(lambda: node.plan_status == 'deferred', executor, optimizer)
+            assert len(server.requests) == 3
+            assert server.requests[-1].start_waypoint_id == 'G2'
+            assert node.current_goal() == goal and node.state.active_version == 2
+            assert node.state.order == ['B-PICKUP', 'B-DROPOFF']
+        if point == 'HOME':
+            with pytest.raises(InputConflict):
+                web.register(mid, 'extra', 'S1', 'G1')
+        assert node.handle_navigation_observation(goal, NavigationObservation.ARRIVED)
+        if goal.step_id:
+            web.advance()
+            assert node.current_goal() == goal and len(sends) == index + 1
+            assert node.state.active_version == (2 if index <= 1 else 3)
+            for _ in range(2):
+                assert web.handoff(mid, goal.step_id, str(index))['outcome'] == 'accepted'
+            assert node.state.active_version == (2 if index == 0 else 3)
+    assert web.snapshot()['mission_status'] == 'completed'
+    assert len(node.state.handoff_results) == 6
+    assert web.register(mid, 'A', 'S1', 'G2')['outcome'] == 'accepted'
+    with pytest.raises(InputConflict):
+        web.register(mid, 'new', 'S1', 'G1')
+
+
+def test_unplanned_order_blocks_stale_dispatch_and_retries_from_handoff(endpoints):
+    node, server, executor, optimizer = endpoints
+    sends = []
+    web = airport_bridge(node, sends)
+    mid = node.state.mission_id
+    web.register(mid, 'A', 'S1', 'G2')
+    until(lambda: node.plan_status == 'applied', executor, optimizer)
+    assert web.run(mid)['outcome'] == 'accepted'
+    web.advance()
+    server.overrides['success'] = False
+    web.register(mid, 'B', 'S2', 'G1')
+    until(lambda: node.plan_status == 'rejected', executor, optimizer)
+    assert node.arrive('A-PICKUP')
+    web.handoff(mid, 'A-PICKUP', 'load')
+    web.advance()
+    assert len(sends) == 1 and not web.snapshot()['run_authorized']
+    server.overrides.clear()
+    assert web.run(mid)['outcome'] == 'rejected'
+    assert node.request.start_waypoint_id == 'S1'
+    until(lambda: node.plan_status == 'applied', executor, optimizer)
+    assert web.run(mid)['outcome'] == 'accepted'
+    web.advance()
+    assert sends[-1].waypoint_id == 'G2'
+
+
+def test_optimizer_limit_precedes_registration(endpoints):
+    from mission_manager.web_gateway import InputConflict
+
+    node, _, _, _ = endpoints
+    web = airport_bridge(node, [])
+    mid = node.state.mission_id
+    for i in range(4):
+        web.register(mid, str(i), 'S1', 'G1')
+    with pytest.raises(InputConflict):
+        web.register(mid, 'overflow', 'S2', 'G2')
+    assert len(node.state.steps) == 8 and node.state.latest_request_id == 4
+
+
+def test_restart_after_handoff_before_replan_does_not_resume_partial_route(tmp_path):
+    from test_contract import mock_optimizer
+    from test_recovery_integration import manager
+
+    db = tmp_path / 'partial.sqlite'
+    with manager(db) as node:
+        web = airport_bridge(node, [])
+        mid = node.state.mission_id
+        web.register(mid, 'A', 'S1', 'G2')
+        web.register(mid, 'B', 'S1', 'G1')
+        assert node.state.apply(mock_optimizer(node.request))
+    with manager(db) as node:
+        web = airport_bridge(node, [])
+        for event in ('pick', 'drop'):
+            goal = node.claim_next_goal()
+            assert node.arrive(goal.step_id)
+            if event == 'drop':
+                web.register(mid, 'C', 'S2', 'G1')
+            assert web.handoff(mid, goal.step_id, event)['outcome'] == 'accepted'
+        assert web.handoff(mid, 'A-PICKUP', 'late')['outcome'] == 'rejected'
+    with manager(db) as node:
+        web = airport_bridge(node, [])
+        web.ready = lambda: True
+        assert web.run(mid)['outcome'] == 'rejected'
+        assert node.request.start_waypoint_id == 'G2'
+        assert {s.job_id for s in node.request.pending_steps} == {'B', 'C'}
+        assert node.current_goal() is None and not web.authorized
+
+
+def test_handoff_before_optimizer_reply_waits_for_full_plan(endpoints):
+    node, _, executor, optimizer = endpoints
+    sends = []
+    web = airport_bridge(node, sends)
+    mid = node.state.mission_id
+    web.register(mid, 'A', 'S1', 'G2')
+    until(lambda: node.plan_status == 'applied', executor, optimizer)
+    assert web.run(mid)['outcome'] == 'accepted'
+    web.advance()
+    assert node.arrive('A-PICKUP')
+    web.register(mid, 'B', 'S2', 'G1')
+    assert web.handoff(mid, 'A-PICKUP', 'loaded')['outcome'] == 'accepted'
+    web.advance()
+    assert len(sends) == 1 and web.authorized
+    until(lambda: node.plan_status == 'applied', executor, optimizer)
+    web.advance()
+    assert len(sends) == 2 and sends[-1].plan_version == 2
+    assert node.state.order == ['B-PICKUP', 'B-DROPOFF']
