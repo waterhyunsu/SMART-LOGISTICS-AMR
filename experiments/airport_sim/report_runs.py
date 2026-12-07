@@ -23,22 +23,27 @@ def full_step(short):
     return f"job-{short[1:]}-{kind}"
 
 
-def audit(summary, trace, snapshot, dispatch_log, expected_steps):
+def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
+          orders=(*INITIAL_ORDERS, EXTRA_ORDER), limit=4):
     revision, _, costs = load_snapshot(snapshot)
     run = json.loads(summary.read_text())
     goals = run["goals"]
     require(run["mission_status"] == "completed" and revision == run["cost_revision"],
             "Mission or cost revision mismatch")
     require(run["dynamic_order_injected"] and run["final_plan_version"] == 2, "Missing replan")
-    require(len(goals) == 11 and [g["step"] for g in goals] == [*expected_steps, None],
-            "Executed steps differ from expected five-order route")
+    steps = [g["step"] for g in goals]
+    required_steps = [full_step(f"{kind}{n}") for n in range(1, len(orders) + 1)
+                      for kind in ("P", "D")]
+    require(steps[-1:] == [None] and Counter(steps[:-1]) == Counter(required_steps),
+            "Expected each job step and one final HOME goal")
+    if expected_steps is not None:
+        require(steps[:-1] == expected_steps, "Executed steps differ from expected route")
     ids = [g["uuid"] for g in goals]
     log = dispatch_log.read_text()
-    require(len(set(ids)) == 11 and Counter(ids) == Counter(re.findall(r"\[SEND\] ([0-9a-f]{32})", log)),
+    require(len(set(ids)) == len(goals) and Counter(ids) == Counter(re.findall(r"\[SEND\] ([0-9a-f]{32})", log)),
             "Sent UUIDs differ from mission")
     successes = re.findall(r"\[RESULT\] ([0-9a-f]{32}) → SUCCEEDED", log)
     require(Counter(ids) == Counter(successes), "Missing D success")
-    order = (*INITIAL_ORDERS, EXTRA_ORDER)
     positions = {}
     with trace.open() as stream:
         for row in csv.DictReader(stream):
@@ -56,6 +61,8 @@ def audit(summary, trace, snapshot, dispatch_log, expected_steps):
     first_delivery = next(i for i, g in enumerate(goals) if g["step"].endswith("-drop"))
     injection = run["injection"]
     g = goals[first_delivery]
+    require(injection["candidate_after_handoff"] == steps[first_delivery + 1:-1],
+            "Executed suffix differs from the candidate pending at first delivery")
     require(g["start_ns"] < injection["sim_stamp_ns"] < g["end_ns"]
             and g["uuid"] == injection["uuid"] and injection["displacement_m"] >= 0.5,
             "Order was not injected during first delivery")
@@ -79,10 +86,10 @@ def audit(summary, trace, snapshot, dispatch_log, expected_steps):
         if step:
             _, number, kind = step.split("-")
             job = f"job-{number}"
-            wp = order[int(number)-1][0 if kind == "pickup" else 1]
+            wp = orders[int(number)-1][0 if kind == "pickup" else 1]
             require(g["waypoint"] == wp and g["handoff"] == "accepted", "Wrong bag or handoff")
             if kind == "pickup":
-                require(job not in onboard and len(onboard) < 4, "Capacity or duplicate pickup")
+                require(job not in onboard and len(onboard) < limit, "Capacity or duplicate pickup")
                 onboard.add(job)
             else:
                 onboard.remove(job)

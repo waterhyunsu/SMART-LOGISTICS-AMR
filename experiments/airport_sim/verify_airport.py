@@ -8,7 +8,7 @@ import os
 from hashlib import sha256
 from itertools import permutations
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 
 import rclpy
 import yaml
@@ -34,7 +34,10 @@ from tf2_ros import Buffer, TransformListener
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 STARTUP_TIMEOUT = 45
+ONE_BAG_ORDERS = (("S1", "G2"), ("S1", "G1"))
+ONE_BAG_EXTRA = ("S2", "G1")
 SCENARIOS = {
+    "one-bag": (ONE_BAG_ORDERS, ONE_BAG_EXTRA),
     "single": ([("S4", "G8")], None),
     "multi": (INITIAL_ORDERS, EXTRA_ORDER),
 }
@@ -68,8 +71,13 @@ def active(node, names):
         client = node.create_client(GetState, f"/{name}/get_state")
         try:
             wait(node, client.service_is_ready, STARTUP_TIMEOUT, f"{name} service absent")
-            wait(node, lambda: result(node, client.call_async(GetState.Request()))
-                 .current_state.id == 3, STARTUP_TIMEOUT, f"{name} not active")
+            def is_active():
+                if result(node, client.call_async(GetState.Request())).current_state.id == 3:
+                    return True
+                sleep(0.15)
+                return False
+
+            wait(node, is_active, STARTUP_TIMEOUT, f"{name} not active")
         finally:
             node.destroy_client(client)
 
@@ -189,12 +197,12 @@ def steps(order_number, pickup, drop):
     ]
 
 
-def check_payload(order, step_map, onboard):
+def check_payload(order, step_map, onboard, *, limit=4):
     onboard = set(onboard)
     for key in order:
         step = step_map[key]
         if step.kind == TaskStep.PICKUP:
-            if step.job_id in onboard or len(onboard) == 4:
+            if step.job_id in onboard or len(onboard) >= limit:
                 raise ValueError(f"Invalid virtual payload at {key}")
             onboard.add(step.job_id)
         else:
@@ -255,7 +263,8 @@ def run_mission(manager, scenario, snapshot, goal_timeout, waypoints, trajectory
     manager.register_jobs(work, "HOME", revision)
     state = manager.state
     wait(manager, lambda: state.active_version == 1, 20, "C initial plan not applied")
-    check_payload(state.order, state.steps, loaded)
+    limit = 1 if scenario == "one-bag" else 4
+    check_payload(state.order, state.steps, loaded, limit=limit)
     initial_order = list(state.order)
     events = []
     max_loaded = 0
@@ -290,7 +299,8 @@ def run_mission(manager, scenario, snapshot, goal_timeout, waypoints, trajectory
                  or state.active_version > goal.plan_version, 20, "C replacement plan did not arrive")
             if manager.current_goal() != goal or state.active_version != goal.plan_version:
                 raise RuntimeError("Candidate replaced the moving goal")
-            check_payload([goal.step_id, *manager.candidate.ordered_step_ids], state.steps, loaded)
+            check_payload([goal.step_id, *manager.candidate.ordered_step_ids], state.steps, loaded,
+                          limit=limit)
             injection["candidate_after_handoff"] = list(manager.candidate.ordered_step_ids)
             injected = True
 
@@ -372,7 +382,10 @@ def main():
     try:
         parameter = Parameter("use_sim_time", value=True)
         if args.mode == "mission":
-            node = MissionManager(parameter_overrides=[parameter])
+            parameters = [parameter]
+            if args.scenario == "one-bag":
+                parameters.append(Parameter("max_payload_bags", value=1))
+            node = MissionManager(parameter_overrides=parameters)
         else:
             node = rclpy.create_node("airport_verifier", parameter_overrides=[parameter])
 
