@@ -44,7 +44,7 @@ from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.clock import Clock, ClockType
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from unique_identifier_msgs.msg import UUID
 
@@ -865,15 +865,16 @@ def main():
             node = DNavigationNode()
             try:
                 rclpy.spin(node)
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, ExternalShutdownException):
                 pass
+            finally:
+                node.destroy_node()
         elif cmd == 'a':
             run_a(scenario)
         else:
             run_demo(scenario)
     finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':
