@@ -5,7 +5,7 @@ from math import isfinite
 
 
 class RouteUnavailable(ValueError):
-    """A route segment or full visit order is unreachable."""
+    """No feasible route exists for the requested steps."""
 
 
 def segment_cost(costs, start, end):
@@ -37,6 +37,7 @@ def build_order(waypoints, prerequisites, costs, start, *, greedy, satisfied=())
     pending = list(waypoints)
     seen = set(satisfied)
     order = []
+
     while pending:
         candidates = []
         for step in pending:
@@ -50,25 +51,47 @@ def build_order(waypoints, prerequisites, costs, start, *, greedy, satisfied=())
 
         if not candidates:
             raise RouteUnavailable("No reachable route")
-        chosen = min(candidates, key=lambda candidate: candidate[1]) if greedy else candidates[0]
+
+        if greedy:
+            chosen = min(candidates, key=lambda candidate: candidate[1])
+        else:
+            chosen = candidates[0]
+
         step = chosen[0]
         order.append(step)
         pending.remove(step)
         seen.add(step)
         start = waypoints[step]
+
     return tuple(order)
 
 
-def find_best_order(waypoints, prerequisites, costs, start, *, satisfied=(), end=None):
+def find_best_order(
+    waypoints,
+    prerequisites,
+    costs,
+    start,
+    *,
+    satisfied=(),
+    end=None,
+    order_allowed=None,
+):
     best = None
-    satisfied = tuple(satisfied)
-    for order in valid_orders(waypoints, prerequisites, satisfied):
+    for order in valid_orders(waypoints, prerequisites, tuple(satisfied)):
+        if order_allowed is not None and not order_allowed(order):
+            continue
+
         try:
             distance = total_distance(order, waypoints, costs, start, end)
         except RouteUnavailable:
             continue
+
         if best is None or distance < best[1]:
             best = order, distance
+
     if best is None:
+        if order_allowed is not None:
+            raise RouteUnavailable("No reachable route satisfying payload capacity")
         raise RouteUnavailable("No reachable route")
+
     return best
