@@ -2,13 +2,16 @@
 
 실행:  uvicorn app.main:app --host 0.0.0.0 --port 8000      (web_control/ 에서)
 환경변수:
-  RUN_MODE   MOCK (기본) — A 테스트 대역 사용. SIM/REAL 연동은 P-003 결정 후 추가
-  DB_PATH    SQLite 경로 (기본 web_control/data/web_control.db)
-  MOCK_SPEED MOCK 로봇 이동 배속 (기본 4)
-  START_WAYPOINT  A register_jobs 의 start_waypoint_id (기본 HOME)       [미정: A가 정할지 E가 넣을지]
-  COST_REVISION   A register_jobs 의 cost_revision (기본 mock-table)    [미정: C 비용표 버전을 누가 넣을지]
-
-[초안-팀합의필요] 아래 API 경로·필드 이름은 A·E 합의 전 초안이다.
+  RUN_MODE        MOCK (기본) — A 테스트 대역 사용
+                  SIM — A HTTP/JSON 게이트웨이 사용 (PR #25 WEB_SIM.md, 공항 단일 주문 SIM)
+  A_GATEWAY_URL   SIM 에서 A 게이트웨이 주소 (기본 http://127.0.0.1:8765, A와 같은 PC 또는 SSH 터널)
+  A_TIMEOUT       SIM 에서 A 응답 대기 초 (기본 3)
+  WAYPOINTS_FILE  지점 파일 (.json 또는 .yaml). 기본: MOCK config/waypoints.json, SIM ../experiments/airport_sim/assets/waypoints.yaml (A·C·D 공용 원본)
+  MAP_FILE        화면 배경 지도 (Nav2 map yaml + pgm). 기본: SIM ../experiments/airport_sim/assets/airport.yaml (원본), MOCK 없음 ("" 이면 끔)
+  DB_PATH         SQLite 경로 (기본 web_control/data/web_control.db)
+  MOCK_SPEED      MOCK 로봇 이동 배속 (기본 4)
+  START_WAYPOINT  MOCK register_jobs 의 start_waypoint_id (기본 HOME). SIM 에서는 A가 정한다
+  COST_REVISION   MOCK register_jobs 의 cost_revision (기본 mock-table). SIM 에서는 A가 정한다
 """
 import asyncio
 import json
@@ -17,22 +20,65 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .db import Database
-from .mission_client import MissionClient, MissionInputError, MissionRecoveryPending, MissionTimeout
+from .mission_client import MissionClient, MissionConflict, MissionInputError, MissionRecoveryPending, MissionTimeout
 from .requests_service import RequestRejected, RequestService
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+# 공항 SIM 지점·지도는 저장소의 원본(main, PR #24)을 그대로 쓴다 — 사본을 두지 않아 어긋날 일이 없다
+AIRPORT_ASSETS = BASE_DIR.parent / "experiments" / "airport_sim" / "assets"
+DEFAULT_WAYPOINTS = {"MOCK": BASE_DIR / "config" / "waypoints.json",
+                     "SIM": AIRPORT_ASSETS / "waypoints.yaml"}
+_ROLE = {"HOME": "출발·대기·최종 복귀", "S": "수거 거점", "G": "탑승구 (전달)"}
 
 
-def _waypoint_file() -> dict:
-    return json.loads((BASE_DIR / "config" / "waypoints.json").read_text(encoding="utf-8"))
+def waypoint_config(path: str | Path | None = None) -> dict:
+    """지점 파일을 읽어 {waypoints, source, pickups, dropoffs} 로 돌려준다.
+    .json: E 기존 형식 (MOCK). .yaml: A·C·D 공용 형식 {frame_id, waypoints: {ID: {x, y, yaw}}} (공항 SIM).
+    공항 지점은 S*를 수거, G*를 전달 후보로 둔다 (기획안: 수거 거점 → 탑승구)."""
+    path = Path(path or DEFAULT_WAYPOINTS["MOCK"])
+    text = path.read_text(encoding="utf-8")
+    if path.suffix in (".yaml", ".yml"):
+        import yaml
+        raw = yaml.safe_load(text)["waypoints"]
+        wps = [{"id": k, "x": float(v["x"]), "y": float(v["y"]), "yaw": float(v.get("yaw", 0.0)),
+                "role": _ROLE.get(k, _ROLE.get(k[:1], ""))} for k, v in raw.items()]
+        pickups = [w["id"] for w in wps if w["id"].startswith("S")]
+        dropoffs = [w["id"] for w in wps if w["id"].startswith("G")]
+        source = f"{path.name} (A·C·D 공용 지점 파일 형식)"
+    else:
+        data = json.loads(text)
+        wps, source = data["waypoints"], data.get("source", "")
+        pickups = dropoffs = [w["id"] for w in wps]
+    return {"waypoints": wps, "source": source, "pickups": pickups or [w["id"] for w in wps],
+            "dropoffs": dropoffs or [w["id"] for w in wps]}
 
 
-def load_waypoints() -> dict:
-    return {w["id"]: w for w in _waypoint_file()["waypoints"]}
+DEFAULT_MAPS = {"SIM": AIRPORT_ASSETS / "airport.yaml"}
+
+
+def map_config(path: str | Path | None) -> dict | None:
+    """Nav2 지도 yaml(+pgm)을 화면 배경용으로 읽는다. 지도는 표시만 하고 E가 경로·좌표를 계산하지 않는다."""
+    if not path:
+        return None
+    import yaml
+    path = Path(path)
+    meta = yaml.safe_load(path.read_text(encoding="utf-8"))
+    image = (path.parent / meta["image"]).resolve()
+    if not image.is_file():
+        raise FileNotFoundError(f"지도 이미지가 없습니다: {image}")
+    return {"image": image, "resolution": float(meta["resolution"]),
+            "origin": [float(v) for v in meta["origin"][:2]], "negate": int(meta.get("negate", 0)),
+            "occupied_thresh": float(meta.get("occupied_thresh", 0.65)), "free_thresh": float(meta.get("free_thresh", 0.25)),
+            "source": path.name}
+
+
+def load_waypoints(path: str | Path | None = None) -> dict:
+    return {w["id"]: w for w in waypoint_config(path)["waypoints"]}
 
 
 class JobIn(BaseModel):
@@ -61,17 +107,25 @@ class RecoveryIn(BaseModel):
 
 
 def create_app(db_path: str | Path | None = None, client: MissionClient | None = None,
-               run_mode: str | None = None, auto_sync: bool | None = None) -> FastAPI:
+               run_mode: str | None = None, auto_sync: bool | None = None,
+               waypoints_file: str | Path | None = None, map_file: str | Path | None = None) -> FastAPI:
     """테스트에서 임시 DB·A 대역을 넣어 만들 수 있도록 팩토리로 둔다."""
     run_mode = (run_mode or os.getenv("RUN_MODE", "MOCK")).upper()
-    waypoints = load_waypoints()
-    waypoint_source = _waypoint_file().get("source", "")
+    if run_mode not in DEFAULT_WAYPOINTS:
+        raise RuntimeError(f"RUN_MODE={run_mode} 는 아직 없습니다 (MOCK 또는 SIM)")
+    wp_conf = waypoint_config(waypoints_file or os.getenv("WAYPOINTS_FILE") or DEFAULT_WAYPOINTS[run_mode])
+    waypoints = {w["id"]: w for w in wp_conf["waypoints"]}
+    waypoint_source = wp_conf["source"]
+    map_path = map_file if map_file is not None else os.getenv("MAP_FILE", DEFAULT_MAPS.get(run_mode, ""))
+    map_conf = map_config(map_path)
     db_path = db_path or os.getenv("DB_PATH", BASE_DIR / "data" / "web_control.db")
     if client is None:
-        if run_mode != "MOCK":
-            raise RuntimeError("SIM/REAL 연동(MissionClient 실제 구현)은 P-003 결정 전이라 아직 없습니다. RUN_MODE=MOCK 으로 실행하세요")
-        from .mock_mission import MockMissionManager
-        client = MockMissionManager(waypoints, speed_scale=float(os.getenv("MOCK_SPEED", "4")))
+        if run_mode == "SIM":
+            from .http_mission import DEFAULT_URL, HttpMissionClient
+            client = HttpMissionClient(os.getenv("A_GATEWAY_URL", DEFAULT_URL), timeout=float(os.getenv("A_TIMEOUT", "3")))
+        else:
+            from .mock_mission import MockMissionManager
+            client = MockMissionManager(waypoints, speed_scale=float(os.getenv("MOCK_SPEED", "4")))
 
     if auto_sync is None:
         auto_sync = os.getenv("AUTO_SYNC", "1") != "0"
@@ -146,8 +200,23 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
     # ------------------------------------------------------------ 조회
     @app.get("/api/config")
     def get_config():
+        a_decides = run_mode != "MOCK"   # SIM: 시작 지점·비용표 버전은 A가 정한다 (a_state.cost_revision 표시)
         return {"run_mode": run_mode, "waypoints": list(waypoints.values()),
-                "waypoint_source": waypoint_source, "start_waypoint": start_waypoint, "cost_revision": cost_revision}
+                "pickups": wp_conf["pickups"], "dropoffs": wp_conf["dropoffs"],
+                "waypoint_source": waypoint_source,
+                "start_waypoint": None if a_decides else start_waypoint,
+                "cost_revision": None if a_decides else cost_revision,
+                "map": None if map_conf is None else {
+                    "image_url": "/api/map/image", "resolution": map_conf["resolution"], "origin": map_conf["origin"],
+                    "negate": map_conf["negate"], "occupied_thresh": map_conf["occupied_thresh"],
+                    "free_thresh": map_conf["free_thresh"], "source": map_conf["source"]}}
+
+    @app.get("/api/map/image")
+    def get_map_image():
+        """Nav2 점유 격자 원본(PGM)을 그대로 준다. 화면(app.js)이 읽어 배경으로 그린다."""
+        if map_conf is None:
+            raise HTTPException(404, "지도가 설정되지 않았습니다")
+        return FileResponse(map_conf["image"], media_type="image/x-portable-graymap")
 
     @app.get("/api/state")
     async def get_state():
@@ -173,8 +242,9 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
     # ------------------------------------------------------------ Job 요청 (E → A)
     @app.post("/api/job-requests", status_code=201)
     async def create_job_request(body: JobIn):
-        if body.pickup not in waypoints or body.dropoff not in waypoints:
-            raise HTTPException(422, f"등록되지 않은 지점입니다 (가능: {', '.join(waypoints)})")
+        if body.pickup not in wp_conf["pickups"] or body.dropoff not in wp_conf["dropoffs"]:
+            raise HTTPException(422, f"선택할 수 없는 지점입니다 (수거: {', '.join(wp_conf['pickups'])} / "
+                                     f"전달: {', '.join(wp_conf['dropoffs'])})")
         if body.pickup == body.dropoff:
             raise HTTPException(422, "수거 지점과 전달 지점이 같습니다")
         return await svc.request_job(body.pickup, body.dropoff)
@@ -198,6 +268,8 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             result = await client.request_mission_run(body.mission_id)
         except MissionInputError as e:
             raise HTTPException(422, f"A 입력 오류: {e}")
+        except MissionConflict as e:
+            raise HTTPException(409, f"A 충돌: {e}")
         except MissionRecoveryPending as e:
             raise HTTPException(503, f"A 복구 확인 중: {e}")
         except MissionTimeout as e:

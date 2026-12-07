@@ -14,14 +14,22 @@
   - E가 주문마다 고유한 job_id를 만들고, 기록할 때 함께 저장한다 → 재전송해도 같은 job_id·step_id
   - A는 같은 job_id를 다시 받으면 'duplicate job or step'으로 거부한다. 이 job_id는 이 주문 기록에서만
     만들어지므로, 재전송(시도 2회 이상)에서 이 응답이 오면 앞선 전송이 이미 등록된 것으로 보고 ACCEPTED 처리한다.
-    [초안-팀합의필요] A와 이 해석을 확인해야 한다.
-  - start_waypoint_id·cost_revision 은 아직 누가 넣을지 미정이라 서버 설정값으로 둔다 (START_WAYPOINT, COST_REVISION).
+    (MOCK 한정 해석. SIM 게이트웨이는 같은 주문 재전송에 같은 응답을 주므로 이 해석을 쓰지 않는다.)
+  - start_waypoint_id·cost_revision 은 MOCK에서만 서버 설정값으로 넣는다 (START_WAYPOINT, COST_REVISION).
+
+SIM(A HTTP 게이트웨이, WEB_SIM.md)에서는:
+  - 처음 보내기 전에 A 상태(/v1/state)에서 mission_id를 읽어 이 기록에 저장하고, 재전송에도 같은 값을 쓴다.
+  - 시작 지점·비용표 버전은 A가 정하므로 E가 보내지 않는다.
+  - 'duplicate' 같은 문구만 보고 접수 성공으로 처리하지 않는다 (같은 주문 재전송에는 A가 같은 응답을 준다).
+  - 409 conflict(다른 미션·다른 주문 내용)는 CONFLICT 로 끝낸다.
 """
 import time
 import uuid
 
 from .db import FINAL_STATUSES, OPEN_STATUSES, Database, now
-from .mission_client import MissionClient, MissionInputError, MissionRecoveryPending, MissionTimeout, job_steps
+from .mission_client import (
+    MissionClient, MissionConflict, MissionInputError, MissionRecoveryPending, MissionTimeout, job_steps,
+)
 
 
 _OPEN_SQL = "(" + ",".join(f"'{x}'" for x in OPEN_STATUSES) + ")"
@@ -56,22 +64,50 @@ class RequestService:
         return await self._send_job(rid)
 
     async def retry_job(self, request_id: str) -> dict:
-        row = self.get_job_request(request_id)
-        if row is None:
-            raise KeyError(request_id)
-        if row["status"] in FINAL_STATUSES:
-            return row  # 이미 결과가 있음 — 다시 보내지 않는다
         return await self._send_job(request_id)
 
     async def _send_job(self, request_id: str) -> dict:
         row = self.get_job_request(request_id)
+        if row is None:
+            raise KeyError(request_id)
+        if row["status"] in FINAL_STATUSES:
+            return row
         self.db.execute("UPDATE job_requests SET attempts=attempts+1, updated_at=? WHERE request_id=?",
                         (now(), request_id))
         steps = job_steps(row["job_id"], row["pickup"], row["dropoff"])
+        mission_id = row["mission_id"]
+        if getattr(self.client, "requires_mission_id", False) and not mission_id:
+            # 처음 보내기 전에 A가 정한 mission_id를 읽어 기록에 저장 → 재전송에도 같은 값 (WEB_SIM.md)
+            try:
+                observed_mission_id = (await self.client.snapshot()).get("mission_id")
+            except Exception as e:
+                observed_mission_id, err = None, f"A 상태 조회 실패 ({type(e).__name__}: {e})"
+            else:
+                err = "A 상태에 mission_id가 없음"
+            if observed_mission_id:
+                self.db.execute(
+                    "UPDATE job_requests SET mission_id=? WHERE request_id=? AND mission_id IS NULL "
+                    f"AND status IN {_OPEN_SQL}", (observed_mission_id, request_id),
+                )
+            # 조회 중 다른 전송이 미션 ID 또는 최종 결과를 저장했을 수 있다.
+            row = self.get_job_request(request_id)
+            if row["status"] in FINAL_STATUSES:
+                return row
+            mission_id = row["mission_id"]
+            if not mission_id:
+                self._mark("job_requests", "request_id", request_id, "UNCONFIRMED", err)
+                await self._changed()
+                return self.get_job_request(request_id)
         try:
-            await self.client.register_jobs(steps, self.start_waypoint_id, self.cost_revision)
+            if mission_id:
+                await self.client.register_jobs(steps, self.start_waypoint_id, self.cost_revision, mission_id=mission_id)
+            else:
+                await self.client.register_jobs(steps, self.start_waypoint_id, self.cost_revision)
+        except MissionConflict as e:
+            self._settle_job(request_id, "CONFLICT", f"A 충돌: {e}")
         except MissionInputError as e:
-            if "duplicate" in str(e) and row["attempts"] >= 1:
+            if (getattr(self.client, "duplicate_means_registered", False)
+                    and "duplicate" in str(e) and row["attempts"] >= 1):
                 # 이 job_id는 이 기록에서만 만들어짐 → 앞선 전송(응답 유실)이 이미 등록함
                 self._settle_job(request_id, "ACCEPTED", f"이미 등록됨 (A: {e})")
             else:
@@ -88,11 +124,12 @@ class RequestService:
         return self.get_job_request(request_id)
 
     def _settle_job(self, request_id, status, reason):
-        mission_id = getattr(self.client, "mission_id", None)
+        # SIM: 보내기 전에 저장한 mission_id를 그대로 둔다. MOCK: 수락되면 대역의 현재 미션을 적는다.
+        mission_id = getattr(self.client, "mission_id", None) if status == "ACCEPTED" else None
         self.db.execute(
-            "UPDATE job_requests SET status=?, mission_id=?, reason=?, last_error=NULL, updated_at=? "
+            "UPDATE job_requests SET status=?, mission_id=COALESCE(mission_id, ?), reason=?, last_error=NULL, updated_at=? "
             f"WHERE request_id=? AND status IN {_OPEN_SQL}",
-            (status, mission_id if status == "ACCEPTED" else None, reason, now(), request_id),
+            (status, mission_id, reason, now(), request_id),
         )
 
     def get_job_request(self, request_id: str) -> dict | None:
@@ -140,6 +177,8 @@ class RequestService:
                         (now(), event_id))
         try:
             outcome = await self.client.handoff(row["event_id"], row["mission_id"], row["step_id"])
+        except MissionConflict as e:
+            self._mark("handoff_events", "event_id", event_id, "CONFLICT", f"A 충돌: {e}")
         except MissionInputError as e:
             self._mark("handoff_events", "event_id", event_id, "REJECTED", f"A 입력 오류: {e}")
         except MissionRecoveryPending as e:
@@ -183,14 +222,18 @@ class RequestService:
         done_steps = {s["step_id"] for s in a_state.get("steps", []) if s.get("status") == "completed"}
         a_jobs = {j["job_id"] for j in a_state.get("jobs", [])}
         recovering = bool(a_state.get("recovery_required"))
+        # SIM 게이트웨이는 같은 요청에 같은 응답을 준다 (WEB_SIM.md) → 결과 미확인 기록은 A가 응답하면 그대로 재전송
+        idempotent = getattr(self.client, "idempotent_resend", False)
         due = []
         for r in self.db.all("SELECT * FROM handoff_events WHERE mission_id=? AND status IN ('UNCONFIRMED','RECOVERY_PENDING')",
                              (a_state["mission_id"],)):
-            if (r["status"] == "UNCONFIRMED" and r["step_id"] in done_steps) or \
+            if (r["status"] == "UNCONFIRMED" and (idempotent or r["step_id"] in done_steps)) or \
                (r["status"] == "RECOVERY_PENDING" and not recovering):
                 due.append(("h", r["event_id"]))
+        never_sent = getattr(self.client, "requires_mission_id", False)
         for r in self.db.all("SELECT * FROM job_requests WHERE status='UNCONFIRMED'"):
-            if r["job_id"] in a_jobs:
+            # SIM: mission_id를 못 읽어 A에 아직 보내지 않은 기록은 A가 다시 응답하면 보낸다
+            if r["job_id"] in a_jobs or (never_sent and r["mission_id"] is None) or (idempotent and r["mission_id"] == a_state["mission_id"]):
                 due.append(("j", r["request_id"]))
         sent, t = 0, time.monotonic()
         for kind, key in due:

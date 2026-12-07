@@ -9,6 +9,53 @@ E 가이드([E_WEB_DASHBOARD.md](../docs/TEAM_GUIDES/E_WEB_DASHBOARD.md)) 1·2�
 - A가 재시작 후 복구 확인 중(`RecoveryPending`)이면 새 인계는 처리되지 않으므로 `RECOVERY_PENDING`으로 두고, 복구 후 같은 ID로 재전송한다 ([mission_manager README](../ros2_ws/src/mission_manager/README.md) "D·E 복구 연동 경계" 3번).
 - 화면의 미션·Job·TaskStep 상태는 **A가 준 값만** 표시한다. E의 기록으로 상태를 확정하지 않는다 (INTERFACES §5.3, §11.4).
 
+## SIM 연결 (A HTTP/JSON 게이트웨이, 공항 단일 주문)
+
+계약: [WEB_SIM.md](../ros2_ws/src/mission_manager/WEB_SIM.md) (PR #25 "A↔E 연결 계약"). 첫 연동 단위는 **미션 1개·주문 1건**이다.
+
+```
+브라우저 ─(기존 E 주소·WebSocket)─▶ E FastAPI ─HTTP/JSON─▶ A 게이트웨이 127.0.0.1:8765 ─▶ C·D·Nav2
+```
+
+| E 동작 | E → A | E 처리 |
+|---|---|---|
+| 화면 갱신 | `GET /v1/state` | `a_state`에 그대로 넣음 |
+| 주문 등록 | `POST /v1/jobs` `{mission_id, job_id, pickup, dropoff}` | 처음 보내기 전에 `/v1/state`의 `mission_id`를 읽어 기록에 저장, 재전송에도 같은 값 |
+| 미션 실행 | `POST /v1/run` `{mission_id}` | A가 허용 여부 결정 |
+| 적재·하역 확인 | `POST /v1/handoffs` `{mission_id, step_id, event_id}` | 끊기면 같은 세 ID로 재전송 |
+
+- 응답: 409 `conflict` → `CONFLICT`, 409 `recovery_pending` → `RECOVERY_PENDING`, 422 → `REJECTED`, 503·5xx·시간 초과·연결 끊김 → `UNCONFIRMED`(같은 요청 재전송)
+- 결과 미확인(`UNCONFIRMED`) 주문·인계는 A가 다시 응답하면 자동 동기화(`AUTO_SYNC`, 2초 간격)로 같은 ID를 재전송한다. 화면의 재전송 버튼으로 바로 보낼 수도 있다. 복구 대기는 A 복구가 끝난 뒤 재전송
+- 시작 지점·비용표 버전은 **A가 정한다** (E가 보내지 않음, 화면은 `a_state.cost_revision` 표시)
+- "duplicate" 같은 문구만 보고 접수 성공으로 처리하지 않는다 (MOCK 전용 해석은 SIM에서 끔)
+- 지점: 공항 SIM 원본 `experiments/airport_sim/assets/waypoints.yaml`(A·C·D 공용, main)을 그대로 읽는다. 수거는 `S1~S4`, 전달은 `G1~G8`만 고를 수 있고 기본 선택은 **S4 → G8**
+- 인계 대기 단계가 PICKUP이면 **적재 확인**, DROPOFF면 **하역 확인** 버튼. HOME 복귀(`current_goal.step_id = null`) → 완료
+- A가 응답하지 않으면 마지막으로 받은 A 상태를 흐리게 보여 주고 시각을 표시한다. 인계 버튼은 그대로 누를 수 있으며, 기록은 `UNCONFIRMED`로 남았다가 A가 돌아오면 같은 ID로 자동 재전송된다(판단은 A가 함)
+- A가 `recovery_required`이면 인계 버튼을 숨기고 실행 버튼을 끈다("복구 확인 중"). A가 D에 기존 목표를 조회해 도착이 확인되면 `recovery_required=false`, `waiting_confirmation=true`로 돌아오고, 화면에 인계 버튼이 다시 나온다. 운영자는 **실행을 다시 요청한 뒤** 인계를 누른다(WEB_SIM.md "G8 하역 대기에서 A 재시작"). E는 따로 복구 조회를 하지 않는다. 복구 중 보낸 인계(`RECOVERY_PENDING`)는 복구가 풀린 뒤 같은 ID로 한 번만 재전송된다
+- 복구 원인을 재시작으로 단정하지 않는다(SIM에서 Nav2 목표 중단으로도 발생). 적재·하역이 모두 끝났는지 함께 표시한다
+- "현재 미션"의 비용표 버전(64자)은 앞 20자만 보이고 마우스를 올리면 전체가 보인다. 완료 뒤 실행 칸은 "종료 (미션 완료)"
+- 화면 오른쪽 위에 접속 주소와 미션 ID 앞 8자리를 표시한다(다른 서버·예전 화면과 혼동 방지)
+- 인계 기록에 **어떤 인계인지(적재 @ S4 / 하역 @ G8)와 주문 구간(S4 → G8)** 을 함께 표시한다. 인계 대기 상자에도 주문 구간을 보여 준다. 이전 미션 기록은 흐리게 표시한다
+- 지도 위 남은 계획은 지점을 직선으로 잇지 않고, **같은 지도(PGM)로 격자 A\*를 돌려 벽과 지도 밖을 피한 예상 경로**로 그린다(0.1 m 격자, 벽에서 0.35 m 띄움). 표시 전용이며 Nav2 실제 경로와 다를 수 있다. 공항 SIM 지점 156쌍 모두 경로를 찾는 것을 확인했다
+- 지도 패널: 공항 SIM 원본 지도 `experiments/airport_sim/assets/airport.yaml`·`.pgm`(Nav2와 같은 파일)을 배경으로 그리고 그 위에 지점·남은 계획을 표시 (표시 전용)
+
+### 실행 (A 게이트웨이와 같은 PC)
+
+A·C·D·Gazebo 준비와 게이트웨이 실행은 WEB_SIM.md와 [공항 SIM README](../experiments/airport_sim/README.md)를 따른다. A 게이트웨이가 `127.0.0.1:8765`에서 받고 있으면:
+
+```bash
+cd web_control && . .venv/bin/activate && pip install -r requirements.txt
+env -u PYTHONPATH RUN_MODE=SIM DB_PATH=/tmp/web_control_sim.db uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+- 게이트웨이가 다른 주소면 `A_GATEWAY_URL=http://127.0.0.1:<포트>` (E 서버 PC에서 본 주소. 다른 PC면 SSH 터널)
+- 새 미션은 새 `DB_PATH`로 시작한다 (A의 `MISSION_DB`와 같은 원칙)
+
+**확인 범위**
+- 가짜 게이트웨이(`tests/test_sim_gateway.py`의 `FakeGateway`, PR #25 `web_gateway.py` `54528af`의 HTTP·복구 규칙을 흉내 냄)로 단위 테스트, 브라우저 클릭 시험(정상 주문, G8 하역 대기 중 A 재시작 → D 확인 → 재실행 → 하역 → `completed`)
+- **SIM (VM 2코어, 2026-11-26~27, PR #25 `e5cd612` + 공항 SIM `9751721` + C + D + Gazebo):** 브라우저로 S4 → G8 → HOME `completed`. 연결 계약 점검 85개(거부·충돌·동시 요청·응답 유실 재전송·A/C/D/E 재시작) 기대대로, 같은 요청이 두 번 반영된 경우 없음. 정상 주행 completed 27/36(실패는 모두 VM 과부하로 인한 Nav2 경로 계산 시간 초과)
+- **아직 실제 A로 하지 않은 것:** PR #25 `54528af`(재시작 시 D 조회 복구)와의 연결 — 공동 확인 항목
+
 ## 빠른 재현 (MOCK, A 테스트 대역)
 
 아래 명령은 작성 시 실제로 실행해 확인했다. 출력의 ID·시각은 실행마다 다르다.
@@ -147,12 +194,16 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 | 환경변수 | 기본값 | 설명 |
 |---|---|---|
-| `RUN_MODE` | `MOCK` | 현재 MOCK만 지원. SIM/REAL은 E↔A 전송 방식(P-003) 확정 후 |
+| `RUN_MODE` | `MOCK` | `MOCK` 또는 `SIM`(A HTTP 게이트웨이, 위 "SIM 연결"). REAL은 미구현 |
 | `DB_PATH` | `web_control/data/web_control.db` | SQLite 경로 (`*.db`는 git 제외) |
 | `MOCK_SPEED` | `4` | MOCK 로봇 이동 배속 |
-| `START_WAYPOINT` | `HOME` | A `register_jobs`의 `start_waypoint_id` [A와 합의 전] |
+| `START_WAYPOINT` | `HOME` | MOCK `register_jobs`의 `start_waypoint_id` (SIM은 A가 정함) |
 | `AUTO_SYNC` | `1` | A 상태와 어긋난 발신 기록을 같은 ID로 자동 재전송 (`0`이면 끔) |
-| `COST_REVISION` | `mock-table` | A `register_jobs`의 `cost_revision` [A와 합의 전] |
+| `COST_REVISION` | `mock-table` | MOCK `register_jobs`의 `cost_revision` (SIM은 A가 정함) |
+| `A_GATEWAY_URL` | `http://127.0.0.1:8765` | SIM: A 게이트웨이 주소 |
+| `A_TIMEOUT` | `3` | SIM: A 응답 대기 초 |
+| `WAYPOINTS_FILE` | MOCK `config/waypoints.json` / SIM `../experiments/airport_sim/assets/waypoints.yaml` | 지점 파일 (.json/.yaml) |
+| `MAP_FILE` | SIM `../experiments/airport_sim/assets/airport.yaml` / MOCK 없음 | 화면 배경 지도 (Nav2 yaml+pgm, `""`이면 끔) |
 
 MOCK에서는 [A 테스트 대역](app/mock_mission.py)이 A 역할을 한다. A 코드(main `92ce3eb`의 `mission_manager`)에 맞춘 범위:
 
@@ -224,16 +275,41 @@ python3 -m pytest -q tests      # lark 오류가 나면: pip install lark
 | `test_known_event_replays_result_during_a_recovery` | 이미 처리된 이벤트는 A 복구 중에도 저장된 결과 재사용 |
 | `test_e_restart_resends_recovery_pending` | E 재시작 시 `RECOVERY_PENDING` 기록도 같은 ID로 복구 |
 
-## API [초안-팀합의필요]
+**SIM (`tests/test_sim_gateway.py`, 가짜 A 게이트웨이)**
+
+| 테스트 | 검증 내용 |
+|---|---|
+| `test_sim_config_offers_airport_pickups_and_gates` | SIM 설정: 수거 S1~S4, 전달 G1~G8, 공항 좌표, 시작 지점·비용표는 A가 정함 |
+| `test_sim_rejects_gate_as_pickup_before_calling_a` | 탑승구를 수거로 고르면 E가 422 (A 호출 없음) |
+| `test_one_order_s4_to_g8_load_unload_and_home` | S4→G8 주문 → 실행 → 적재 → 하역 → HOME 복귀(`step_id` null) → `completed`, 인계 수락 2건, 요청 본문 필드 일치 |
+| `test_handoff_before_arrival_is_rejected_by_a` | 도착 전 인계는 A가 `rejected` |
+| `test_lost_handoff_response_is_resent_with_same_ids` | 인계 응답 유실 → 같은 mission_id·step_id·event_id 재전송 → A 수락 1건 |
+| `test_lost_job_response_is_resent_with_same_mission_and_job` | 주문 응답 유실 → 같은 본문으로 재전송 → `ACCEPTED` |
+| `test_resend_uses_stored_mission_id_not_a_new_one` | 재전송은 저장한 mission_id 사용 (A가 바뀌면 409 → `CONFLICT`, E가 추측하지 않음) |
+| `test_503_unconfirmed_is_not_failure` | 503 unconfirmed → `UNCONFIRMED`, 재전송 후 수락 |
+| `test_recovery_pending_then_resend_after_recovery` | 409 recovery_pending → `RECOVERY_PENDING`, 복구 후 같은 ID 수락 |
+| `test_run_during_recovery_is_503_to_browser` | 복구 중 실행 요청은 브라우저에 503 |
+| `test_second_different_order_is_conflict` | 단일 주문 미션에 다른 주문 → `CONFLICT` |
+| `test_stale_mission_id_on_run_is_409` | 다른 mission_id 실행 요청 → 409 |
+| `test_duplicate_wording_is_not_treated_as_accepted` | 재전송에서 'duplicate' 응답이 와도 SIM에서는 `ACCEPTED`로 해석하지 않음 |
+| `test_state_unreachable_keeps_request_open` | A 연결 실패 시 mission_id를 못 읽으면 보내지 않고 `UNCONFIRMED` |
+| `test_job_not_sent_while_a_down_is_sent_when_a_answers` | 그렇게 남은 주문은 A가 다시 응답하면 자동 동기화로 1번 보내져 `ACCEPTED` |
+| `test_sim_auto_sync_resends_unconfirmed_handoff_a_never_processed` | A가 처리 못 한(503) 인계도 자동 동기화로 같은 event_id 재전송 → 수락 1건, 맞춘 뒤 재전송 없음 |
+| `test_sim_auto_sync_waits_while_a_recovers` | A 복구 중에는 자동 재전송 안 함, 복구 후 1번 |
+| `test_after_completion_run_is_rejected_and_same_order_replays` | 완료 후 실행 요청 거부, 최종 결과가 있는 주문은 다시 보내지 않음 |
+| `test_sim_serves_airport_map_for_background` / `test_mock_has_no_map` | SIM은 공항 지도 원본(PGM)과 해상도·원점을 화면에 제공, MOCK은 지도 없음 |
+
+## API (브라우저 → E)
 
 | 메서드 | 경로 | 설명 |
 |---|---|---|
-| GET | `/api/config` | 실행 모드, 지점, 지점 출처, 시작 지점·비용표 |
+| GET | `/api/config` | 실행 모드, 지점, 수거·전달 후보(`pickups`, `dropoffs`), 지점 출처, 시작 지점·비용표(SIM은 null = A가 정함), 배경 지도(`map`) |
+| GET | `/api/map/image` | 배경 지도 원본 PGM (지도가 없으면 404) |
 | GET | `/api/state` | A 상태(`a_state`: A 상태 값 그대로) + E 발신 기록 |
 | WS | `/ws` | 위 상태를 변경 시 전송 |
 | POST | `/api/job-requests` `{pickup, dropoff}` | Job 요청 (새 request_id) |
 | POST | `/api/job-requests/{request_id}/retry` | 같은 ID 재전송 |
-| POST | `/api/mission/run` `{mission_id}` | 미션 실행 요청 (INTERFACES §11.1). A가 허용 여부 결정. [A 미구현·초안] |
+| POST | `/api/mission/run` `{mission_id}` | 미션 실행 요청 (INTERFACES §11.1). A가 허용 여부 결정 (SIM: A `POST /v1/run`) |
 | POST | `/api/handoffs` `{mission_id, step_id}` | 인계 요청 (새 event_id). 같은 단계에 결과 미확인·수락 기록이 있으면 409 |
 | POST | `/api/handoffs/{event_id}/retry` | 같은 event_id 재전송 (최종 결과가 있으면 재전송하지 않음) |
 | GET | `/api/recovery` | 시작 시 복구한 건수 |
@@ -247,20 +323,22 @@ web_control/
 │   ├── main.py             # FastAPI, create_app() 팩토리 (테스트에서 임시 DB·대역 주입)
 │   ├── db.py               # SQLite: job_requests, handoff_events
 │   ├── requests_service.py # 기록 → 전송 → 결과 / 재전송 / 재시작 복구
-│   ├── mission_client.py   # E→A 계약 (A register_jobs·handoff 모양의 Protocol). 실제 전송 구현은 P-003 이후
+│   ├── mission_client.py   # E→A 계약 (A register_jobs·handoff 모양의 Protocol)
+│   ├── http_mission.py     # SIM: A HTTP/JSON 게이트웨이 어댑터 (WEB_SIM.md)
 │   └── mock_mission.py     # A 테스트 대역 (MOCK 전용)
 ├── static/                 # 관제 화면
-├── config/waypoints.json   # D 공용 지점 사본 (화면 표시용, P-014)
+├── config/waypoints.json   # MOCK: D 공용 지점 사본 (tb3_sandbox, 화면 표시용, P-014)
 └── tests/
 ```
 
 ## 미구현·미검증
 
-- **SIM / REAL 미검증.** 실제 A(`mission_manager`)와의 연동은 전송 방식(P-003) 결정 후. 현재 결과는 MOCK뿐.
-- Job 요청 재전송: A `register_jobs`에는 요청 ID가 없어서, 같은 주문 재전송 시 A의 `duplicate job or step` 거절을 "이미 등록됨"으로
-  해석한다(재전송일 때만). **A와 합의되지 않은 해석**이다 (인계 `event_id`는 ADR-015 확정).
-- 미션 실행 요청은 문서(INTERFACES §11.1·§4.6)에만 있고 A 코드에는 아직 없다. 호출 이름·필드·결과 값, 준비 상태 확인 범위는 A와 합의 필요.
-- A 상태를 E에 넘기는 묶음(`a_state` 모양: 현재 목표, 남은 순서, 단계·Job 상태)은 E 초안이다. A 노드에는 아직 이런 상태 발행이 없다 (INTERFACES §11.2, P-003).
-- A의 인계 원장 영속화는 A가 SQLite 파일 모드로 MOCK 검증(P-012). **A·E 양쪽 프로세스 재시작 후 DB·미션 상태 대조(가이드의 복구 통합)는 전송 방식 결정 후** 진행.
-- 카메라·실제 지도·로봇 위치 표시는 토픽·연결 방식(P-003, P-005) 결정 후.
-- 가이드 3번(운영 화면의 인계 대기/도착 구분, B·C·D 실험 레코드의 환경·설정 버전별 저장·조회)은 다음 PR.
+- **SIM 실제 연결:** 위 "확인 범위" 참고. PR #25 `54528af`의 재시작 복구는 실제 A로 아직 확인하지 않았다(공동 확인 항목).
+- **REAL 미구현.**
+- SIM은 미션 1개·주문 1건 단위다 (A 게이트웨이 범위). 같은 미션에 다른 주문은 A가 409로 거절한다.
+- MOCK의 Job 재전송: 같은 주문 재전송 시 MOCK 대역의 `duplicate job or step` 거절을 "이미 등록됨"으로 해석한다(재전송일 때만, MOCK 한정).
+  SIM에서는 이 해석을 쓰지 않는다 (WEB_SIM.md).
+- A·E 재시작 후 DB·미션 상태 대조는 SIM(VM)에서 했다(A 같은 DB 재시작, E 재시작 복구, 같은 ID 재전송 1회 반영). 가이드의 반복 대조 자동화는 하지 않았다.
+- 카메라·로봇 실시간 위치 표시는 토픽(P-005) 결정 후. A 게이트웨이 상태에는 로봇 위치가 없어 SIM 화면은 지점·현재 목표·남은 계획만 표시한다.
+- 가이드 3번 중 **B·C·D 실험 레코드의 환경·설정 버전별 저장·조회**는 다음 PR. (인계 대기/이동 중 구분 표시는 있음)
+- 다음 PR 후보(VM에서 시험한 기능): 미션 기록 패널, A 거부 사유를 쉬운 말로 표시, 비용표 기반 계획·빈 차 거리 표시

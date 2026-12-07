@@ -24,7 +24,7 @@ header h1 { font-size: 17px; margin: 0 12px 0 0; } header h1 span { font-weight:
 .cam-box { position: relative; aspect-ratio: 16/9; background: #0b0f14; border-radius: 8px; }
 .cam-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; color: #9ca3af; text-align: center; gap: 6px; }
 
-canvas#map { width: 100%; max-width: 400px; display: block; margin: 0 auto; aspect-ratio: 1; border: 1px solid var(--line); border-radius: 8px; background: #fafafa; }
+canvas#map { width: 100%; max-width: 560px; height: auto; display: block; margin: 0 auto; border: 1px solid var(--line); border-radius: 8px; background: #fafafa; }
 .legend { display: flex; gap: 14px; flex-wrap: wrap; margin: 8px 0 4px; font-size: 12px; color: var(--muted); }
 .lg { display: inline-block; width: 16px; height: 4px; margin-right: 5px; vertical-align: middle; border-radius: 2px; }
 .lg.robot { background: var(--blue); width: 10px; height: 10px; border-radius: 50%; }
@@ -62,7 +62,7 @@ td.mono { font-family: ui-monospace, monospace; font-size: 12px; }
 .box.moving { background: #fffbeb; border-color: #fde68a; }
 .box p { margin: 0 0 8px; }
 .kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-size: 13px; margin: 0; }
-.kv dt { color: var(--muted); } .kv dd { margin: 0; }
+.kv dt { color: var(--muted); white-space: nowrap; } .kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 #plan-view { margin-top: 10px; font-size: 13px; }
 .route { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-top: 4px; }
 .route .wp { padding: 2px 7px; border-radius: 4px; background: #f3f4f6; font-size: 12px; }
@@ -70,3 +70,8 @@ td.mono { font-family: ui-monospace, monospace; font-size: 12px; }
 .ok { color: var(--green); } .err { color: var(--red); }
 .banner { margin: 12px 20px 0; padding: 10px 14px; border-radius: 8px; background: #fef3c7; border: 1px solid #fcd34d; color: #92400e; font-size: 13px; }
 .banner[hidden] { display: none; }
+
+[hidden] { display: none !important; }  /* .row 같은 display 규칙보다 hidden 우선 (SIM에서 MOCK 도구 숨김) */
+#where { margin-left: auto; }
+main.stale .area-mission, main.stale .area-map { opacity: .6; }
+tr.other-mission td { opacity: .55; }
