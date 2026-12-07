@@ -5,8 +5,9 @@ E는 이 인터페이스로만 A(Mission Manager)에게 요청하고, A가 확�
   - ros2_ws/src/mission_manager/mission_manager/node.py  (register_jobs, handoff, mission_status, step_status,
                                                           job_status, current_goal, plan_status)
   - ros2_ws/src/mission_manager/README.md "D·E 복구 연동 경계" 3번
-실제 전송 방식(rclpy 직접 / Gateway / rosbridge)은 DECISIONS P-003 [PENDING]이다.
-전송 방식이 정해지면 이 Protocol을 구현하는 어댑터만 추가한다.
+전송 방식: 공항 SIM 단일 주문은 E 백엔드 → A HTTP/JSON 게이트웨이로 정했다 (PR #25, WEB_SIM.md).
+  - MOCK: app/mock_mission.py (A 코드를 흉내 낸 테스트 대역)
+  - SIM : app/http_mission.py (A `mission_web_gateway` 호출)
 
 작업 등록 (A `register_jobs(steps, start_waypoint_id, cost_revision)`)
   - steps: 주문 1건 = TaskStep 2개(수거·전달). 전달 단계의 prerequisite_ids 에 수거 단계 ID를 넣는다.
@@ -45,7 +46,12 @@ class MissionRecoveryPending(Exception):
 
 
 class MissionInputError(Exception):
-    """A가 입력을 거부함 (A 코드의 ValueError). 메시지는 A가 준 그대로 둔다."""
+    """A가 입력을 거부함 (A 코드의 ValueError, 게이트웨이 HTTP 422). 메시지는 A가 준 그대로 둔다."""
+
+
+class MissionConflict(Exception):
+    """A가 요청을 충돌로 거부함 (게이트웨이 HTTP 409 error=conflict).
+    다른 mission_id를 보냈거나, 이미 등록된 주문과 다른 내용을 보냄. 같은 요청을 다시 보내도 결과가 같다."""
 
 
 def job_steps(job_id: str, pickup: str, dropoff: str) -> list[dict]:
@@ -58,8 +64,11 @@ def job_steps(job_id: str, pickup: str, dropoff: str) -> list[dict]:
 
 
 class MissionClient(Protocol):
-    async def register_jobs(self, steps: list[dict], start_waypoint_id: str, cost_revision: str) -> int:
-        """작업 등록. A `register_jobs`와 같은 의미. 입력 오류는 MissionInputError."""
+    async def register_jobs(self, steps: list[dict], start_waypoint_id: str, cost_revision: str,
+                            mission_id: str | None = None) -> int:
+        """작업 등록. A `register_jobs`와 같은 의미. 입력 오류는 MissionInputError.
+        mission_id: SIM 게이트웨이는 E가 처음 보내기 전에 A 상태에서 읽어 기록에 저장한 값을 요구한다
+        (재전송에도 같은 값). MOCK은 쓰지 않는다. start_waypoint_id·cost_revision 은 SIM에서는 A가 정하므로 보내지 않는다."""
 
     async def handoff(self, event_id: str, mission_id: str, step_id: str) -> HandoffOutcome:
         """물품 인계 완료 요청 (INTERFACES §5.2·5.3). A `handoff`와 같은 의미."""
@@ -67,11 +76,11 @@ class MissionClient(Protocol):
     async def request_mission_run(self, mission_id: str) -> dict:
         """미션 실행 요청 (INTERFACES §11.1 "미션 실행 요청", §4.6 "A가 준비 상태를 종합하여 미션 실행 허용 여부를 결정").
         반환 {"outcome": "accepted"|"rejected", "reason": str}. A가 허용하기 전에는 등록된 작업이 있어도 출발하지 않는다.
-        [초안 · A와 합의 전] 호출 이름·필드·결과 값은 A 구현에 맞춰 바꾼다. 같은 요청을 다시 보내도 결과가 같아야 한다."""
+        SIM: A 게이트웨이 `POST /v1/run` (WEB_SIM.md). 같은 요청을 다시 보내도 결과가 같다."""
 
     async def snapshot(self) -> dict:
         """A가 관리하는 상태 조회 (INTERFACES §11.2).
         {"mission_id", "mission_status", "plan_status", "active_version", "cost_revision", "recovery_required",
          "current_goal": {"step_id"|None, "waypoint_id", "plan_version"} | None, "waiting_confirmation",
          "order": [step_id...], "steps": [{TaskStep..., "status"}], "jobs": [{"job_id", "status"}]}
-        [초안-팀합의필요] 묶음 형식은 A와 아직 합의되지 않았다. 필드 의미는 A 코드의 조회 메서드를 따른다."""
+        SIM: A 게이트웨이 `GET /v1/state` 가 이 모양을 준다 (+ source, ready, run_authorized). MOCK 대역도 같은 모양."""

@@ -101,7 +101,9 @@ class MockMissionManager:
         return result
 
     # ---------------------------------------------------------------- MissionClient 구현
-    async def register_jobs(self, steps, start_waypoint_id, cost_revision):
+    duplicate_means_registered = True   # A register_jobs는 같은 job_id 재전송을 'duplicate' 오류로 거부한다 (MOCK 한정 해석)
+
+    async def register_jobs(self, steps, start_waypoint_id, cost_revision, mission_id=None):
         return self._fault(lambda: self._register_jobs(steps, start_waypoint_id, cost_revision))
 
     async def handoff(self, event_id, mission_id, step_id):

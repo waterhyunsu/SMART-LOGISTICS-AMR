@@ -1,4 +1,5 @@
 fastapi>=0.110
 uvicorn[standard]>=0.27
-httpx>=0.27      # 테스트(TestClient)
+httpx>=0.27      # SIM: A 게이트웨이 호출 (테스트 TestClient 겸용)
+pyyaml>=6        # SIM: 공항 지점 YAML
 pytest>=8

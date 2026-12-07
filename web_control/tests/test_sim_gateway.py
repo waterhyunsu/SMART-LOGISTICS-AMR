@@ -1,0 +1,474 @@
+"""SIM: E → A HTTP/JSON 게이트웨이 연결 (PR #25 WEB_SIM.md).
+
+FakeGateway 는 A `mission_web_gateway` 의 HTTP 규칙만 흉내 낸다 (web_gateway.py @ e5cd612).
+  - mission_id 가 다르거나 이미 다른 주문이 있으면 409 conflict, 잘못된 입력은 422
+  - 같은 주문·같은 인계를 다시 보내면 같은 응답
+  - 도착 전 인계는 rejected, 같은 event_id 를 다른 단계에 쓰면 conflict
+  - 복구 중 새 요청은 409 recovery_pending, 저장 예외는 503 unconfirmed
+실제 A·C·D와의 확인은 PR #25 병합 전 공동 확인 항목으로 따로 한다.
+"""
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.http_mission import HttpMissionClient
+from app.main import BASE_DIR, create_app, waypoint_config
+
+AIRPORT = BASE_DIR.parent / "experiments" / "airport_sim" / "assets" / "waypoints.yaml"   # 공용 원본
+
+
+class FakeGateway:
+    def __init__(self, mission_id="MISSION-SIM-1"):
+        self.mission_id = mission_id
+        self.waypoints = set(waypoint_config(AIRPORT)["pickups"] + waypoint_config(AIRPORT)["dropoffs"] + ["HOME"])
+        self.order = None            # (job_id, pickup, dropoff)
+        self.authorized = False
+        self.status = {}             # step_id → pending/executing/waiting_confirmation/completed
+        self.goal = None             # {"step_id", "waypoint_id"} — HOME 복귀는 step_id None
+        self.completed = False
+        self.events = {}             # event_id → (step_id, outcome)
+        self.accepted = []           # 수락된 인계 (A 원장 기록 대신)
+        self.requests = []           # 받은 (method, path, body)
+        self.recovery = False
+        self.drop_next = False       # 처리한 뒤 응답 유실
+        self.fail_next = False       # 503 unconfirmed (처리 안 함)
+
+    # ----------------------------------------------------------- 로봇 진행 (A·C·D·Nav2 대신)
+    def steps(self):
+        job, p, d = self.order
+        return [(f"{job}-PICKUP", "PICKUP", p), (f"{job}-DROPOFF", "DROPOFF", d)]
+
+    def arrive(self):
+        """다음 목표로 출발해 도착 → 인계 대기. 인계가 끝나기 전에는 다음 목표를 내지 않는다."""
+        assert self.authorized and not self.completed
+        assert self.goal is None, "이전 단계 인계 전에는 다음 목표가 없어야 함"
+        for sid, _, wp in self.steps():
+            if self.status[sid] == "pending":
+                self.goal = {"step_id": sid, "waypoint_id": wp}
+                self.status[sid] = "waiting_confirmation"
+                return sid
+        raise AssertionError("남은 단계 없음")
+
+    def home(self):
+        self.goal = {"step_id": None, "waypoint_id": "HOME"}
+
+    def arrive_home(self):
+        self.goal, self.completed, self.authorized = None, True, False
+
+    # ----------------------------------------------------------- HTTP
+    def restart_a(self):
+        """같은 DB로 A 재시작: 진행 중이던 목표가 있으면 복구 확인, 실행 승인 해제 (PR #25 advance)."""
+        self.recovery, self.authorized = True, False
+
+    def d_confirms(self):
+        """D가 기존 목표 도착을 확인 → 복구 해제. 인계 대기는 그대로, 실행은 다시 승인해야 함."""
+        self.recovery = False
+
+    def state(self):
+        steps = [{"job_id": self.order[0], "step_id": sid, "kind": kind, "waypoint_id": wp,
+                  "prerequisite_ids": [] if kind == "PICKUP" else [f"{self.order[0]}-PICKUP"],
+                  "status": self.status[sid]} for sid, kind, wp in self.steps()] if self.order else []
+        waiting = bool(self.goal and self.goal["step_id"] and self.status[self.goal["step_id"]] == "waiting_confirmation")
+        return {"source": "SIM", "mission_id": self.mission_id,
+                "mission_status": "completed" if self.completed else ("returning_home" if self.goal and not self.goal["step_id"] else "active"),
+                "plan_status": "applied" if self.order else "idle", "cost_revision": getattr(self, "rev", "nav2-v1-test"),
+                "active_version": 1 if self.order else 0, "recovery_required": self.recovery,
+                "run_authorized": self.authorized and not self.completed and not self.recovery, "ready": True,
+                "current_goal": dict(self.goal, mission_id=self.mission_id, plan_version=1, attempt_id=None) if self.goal else None,
+                "waiting_confirmation": waiting and not self.recovery, "steps": steps,
+                "order": [s["step_id"] for s in steps if s["status"] == "pending"],
+                "jobs": [{"job_id": self.order[0], "status": "completed" if self.completed else "active"}] if self.order else []}
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        import json
+        body = json.loads(request.content) if request.content else None
+        self.requests.append((request.method, request.url.path, body))
+        if request.method == "GET" and request.url.path == "/v1/state":
+            return httpx.Response(200, json=self.state())
+        if self.fail_next:
+            self.fail_next = False
+            return httpx.Response(503, json={"error": "unconfirmed"})
+        fields = {"/v1/jobs": {"mission_id", "job_id", "pickup", "dropoff"}, "/v1/run": {"mission_id"},
+                  "/v1/handoffs": {"mission_id", "step_id", "event_id"}}[request.url.path]
+        if not isinstance(body, dict) or set(body) != fields or not all(isinstance(v, str) and v.strip() for v in body.values()):
+            return httpx.Response(422, json={"error": "invalid_input", "reason": "required string fields: " + ", ".join(sorted(fields))})
+        if body["mission_id"] != self.mission_id:
+            return httpx.Response(409, json={"error": "conflict", "reason": "mission_id differs from the active mission"})
+        if request.url.path == "/v1/jobs":
+            res = self._jobs(body)
+        elif request.url.path == "/v1/run":
+            res = self._run()
+        else:
+            res = self._handoff(body)
+        if self.drop_next:
+            self.drop_next = False
+            raise httpx.ReadTimeout("응답 유실 (A는 이미 처리함)", request=request)
+        return res
+
+    def _jobs(self, b):
+        if b["pickup"] == b["dropoff"] or not {b["pickup"], b["dropoff"]} <= self.waypoints:
+            return httpx.Response(422, json={"error": "invalid_input", "reason": "choose two distinct waypoints"})
+        order = (b["job_id"], b["pickup"], b["dropoff"])
+        if self.order and self.order != order:
+            return httpx.Response(409, json={"error": "conflict", "reason": "single-order mission already contains a different order"})
+        if not self.order:
+            self.order = order
+            self.status = {sid: "pending" for sid, _, _ in self.steps()}
+        return httpx.Response(200, json={"outcome": "accepted", "mission_id": self.mission_id, "job_id": b["job_id"]})
+
+    def _run(self):
+        if self.recovery:
+            return httpx.Response(409, json={"error": "recovery_pending", "reason": "external step reconciliation required"})
+        if self.completed or not self.order:
+            return httpx.Response(200, json={"outcome": "rejected", "reason": "mission is complete or empty"})
+        if self.authorized:
+            return httpx.Response(200, json={"outcome": "accepted", "reason": "already authorized"})
+        self.authorized = True
+        return httpx.Response(200, json={"outcome": "accepted", "reason": ""})
+
+    def _handoff(self, b):
+        eid, sid = b["event_id"], b["step_id"]
+        if eid in self.events:   # 이미 처리한 인계: 복구 중에도 기존 결과
+            first_step, outcome = self.events[eid]
+            return httpx.Response(200, json={"outcome": outcome if first_step == sid else "conflict"})
+        if self.recovery:
+            return httpx.Response(409, json={"error": "recovery_pending", "reason": "external step reconciliation required"})
+        if self.goal and self.goal["step_id"] == sid and self.status.get(sid) == "waiting_confirmation":
+            self.status[sid], self.goal = "completed", None
+            self.accepted.append(eid)
+            outcome = "accepted"
+        else:
+            outcome = "rejected"   # 도착 전 인계 등
+        self.events[eid] = (sid, outcome)
+        return httpx.Response(200, json={"outcome": outcome})
+
+
+@pytest.fixture
+def gw():
+    return FakeGateway()
+
+
+@pytest.fixture
+def sim(db_path, gw):
+    client = HttpMissionClient("http://a-gateway", transport=httpx.MockTransport(gw.handle))
+    with TestClient(create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False,
+                               waypoints_file=AIRPORT)) as http:
+        yield http
+
+
+def posts(gw, path):
+    return [b for m, p, b in gw.requests if m == "POST" and p == path]
+
+
+def order_and_run(sim, gw):
+    r = sim.post("/api/job-requests", json={"pickup": "S4", "dropoff": "G8"})
+    assert r.status_code == 201 and r.json()["status"] == "ACCEPTED", r.text
+    r = sim.post("/api/mission/run", json={"mission_id": gw.mission_id})
+    assert r.status_code == 200 and r.json()["outcome"] == "accepted", r.text
+    return r
+
+
+# ----------------------------------------------------------------- 설정
+def test_sim_config_offers_airport_pickups_and_gates(sim):
+    c = sim.get("/api/config").json()
+    assert c["run_mode"] == "SIM"
+    assert c["pickups"] == ["S1", "S2", "S3", "S4"]
+    assert c["dropoffs"] == [f"G{i}" for i in range(1, 9)]
+    wp = {w["id"]: w for w in c["waypoints"]}
+    assert (wp["S4"]["x"], wp["S4"]["y"]) == (6.4, -0.1) and (wp["G8"]["x"], wp["G8"]["y"]) == (12.0, -2.0)
+    assert c["cost_revision"] is None and c["start_waypoint"] is None   # A가 정한다
+
+
+def test_sim_rejects_gate_as_pickup_before_calling_a(sim, gw):
+    r = sim.post("/api/job-requests", json={"pickup": "G8", "dropoff": "S4"})
+    assert r.status_code == 422
+    assert posts(gw, "/v1/jobs") == []
+
+
+# ----------------------------------------------------------------- 완료 기준 (WEB_SIM.md)
+def test_one_order_s4_to_g8_load_unload_and_home(sim, gw):
+    order_and_run(sim, gw)
+    job_body = posts(gw, "/v1/jobs")[0]
+    assert job_body == {"mission_id": gw.mission_id, "job_id": job_body["job_id"], "pickup": "S4", "dropoff": "G8"}
+    rec = sim.get("/api/job-requests").json()[0]
+    assert rec["mission_id"] == gw.mission_id and rec["job_id"] == job_body["job_id"]
+
+    step = gw.arrive()                                     # S4 도착 → 적재 대기
+    a = sim.get("/api/state").json()["a_state"]
+    assert step.endswith("-PICKUP") and a["waiting_confirmation"] and a["current_goal"]["step_id"] == step
+    r = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step})
+    assert r.status_code == 201 and r.json()["status"] == "ACCEPTED"
+
+    step = gw.arrive()                                     # G8 도착 → 하역 대기
+    assert step.endswith("-DROPOFF")
+    r = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step})
+    assert r.json()["status"] == "ACCEPTED"
+
+    gw.home()
+    a = sim.get("/api/state").json()["a_state"]
+    assert a["current_goal"]["step_id"] is None and a["mission_status"] == "returning_home"
+    gw.arrive_home()
+    assert sim.get("/api/state").json()["a_state"]["mission_status"] == "completed"
+    assert len(gw.accepted) == 2
+    for b in posts(gw, "/v1/handoffs"):
+        assert set(b) == {"mission_id", "step_id", "event_id"}
+
+
+def test_handoff_before_arrival_is_rejected_by_a(sim, gw):
+    order_and_run(sim, gw)
+    job = posts(gw, "/v1/jobs")[0]["job_id"]
+    r = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": f"{job}-PICKUP"})
+    assert r.json()["status"] == "REJECTED" and gw.accepted == []
+
+
+# ----------------------------------------------------------------- 재전송
+def test_lost_handoff_response_is_resent_with_same_ids(sim, gw):
+    order_and_run(sim, gw)
+    step = gw.arrive()
+    gw.drop_next = True
+    r = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step})
+    h = r.json()
+    assert h["status"] == "UNCONFIRMED"
+    r = sim.post(f"/api/handoffs/{h['event_id']}/retry")
+    assert r.json()["status"] == "ACCEPTED"
+    sent = posts(gw, "/v1/handoffs")
+    assert len(sent) == 2 and sent[0] == sent[1] == {"mission_id": gw.mission_id, "step_id": step, "event_id": h["event_id"]}
+    assert gw.accepted == [h["event_id"]]                 # A 원장에는 한 번만
+
+
+def test_lost_job_response_is_resent_with_same_mission_and_job(sim, gw):
+    gw.drop_next = True
+    r = sim.post("/api/job-requests", json={"pickup": "S4", "dropoff": "G8"})
+    rec = r.json()
+    assert rec["status"] == "UNCONFIRMED" and rec["mission_id"] == gw.mission_id
+    r = sim.post(f"/api/job-requests/{rec['request_id']}/retry")
+    assert r.json()["status"] == "ACCEPTED"
+    sent = posts(gw, "/v1/jobs")
+    assert len(sent) == 2 and sent[0] == sent[1]   # 같은 mission_id·job_id·지점으로 재전송
+    assert sim.get("/api/job-requests").json()[0]["job_id"] == sent[0]["job_id"]
+
+
+def test_resend_uses_stored_mission_id_not_a_new_one(sim, gw):
+    """mission_id 는 처음 보내기 전에 읽어 저장하고, 재전송에는 그 값을 쓴다 (다시 읽지 않음)."""
+    gw.drop_next = True
+    rec = sim.post("/api/job-requests", json={"pickup": "S4", "dropoff": "G8"}).json()
+    first = rec["mission_id"]
+    gw.mission_id = "MISSION-SIM-2"           # A가 새 미션으로 바뀐 경우
+    rec = sim.post(f"/api/job-requests/{rec['request_id']}/retry").json()
+    assert posts(gw, "/v1/jobs")[-1]["mission_id"] == first
+    assert rec["status"] == "CONFLICT"        # A가 409 conflict → E가 추측해 새 미션에 넣지 않음
+
+
+def test_503_unconfirmed_is_not_failure(sim, gw):
+    order_and_run(sim, gw)
+    step = gw.arrive()
+    gw.fail_next = True
+    h = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+    assert h["status"] == "UNCONFIRMED" and "503" in h["last_error"]
+    assert sim.post(f"/api/handoffs/{h['event_id']}/retry").json()["status"] == "ACCEPTED"
+
+
+def test_recovery_pending_then_resend_after_recovery(sim, gw):
+    order_and_run(sim, gw)
+    step = gw.arrive()
+    gw.recovery = True
+    h = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+    assert h["status"] == "RECOVERY_PENDING"
+    gw.recovery = False
+    assert sim.post(f"/api/handoffs/{h['event_id']}/retry").json()["status"] == "ACCEPTED"
+
+
+def test_run_during_recovery_is_503_to_browser(sim, gw):
+    sim.post("/api/job-requests", json={"pickup": "S4", "dropoff": "G8"})
+    gw.recovery = True
+    r = sim.post("/api/mission/run", json={"mission_id": gw.mission_id})
+    assert r.status_code == 503
+
+
+# ----------------------------------------------------------------- 충돌·입력 오류
+def test_second_different_order_is_conflict(sim, gw):
+    order_and_run(sim, gw)
+    r = sim.post("/api/job-requests", json={"pickup": "S1", "dropoff": "G5"})
+    assert r.json()["status"] == "CONFLICT" and "single-order" in r.json()["reason"]
+
+
+def test_stale_mission_id_on_run_is_409(sim, gw):
+    sim.post("/api/job-requests", json={"pickup": "S4", "dropoff": "G8"})
+    r = sim.post("/api/mission/run", json={"mission_id": "MISSION-OLD"})
+    assert r.status_code == 409
+
+
+def test_duplicate_wording_is_not_treated_as_accepted():
+    """계약: '중복'이라는 문구만으로 접수를 성공 처리하지 않는다."""
+    import asyncio
+    from app.db import Database
+    from app.requests_service import RequestService
+
+    calls = []
+
+    def reply(request):
+        if request.url.path == "/v1/state":
+            return httpx.Response(200, json={"mission_id": "M"})
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("응답 유실", request=request)
+        return httpx.Response(422, json={"error": "invalid_input", "reason": "duplicate job or step"})
+
+    async def scenario():
+        client = HttpMissionClient("http://a", transport=httpx.MockTransport(reply))
+        svc = RequestService(Database(":memory:"), client)
+        first = await svc.request_job("S4", "G8")
+        again = await svc.retry_job(first["request_id"])   # 재전송(시도 2회째)에서 'duplicate' 응답
+        return first, again
+
+    first, again = asyncio.run(scenario())
+    assert first["status"] == "UNCONFIRMED"
+    assert again["status"] == "REJECTED"   # MOCK과 달리 '이미 등록됨'으로 해석하지 않는다
+
+
+def test_state_unreachable_keeps_request_open(db_path):
+    def down(request):
+        raise httpx.ConnectError("connection refused", request=request)
+
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(down))
+    with TestClient(create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False,
+                               waypoints_file=AIRPORT)) as http:
+        assert http.get("/api/state").json()["a_connected"] is False
+        rec = http.post("/api/job-requests", json={"pickup": "S4", "dropoff": "G8"}).json()
+        assert rec["status"] == "UNCONFIRMED" and rec["mission_id"] is None
+        assert "A 상태 조회 실패" in rec["last_error"]
+
+
+# ----------------------------------------------------------------- 배경 지도
+def test_sim_serves_airport_map_for_background(sim):
+    m = sim.get("/api/config").json()["map"]
+    assert m["resolution"] == 0.05 and m["origin"] == [-18.0, -7.0]
+    r = sim.get(m["image_url"])
+    assert r.status_code == 200 and r.content.startswith(b"P5\n720 480\n255\n")   # 공항 SIM 원본 PGM 그대로
+
+
+def test_mock_has_no_map(make_client, mock_a):
+    http = make_client(mock_a)
+    assert http.get("/api/config").json()["map"] is None
+    assert http.get("/api/map/image").status_code == 404
+
+
+def test_job_not_sent_while_a_down_is_sent_when_a_answers(db_path, gw):
+    """A 상태를 못 읽어 보내지 못한 주문은 A가 다시 응답하면 자동 동기화로 보낸다 (중복 위험 없음: A에 간 적 없음)."""
+    import asyncio
+    up = {"ok": False}
+
+    def maybe(request):
+        if not up["ok"]:
+            raise httpx.ConnectError("connection refused", request=request)
+        return gw.handle(request)
+
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(maybe))
+    app = create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False, waypoints_file=AIRPORT)
+    with TestClient(app) as http:
+        rec = http.post("/api/job-requests", json={"pickup": "S4", "dropoff": "G8"}).json()
+        assert rec["status"] == "UNCONFIRMED" and posts(gw, "/v1/jobs") == []
+        up["ok"] = True
+        svc = app.state.svc
+        state = http.get("/api/state").json()["a_state"]
+        assert asyncio.run(svc.sync_with_a(state, min_interval=0)) == 1
+        rec = http.get("/api/job-requests").json()[0]
+        assert rec["status"] == "ACCEPTED" and rec["mission_id"] == gw.mission_id
+        assert len(posts(gw, "/v1/jobs")) == 1
+
+
+def test_sim_auto_sync_resends_unconfirmed_handoff_a_never_processed(db_path, gw):
+    """SIM: A가 처리하지 못한(503) 인계도 같은 event_id로 자동 재전송 → 1번만 수락 (게이트웨이는 같은 요청에 같은 응답)."""
+    import asyncio
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(gw.handle))
+    app = create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False, waypoints_file=AIRPORT)
+    with TestClient(app) as http:
+        order_and_run(http, gw)
+        step = gw.arrive()
+        gw.fail_next = True
+        h = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+        assert h["status"] == "UNCONFIRMED" and gw.accepted == []
+        state = http.get("/api/state").json()["a_state"]
+        assert asyncio.run(app.state.svc.sync_with_a(state, min_interval=0)) == 1
+        assert http.get("/api/handoffs").json()[0]["status"] == "ACCEPTED"
+        assert gw.accepted == [h["event_id"]]
+        state = http.get("/api/state").json()["a_state"]
+        assert asyncio.run(app.state.svc.sync_with_a(state, min_interval=0)) == 0   # 맞춘 뒤에는 더 보내지 않음
+
+
+def test_sim_auto_sync_waits_while_a_recovers(db_path, gw):
+    import asyncio
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(gw.handle))
+    app = create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False, waypoints_file=AIRPORT)
+    with TestClient(app) as http:
+        order_and_run(http, gw)
+        step = gw.arrive()
+        gw.recovery = True
+        h = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+        assert h["status"] == "RECOVERY_PENDING"
+        state = http.get("/api/state").json()["a_state"]
+        assert asyncio.run(app.state.svc.sync_with_a(state, min_interval=0)) == 0
+        gw.recovery = False
+        state = http.get("/api/state").json()["a_state"]
+        assert asyncio.run(app.state.svc.sync_with_a(state, min_interval=0)) == 1
+        assert gw.accepted == [h["event_id"]]
+
+
+def test_after_completion_run_is_rejected_and_same_order_replays(sim, gw):
+    """A 게이트웨이 시험(test_web_gateway.py)과 같은 완료 후 동작: 실행 거부, 같은 주문 재전송은 같은 응답."""
+    order_and_run(sim, gw)
+    for _ in range(2):
+        step = gw.arrive()
+        assert sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()["status"] == "ACCEPTED"
+    gw.home(); gw.arrive_home()
+    r = sim.post("/api/mission/run", json={"mission_id": gw.mission_id}).json()
+    assert r["outcome"] == "rejected"
+    rec = sim.get("/api/job-requests").json()[0]
+    assert sim.post(f"/api/job-requests/{rec['request_id']}/retry").json()["status"] == "ACCEPTED"   # 이미 최종 → 다시 안 보냄
+
+
+# ----------------------------------------------------------------- PR #25 공동 확인 2: G8 하역 대기 중 A 재시작
+def _to_g8_waiting(http, gw):
+    order_and_run(http, gw)
+    step = gw.arrive()
+    assert http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()["status"] == "ACCEPTED"
+    return gw.arrive()                                     # G8 도착 → 하역 대기
+
+
+def test_g8_restart_then_d_confirms_then_rerun_and_unload(sim, gw):
+    """WEB_SIM.md(PR #25 54528af): 재시작 → 복구 중(하역 버튼·실행 없음) → D 확인 → 하역 대기 복귀 → 실행 재승인 → 하역 → HOME."""
+    step = _to_g8_waiting(sim, gw)
+    gw.restart_a()
+    a = sim.get("/api/state").json()["a_state"]
+    assert a["recovery_required"] and not a["waiting_confirmation"] and not a["run_authorized"]
+    assert sim.post("/api/mission/run", json={"mission_id": gw.mission_id}).status_code == 503
+
+    gw.d_confirms()
+    a = sim.get("/api/state").json()["a_state"]
+    assert not a["recovery_required"] and a["waiting_confirmation"] and not a["run_authorized"]
+    assert sim.post("/api/mission/run", json={"mission_id": gw.mission_id}).json()["outcome"] == "accepted"
+    h = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+    assert h["status"] == "ACCEPTED"
+    gw.home(); gw.arrive_home()
+    assert sim.get("/api/state").json()["a_state"]["mission_status"] == "completed"
+    assert len(gw.accepted) == 2                           # 적재 1 + 하역 1, 중복 없음
+
+
+def test_unload_pressed_during_recovery_is_sent_once_with_same_event_after_d_confirms(db_path, gw):
+    """복구 중 하역 요청(API·A 응답 없을 때 버튼)은 RECOVERY_PENDING → D 확인 뒤 같은 event_id로 한 번만 전달."""
+    import asyncio
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(gw.handle))
+    app = create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False, waypoints_file=AIRPORT)
+    with TestClient(app) as http:
+        step = _to_g8_waiting(http, gw)
+        gw.restart_a()
+        h = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+        assert h["status"] == "RECOVERY_PENDING"
+        state = http.get("/api/state").json()["a_state"]
+        assert asyncio.run(app.state.svc.sync_with_a(state, min_interval=0)) == 0   # 복구 중에는 보내지 않음
+        gw.d_confirms()
+        state = http.get("/api/state").json()["a_state"]
+        assert asyncio.run(app.state.svc.sync_with_a(state, min_interval=0)) == 1
+        assert gw.accepted[-1] == h["event_id"] and gw.accepted.count(h["event_id"]) == 1
+        state = http.get("/api/state").json()["a_state"]
+        assert asyncio.run(app.state.svc.sync_with_a(state, min_interval=0)) == 0
