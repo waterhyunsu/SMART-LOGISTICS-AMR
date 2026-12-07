@@ -18,3 +18,15 @@ def test_replan_inherits_existing_bags_and_respects_limit():
         check_payload(["p", *"abcde"], steps, carrying)
     check_payload(["a", "p", *"bcde"], steps, carrying)
     assert carrying == set("abcd")
+
+
+def test_one_bag_limit_is_enforced_at_each_handoff():
+    steps = {
+        "p1": item("one", TaskStep.PICKUP),
+        "d1": item("one", TaskStep.DROPOFF),
+        "p2": item("two", TaskStep.PICKUP),
+        "d2": item("two", TaskStep.DROPOFF),
+    }
+    with pytest.raises(ValueError, match="payload"):
+        check_payload(["p1", "p2", "d1", "d2"], steps, set(), limit=1)
+    check_payload(["p1", "d1", "p2", "d2"], steps, set(), limit=1)

@@ -1,4 +1,4 @@
-"""Run one isolated five-order trial from HOME, with machine-readable evidence."""
+"""Run one isolated airport trial from HOME, with machine-readable evidence."""
 
 import argparse
 from contextlib import ExitStack
@@ -26,7 +26,7 @@ def stop(group):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("policy", choices=("fifo", "optimized"))
+    parser.add_argument("policy", choices=("fifo", "optimized", "one-bag"))
     parser.add_argument("results", type=Path)
     args = parser.parse_args()
     if (not os.getenv("GZ_PARTITION")
@@ -35,7 +35,8 @@ def main():
         parser.error("Choose an isolated ROS domain and Gazebo partition with LOCALHOST discovery.")
     root = args.results.resolve()
     root.mkdir(parents=True, exist_ok=True)
-    prefix = "fifo" if args.policy == "fifo" else "opt"
+    prefix = "opt" if args.policy == "optimized" else args.policy
+    one_bag = args.policy == "one-bag"
     result_path = root / (args.policy + ".json")
     snapshot = root / "cost_snapshot.json"
     check = [sys.executable, "-u", str(HERE / "verify_airport.py")]
@@ -47,7 +48,8 @@ def main():
             return proc
 
         start(["ros2", "launch", str(HERE / "airport.launch.py")], prefix + ".launch.log")
-        subprocess.run([*check, "init"], check=True)
+        with (root / (prefix + ".init.log")).open("x") as stream:
+            subprocess.run([*check, "init"], stdout=stream, stderr=subprocess.STDOUT, check=True)
         if not snapshot.exists():
             subprocess.run([*check, "costs", str(snapshot)], check=True)
         else:
@@ -68,13 +70,28 @@ def main():
         else:
             server = ["ros2", "run", "route_optimizer", "route_optimizer", "--ros-args",
                       "-p", f"cost_snapshot_path:={snapshot}"]
+            if one_bag:
+                server.extend(("-p", "max_payload_bags:=1"))
         start(server, prefix + ".c.log")
         start([sys.executable, "-m", "amr_navigation.gate1_mock", "d", "--ros-args",
                "-p", "use_sim_time:=true", "-p", "wait_for_nav2_before_dispatch:=true",
                "-p", f"waypoints_file:={HERE / 'assets' / 'waypoints.yaml'}"], prefix + ".d.log")
+        scenario = "one-bag" if one_bag else "multi"
         with (root / (args.policy + ".log")).open("x") as stream:
-            subprocess.run([*check, "mission", "multi", str(snapshot), str(result_path)],
+            subprocess.run([*check, "mission", scenario, str(snapshot), str(result_path)],
                            stdout=stream, stderr=subprocess.STDOUT, check=True)
+    if one_bag:
+        from report_runs import audit
+        from verify_airport import ONE_BAG_EXTRA, ONE_BAG_ORDERS
+
+        evidence = audit(result_path, result_path.with_suffix(".trajectory.csv"), snapshot,
+                         root / (prefix + ".d.log"), orders=(*ONE_BAG_ORDERS, ONE_BAG_EXTRA),
+                         limit=1)
+        with (root / "one-bag.audit.json").open("x") as stream:
+            json.dump(evidence, stream, indent=2)
+            stream.write("\n")
+        print(f"PASS: {evidence['goals']} goals, {evidence['accepted_handoffs']} handoffs, "
+              f"peak {evidence['peak_bags']} bag, HOME once")
 
 
 if __name__ == "__main__":
