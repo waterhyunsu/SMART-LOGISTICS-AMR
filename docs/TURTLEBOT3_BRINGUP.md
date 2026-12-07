@@ -42,6 +42,8 @@ ros2 topic type /cmd_vel
 
 **후속 검증**은 필수 TF 연결과 안전 정지, 강의실 정식 지도, Nav2 단일 목표 주행 및 물류 미션이다. 실차 Gate 0 전체 판정은 현장 검증 후 기록한다.
 
+추가 상판 장착 시 [라이다 기둥 가림 검증](LIDAR_POST_OCCLUSION.md)에서 Gazebo 결과와 실차 정지 점검 순서를 확인한다.
+
 ## 공용 PC 수신과 확인용 지도
 
 D 담당이 공용 PC에서 `ROS_DOMAIN_ID=3`으로 LDS-02의 `/scan`을 약 9.7 Hz로 받았다(`base_scan`). `/odom`, `/tf`, `/tf_static`도 수신했다. 메시지 수신과 필수 TF 연결 검증은 별도 항목이다.
