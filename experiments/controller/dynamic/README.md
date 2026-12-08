@@ -136,3 +136,7 @@ for mode in s8-first s8-update; do python3 analysis.py "$out/$mode" RPP --scenes
 ```
 
 [주행 속도·가속도·저크](figures/05-motion.png) · [궤적과 계산 시간](figures/06-controllers.png) · [도착률](figures/07-surprise.png) · [Gazebo 로그 재생](figures/04-gazebo.gif)
+
+## 현재 자세 기반 공항 Gazebo 후속 비교
+
+[실험 절차](ROLLING.md) · [144회 분석과 궤적](data/rolling/README.md)

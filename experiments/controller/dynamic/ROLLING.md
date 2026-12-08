@@ -12,3 +12,23 @@
 ## 방식
 
 지도 좌표에서 직선 방향 s와 수직 방향 d를 사용한다. TF로 추정한 현재 자세에 5차 곡선 시작 위치·기울기를 맞추고 초기 곡률은 0으로 둔다. 라이다에서 통로 안의 알려진 반경을 가진 단일 원기둥을 추정한다. 시뮬레이터 정답은 장면 배치·평가에만 사용한다. 선택한 방향을 유지하고 연결 가능한 남은 경로만 다시 보낸다. 판단이 불가능하면 기존 NavFn 경로를 전달한다. RPP의 속도 제어와 충돌 검사를 유지한다. 일반적인 동적 물체 추적이나 시간 최적 제어는 포함하지 않는다.
+
+## 재현 절차
+
+[실측 결과와 한계](data/rolling/README.md) · [개별 주행 수치](data/rolling/trials.csv)
+
+저장소 루트에서 Jazzy와 빌드된 프로젝트를 불러온다. ROS와 Gazebo가 설치된 독립 SIM 기기에서 실행하고 도메인 50~89가 다른 작업과 겹치지 않는지 확인한다. Python 의존성은 numpy, scipy, matplotlib, pytest 및 기존 공항 SIM 의존성을 사용한다. 실행마다 Git HEAD를 기록한다. 주행 코드와 판단 기준은 a1a3f77에 고정했고 결과 커밋에 집계 도구를 추가했다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source ros2_ws/install/setup.bash
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST OPENBLAS_NUM_THREADS=1
+export PYTHONPATH="$PWD/experiments/controller/dynamic:$PYTHONPATH"
+python3 -m pytest -q experiments/controller
+out=$(mktemp -d)
+cd "$out" || exit 1
+python3 -u -m rolling_stages
+python3 -m rolling_figures
+```
+
+실행기는 완료된 JSON을 건너뛴다. 미완료 로그가 있으면 중단한다. 목표 전송 전 준비 실패인 경우에만 로그를 별도 폴더로 옮기고 같은 출력 폴더에서 재개한다. 주행 중 실패는 결과에 포함한다. 원본 JSON과 로그가 있으면 해당 폴더에서 `python3 -m rolling_report`와 `python3 -m rolling_figures`로 분석만 재실행할 수 있다.
