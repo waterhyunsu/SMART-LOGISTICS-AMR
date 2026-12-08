@@ -32,10 +32,10 @@
 
 | 담당 | 이름 | 개발 영역 |
 |---|---|---|
-| A | 윤현수 | Mission Manager, 상태 머신, 재계획 적용 정책, 통합 |
+| A | 윤현수 | Mission Manager, 상태 머신, 재계획 적용 정책, 통합, 연구 3 제어기 비교 |
 | B | 정지호 | A*·Dijkstra 전역 경로 탐색 비교 및 플래너 검증 |
 | C | 이현수 | 방문 순서 최적화, 재계획 계산, 하드웨어·Bringup |
-| D | 홍근태 | Nav2·AMCL, DWB·RPP, 주행 제어 및 정밀 정렬 |
+| D | 홍근태 | Nav2·AMCL, 주행 제어 및 정밀 정렬 |
 | E | 강연주 | FastAPI, SQLite, 웹 관제 및 실험 데이터 시각화 |
 
 **책임 구분**
@@ -166,7 +166,7 @@ B는 `feat/b-path-planner` 브랜치의 `experiments/path_planner/`에서 실험
 - NavigateToPose 실행 및 피드백 관리
 - 주행 결과·오류·취소 상태 반환
 - Navigation Readiness 검증
-- DWB·RPP 비교 및 주행 안정화
+- 주행 안정화 및 실차 검증 (제어기 비교 실험은 A가 담당)
 - 필요 시 도착 정밀 정렬
 
 **범위 밖**

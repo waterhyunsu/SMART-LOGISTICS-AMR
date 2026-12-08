@@ -42,7 +42,7 @@ cd SMART-LOGISTICS-AMR
 
 - A* vs Dijkstra — 전역 경로 탐색
 - FIFO vs Greedy vs 완전탐색 — 물류 방문 순서 최적화
-- DWB vs Regulated Pure Pursuit — 로컬 주행 제어
+- [DWB vs Regulated Pure Pursuit vs MPPI](experiments/controller/README.md) — 로컬 주행 제어 비교 (A 윤현수)
 
 계획 경로 비용과 실제 주행 거리는 구분하여 측정·분석한다.
 
@@ -50,10 +50,10 @@ cd SMART-LOGISTICS-AMR
 
 | 담당 | 이름 | 주요 책임 |
 |---|---|---|
-| A | 윤현수 | Mission Manager, 재계획 적용 정책, 시스템 통합 |
+| A | 윤현수 | Mission Manager, 재계획 적용 정책, 시스템 통합, 연구 3 제어기 비교 |
 | B | 정지호 | A*·Dijkstra 전역 경로 탐색 |
 | C | 이현수 | 방문 순서 최적화, 재계획 계산, 하드웨어·Bringup |
-| D | 홍근태 | Nav2·AMCL, DWB·RPP, 자율주행 |
+| D | 홍근태 | Nav2·AMCL, 자율주행 |
 | E | 강연주 | FastAPI, 웹 관제, SQLite, 데이터 시각화 |
 
 최종 기술 설계 및 공통 인터페이스 변경 승인권자는 A 담당 팀장이다.

@@ -1,0 +1,8 @@
+# Store bulky raw captures outside the repo. Keep compressed numeric traces.
+*.mcap
+*.db3
+*.bag
+*.mp4
+*.webm
+*.mkv
+rosbag2_*/

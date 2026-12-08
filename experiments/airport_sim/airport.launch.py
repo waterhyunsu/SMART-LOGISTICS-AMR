@@ -79,6 +79,13 @@ def setup(context):
         "sigma_hit": 0.15,
     })
     params["controller_server"]["ros__parameters"]["general_goal_checker"]["xy_goal_tolerance"] = 0.15
+    # Opt-in R3 bench only. Normal airport missions keep the installed profile.
+    profile = LaunchConfiguration("research_controller").perform(context)
+    if profile:
+        if int(os.environ["ROS_DOMAIN_ID"]) in (0, 3):
+            raise RuntimeError("Use an isolated R3 SIM domain")
+        configs = yaml.safe_load((ASSETS.parents[1] / "controller" / "profiles.yaml").read_text())
+        params["controller_server"]["ros__parameters"]["FollowPath"] = configs[profile]
     params_path.write_text(yaml.safe_dump(params))
 
     return [
@@ -116,6 +123,8 @@ def setup(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument("research_controller", default_value="",
+                              choices=["", "DWB", "RPP", "MPPI"]),
         DeclareLaunchArgument("headless", default_value="true"),
         DeclareLaunchArgument("use_rviz", default_value="false"),
         OpaqueFunction(function=setup),

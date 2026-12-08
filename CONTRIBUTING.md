@@ -47,6 +47,7 @@
 | `logistics_msgs` | A 관리, 공통 |
 | `mission_manager` | A |
 | 전역 플래너 연구 코드·설정 | B |
+| 연구 3 로컬 제어기 비교·FOT 연구 | A |
 | `route_optimizer` | C |
 | `amr_bringup` | C |
 | `amr_navigation` | D |
@@ -57,7 +58,7 @@
 - 공통 메시지·서비스 변경: A 승인 및 영향받는 담당자 검토
 - 전역 플래너 설정 변경: B·C·D 영향 확인
 - 센서·Bringup 변경: C 주관, D 영향 확인
-- Nav2·Controller 변경: D 주관, B·C 영향 확인
+- 공통 Nav2·Controller 설정 변경: D 주관, B·C 영향 확인. 격리된 연구 3 실험과 선정 근거 정리는 A 주관(ADR-017)
 - 웹↔Mission Manager 계약 변경: A·E 검토
 - 계획·재계획 계약 변경: A·C 검토
 
