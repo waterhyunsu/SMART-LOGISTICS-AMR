@@ -11,6 +11,7 @@ import subprocess
 from time import perf_counter
 import numpy as np
 import yaml
+from crossing import wait_for_crossing
 
 HERE = Path(__file__).resolve().parent
 PROFILES = yaml.safe_load((HERE.parent/'profiles.yaml').read_text())
@@ -97,7 +98,7 @@ def guard(latched, clearance):
     return latched or clearance <= .12
 
 
-def trial(proc, s, seed, planner=None):
+def trial(proc, s, seed, planner=None, prediction=False):
     p = (0.,0.,0.,0.,0.)
     samples = []
     path = LINE
@@ -110,14 +111,19 @@ def trial(proc, s, seed, planner=None):
         g = gap(p,obs)
         tau = ttc(p,obs)
         cost = 0.
+        yielding = False
+        if prediction:
+            start = perf_counter()
+            yielding = wait_for_crossing(p[0],obs)
+            cost = (perf_counter()-start)*1000
         if planner is not None:
             start = perf_counter()
             path = planner(p,obs,t)
-            cost = (perf_counter()-start)*1000
+            cost += (perf_counter()-start)*1000
         status,v,w,ms,rss,cpu = probe(proc,p,obs,path or [])
         latched = guard(latched, g)
         raw_v, raw_w = v,w
-        hold = path is None
+        hold = path is None or yielding
         path = []
         if hold or latched:
             v = w = 0.
@@ -143,7 +149,7 @@ def trial(proc, s, seed, planner=None):
     return dict(s=s,seed=seed,reason=reason,samples=samples)
 
 
-def run(p, s, seed, out, exe, planner=None):
+def run(p, s, seed, out, exe, planner=None, prediction=False):
     folder = out / f'{p}-{s}-{seed}'
     folder.mkdir()
     cfg = {'bench':{'ros__parameters':{'controller_frequency':20.,
@@ -158,11 +164,11 @@ def run(p, s, seed, out, exe, planner=None):
             cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err) as proc:
         if proc.stdout.readline().strip() != b'READY':
             raise RuntimeError(str(folder))
-        row = trial(proc,s,seed,planner)
+        row = trial(proc,s,seed,planner,prediction)
         proc.stdin.close()
         if proc.wait(timeout=8):
             raise RuntimeError(str(folder))
-    row.update(profile=p,sha=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
+    row.update(profile=p,prediction=prediction,sha=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
                config=hashlib.sha256(params.read_bytes()).hexdigest())
     with gzip.open(folder/'trace.json.gz','wt') as f:
         json.dump(row,f,allow_nan=False)
@@ -175,12 +181,14 @@ if __name__ == '__main__':
     ap.add_argument('--exe',type=Path,default=Path('/tmp/r3-build/probe'))
     ap.add_argument('--seeds',nargs='+',type=int,default=list(range(301,311)))
     ap.add_argument('--profiles',nargs='+',default=list(PROFILES))
+    ap.add_argument('--predict',action='store_true')
+    ap.add_argument('--scenes',nargs='+',type=int,default=list(range(1,8)))
     args = ap.parse_args()
     if os.getenv('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST' or int(os.getenv('ROS_DOMAIN_ID','0')) in (0,3):
         ap.error('isolated test domain required')
     args.out.mkdir()
     for seed in args.seeds:
-        for scene_id in range(1,8):
+        for scene_id in args.scenes:
             for i in range(len(args.profiles)):
                 name = args.profiles[(seed+scene_id+i)%len(args.profiles)]
-                run(name, scene_id, seed, args.out,args.exe)
+                run(name, scene_id, seed, args.out,args.exe,prediction=args.predict)
