@@ -77,7 +77,7 @@ def create_web(url, virtual):
     async def inputs(request):
         if request.method == 'POST':
             if virtual is None:
-                return JSONResponse({'error': 'GPIO mode'}, status_code=403)
+                return JSONResponse({'error': 'read-only sensor input'}, status_code=403)
             if request.headers.get('content-type') != 'application/json':
                 return JSONResponse({}, status_code=415)
             try:
@@ -109,10 +109,11 @@ async def serve(args, stack, node):
     drive = MockDrive(node)
     bridge = LabMission(node, drive, revision, ids)
     pins = BeamPair(stack) if args.gpio else None
-    virtual = None if pins else [False, False]
+    virtual = None if pins or args.ros_input else [False, False]
 
     def update():
-        node.observe_slots(*(pins.read() if pins else virtual))
+        if not args.ros_input:
+            node.observe_slots(*(pins.read() if pins else virtual))
         drive.tick()
         bridge.advance()
 
@@ -145,13 +146,20 @@ async def serve(args, stack, node):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=8012)
-    parser.add_argument('--gpio', action='store_true', help='real local receivers, mock drive only')
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument('--ros-input', action='store_true', help='subscribe to /bag_slots, mock drive only')
+    inputs.add_argument('--gpio', action='store_true', help='real local receivers, mock drive only')
     args = parser.parse_args()
-    os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'OFF'
+    if args.ros_input:
+        if os.getenv('ROS_DOMAIN_ID') in (None, '', '0', '3'):
+            parser.error('Use a dedicated sensor test domain')
+    else:
+        os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'OFF'
     rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
     try:
         with ExitStack() as stack:
             node = MissionManager(namespace='/lab_' + uuid4().hex, parameter_overrides=[
+                Parameter('bag_slot_topic', value='/bag_slots' if args.ros_input else ''),
                 Parameter('monitor_bag_slots', value=True), Parameter('max_payload_bags', value=2)])
             stack.callback(node.destroy_node)
             asyncio.run(serve(args, stack, node))

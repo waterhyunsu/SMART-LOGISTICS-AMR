@@ -18,6 +18,7 @@ setup(
     license='TODO',
     entry_points={'console_scripts': [
         'mission_manager = mission_manager.node:main',
+        'bag_slot_publisher = mission_manager.slot_topic:main',
         'mission_web_gateway = mission_manager.web_gateway:main',
     ]},
     tests_require=['pytest'],

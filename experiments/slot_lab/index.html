@@ -103,7 +103,7 @@ el('confirm').onclick=()=>act(()=>request('/api/handoffs',{mission_id:snap.a_sta
 async function connect(){
   try{virtual=(await request('/lab/inputs')).virtual}
   catch{setTimeout(connect,1500);return}
-  el('source').textContent=virtual?'가상 적외선 입력 · 두 칸 개별 조작':'GPIO 입력 · 가상 조작 잠금';
+  el('source').textContent=virtual?'가상 적외선 입력 · 두 칸 개별 조작':'센서 입력 · 가상 조작 잠금';
   const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
   ws.onmessage=e=>{connected=true;snap=JSON.parse(e.data);render()};
   ws.onclose=()=>{connected=false;render();setTimeout(connect,1500)};

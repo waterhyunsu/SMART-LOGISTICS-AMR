@@ -19,6 +19,7 @@ class MissionState:
         self.handoff_results = {}
         self.add_steps(steps)
         self.slot_jobs = None
+        self.slot_alarm = False
         self.completed = set()
         self.current = None
         self.waiting = False
@@ -196,7 +197,7 @@ class MissionState:
         if mission_id != self.mission_id or step_id != self.current or not self.waiting:
             return False
         if self.slot_jobs is not None:
-            if not verified_slot or verified_slot != self.target_slot():
+            if self.slot_alarm or not verified_slot or verified_slot != self.target_slot():
                 return False
             step = self.steps[step_id]
             self.slot_jobs[verified_slot - 1] = step.job_id if step.kind == TaskStep.PICKUP else None

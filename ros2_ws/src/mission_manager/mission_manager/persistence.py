@@ -58,6 +58,10 @@ class PersistentMission:
         values.setdefault('attempt_id', None)
         values.setdefault('nav_goal_id', None)
         values.setdefault('slot_jobs', None)
+        values.setdefault('slot_alarm', False)
+        if type(values['slot_alarm']) is not bool or (
+                values['slot_alarm'] and values['slot_jobs'] is None):
+            raise ValueError('invalid slot alarm')
         steps = [TaskStep(**step) for step in values['steps']]
         state = MissionState(values['mission_id'], steps)
         if set(values) != set(state.__dict__):
@@ -164,6 +168,15 @@ class PersistentMission:
             return transition
         value = getattr(self._state, name)
         return value if callable(value) else deepcopy(value)
+
+    def set_slot_alarm(self, active):
+        """Persist edges only, including while D reconciliation is pending."""
+        if self._state.slot_jobs is None or type(active) is not bool:
+            raise ValueError('invalid slot alarm')
+        if self._state.slot_alarm != active:
+            candidate = deepcopy(self._state)
+            candidate.slot_alarm = active
+            self._commit(candidate)
 
     def handoff(self, event_id, mission_id, step_id):
         outcome, _ = self.handoff_transition(event_id, mission_id, step_id)

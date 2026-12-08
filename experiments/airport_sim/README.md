@@ -144,3 +144,22 @@ cat "$evidence/two-slots.audit.json"
 초기 주문 S4→G8, S3→G7을 등록하고 첫 전달 주행 중 S4→G6을 추가한다. 가상 적재함 두 칸이 동시에 차는 구간이 있어야 한다. 각 도착에서 실행기가 독립적으로 관리하는 가상 가방 위치와 A의 지정 칸을 대조하고, 감지 신호 변경 후에도 인계 대기 상태인지 검사한 뒤 작업자 확인을 주입한다. 인계 6건, 첫 전달 인계 후 재계획 적용, HOME 포함 서로 다른 UUID 7건의 송신과 성공, 궤적과 비용표를 검증한다. 슬롯 기록은 `two-slots.json`의 각 인계 구간에서 `slot`, `slots_after`로 확인한다.
 
 Gazebo와 Nav2에서 실제로 시뮬레이션하는 부분은 주행이다. 적외선 광학, 실물 가방, GPIO, 직접 누르는 웹 화면, 물리적 정지는 이 실행 범위에 포함되지 않는다.
+
+## 8. 가방 이탈과 목표 취소
+
+Jazzy와 빌드한 워크스페이스를 source한 뒤 저장소 루트에서 실행한다. 실차와 분리된 빈 도메인에서만 사용한다.
+
+```bash
+export ROS_DOMAIN_ID=106 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+export GZ_PARTITION=moveit_slot_stop_106
+evidence="$(mktemp -d)"
+unzip -p experiments/airport_sim/results/measurement_inputs.zip cost_snapshot.json > "$evidence/cost_snapshot.json"
+python3 experiments/airport_sim/run_case.py slot-stop "$evidence"
+cat "$evidence/slot-stop.json"
+```
+
+S4 인계 후 G8로 0.5m 이상 이동하면 가상 1번 칸의 감지가 사라진다. A의 실험용 콜백이 /airport_sim/stop_bag_goal에 해당 UUID를 보내고, D 실험 래퍼는 일치하는 활성 목표만 한 번 취소한다. 취소 요청 자체는 정지 증거가 아니다. Nav2 CANCELED, D의 NO_ACTIVE_GOAL과 지연 송신 없음, Gazebo 위치를 함께 검사한다. 2초 안정화 뒤 가방 신호를 복구하고 다음 2초 동안 최대 위치 변화가 2cm 미만이어야 한다. 이 값은 제동 거리가 아니다.
+
+가방 미복구 또는 승인 누락 시 재시도는 금지한다. 실행기가 작업자 승인을 모의한 뒤 새 시도와 새 UUID로 G8을 다시 요청한다. S4·G8·HOME 도착 오차는 각각 0.40m 이내여야 하며, 인계 2회, D 송신 순서 S4 → G8(취소) → G8 → HOME, 추가 송신 없음을 대조한다. 상세 기록은 slot-stop.d.log와 slot-stop.launch.log에 남는다.
+
+기본 D 노드와 일반 웹 실행에는 이 취소 경로를 연결하지 않는다. 취소 요청 유실, D 장애, 실물 센서와 하드웨어 비상 정지는 실차 안전 검증 대상이다.

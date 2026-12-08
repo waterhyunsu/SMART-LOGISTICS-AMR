@@ -201,3 +201,60 @@ def test_corrupt_slot_map_rejected(tmp_path):
             db.execute('UPDATE mission SET snapshot=?', (json.dumps(snapshot),))
     with pytest.raises(ValueError, match='invalid mission snapshot'):
         PersistentMission(path, 'm', monitor_bag_slots=True)
+
+
+def test_loss_during_travel_survives_restart_at_delivery(tmp_path):
+    path = tmp_path / 'db'
+    with monitored(path) as node:
+        node.observe_slots(False, False)
+        for step, sample in [('a-p', (True, False)), ('b-p', (True, True))]:
+            node.claim_next_goal()
+            node.arrive(step)
+            node.observe_slots(*sample)
+            assert node.handoff(step, node.state.mission_id, step) == 'accepted'
+        assert node.claim_next_goal().step_id == 'a-d'
+        node.observe_slots(False, True)
+        assert node.slot_status()['alarm']
+        node.arrive('a-d')
+    with monitored(path) as node:
+        node.state.reconcile('a-d', arrived=True)
+        node.observe_slots(False, True)
+        assert not node.slot_status()['handoff_ready']
+        assert node.handoff('bad', node.state.mission_id, 'a-d') == 'rejected'
+        node.observe_slots(True, True)
+        node.observe_slots(False, True)
+        assert node.handoff('ok', node.state.mission_id, 'a-d') == 'accepted'
+
+
+def test_stop_request_stays_bound_until_terminal(tmp_path):
+    from mission_manager.navigation_services import NavigationServices
+    with monitored(tmp_path / 'db') as node:
+        stopped = []
+        bridge = NavigationServices(node, request_stop=stopped.append)
+        bridge.dispatch_client.service_is_ready = lambda: True
+        node.observe_slots(False, False)
+        assert bridge.dispatch(node.claim_next_goal())
+        gid = node.state.nav_goal_id
+        bridge._poll()
+        assert not stopped
+        node.observe_slots(None, False)
+        bridge._poll()
+        node.observe_slots(False, False)
+        bridge._poll()
+        assert stopped == [gid, gid]
+        assert node.claim_next_goal() is None
+
+
+def test_alarm_clear_requires_commit_and_stable_samples_do_not_write(tmp_path):
+    with monitored(tmp_path / 'db') as node:
+        node.observe_slots(True, False)
+        revision = node.state.revision
+        node.observe_slots(True, False)
+        assert node.state.revision == revision
+        node.state.db.execute('PRAGMA query_only=ON')
+        with pytest.raises(sqlite3.OperationalError):
+            node.observe_slots(False, False)
+        assert node.state.slot_alarm and not node.payload_ready()
+        node.state.db.execute('PRAGMA query_only=OFF')
+        node.observe_slots(False, False)
+        assert node.state.revision == revision + 1 and node.payload_ready()

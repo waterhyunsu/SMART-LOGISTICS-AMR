@@ -67,7 +67,13 @@ class MissionManager(Node):
         self._beams = (None, None)
         self._sample_time = None
         self._sample_step = None
-        self._slot_alarm = False
+        topic = self.declare_parameter(
+            "bag_slot_topic", "", ParameterDescriptor(read_only=True)).value
+        if topic:
+            if not monitor:
+                raise ValueError("bag_slot_topic requires monitoring")
+            from mission_manager.slot_topic import subscribe
+            subscribe(self, topic)
         self.timeout = self.declare_parameter('optimizer_timeout_sec', 5.0).value
         if not isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError('optimizer_timeout_sec must be finite and positive')
@@ -207,24 +213,24 @@ class MissionManager(Node):
         return NavigationGoal(self.state.mission_id, step_id, self.state.active_version,
                               waypoint, self.state.attempt_id)
 
-    def observe_slots(self, first, second):
+    def observe_slots(self, first, second, *, age=0.0):
         """Receive one local, debounced pair. True means blocked, None means unknown."""
         if self.state.slot_jobs is None:
             raise ValueError('slot monitoring is disabled')
         if any(v is not None and type(v) is not bool for v in (first, second)):
             raise ValueError('expected bool or None per slot')
         self._beams = (first, second)
-        self._sample_time = monotonic()
+        self._sample_time = monotonic() - age
         self._sample_step = (self.state.current if self.state.waiting
                              and not self.state.recovery_required else None)
         expected = tuple(job is not None for job in self.state.slot_jobs)
         if self._beams == expected:
-            self._slot_alarm = False
+            self.state.set_slot_alarm(False)
         elif not self.state.waiting and any(
                 seen is not None and seen != want for seen, want in zip(self._beams, expected)):
-            if not self._slot_alarm:
+            if not self.state.slot_alarm:
                 self.get_logger().warning('Unexpected bag occupancy, further dispatch blocked')
-            self._slot_alarm = True
+            self.state.set_slot_alarm(True)
 
     def slot_status(self):
         jobs = self.state.slot_jobs
@@ -243,11 +249,11 @@ class MissionManager(Node):
                          and not (self.state.waiting and i + 1 == target)
                          for i, seen in enumerate(beams))
         ready = (self.state.waiting and not self.state.recovery_required and target is not None
-                 and self._sample_step == self.state.current and not self._slot_alarm
+                 and self._sample_step == self.state.current and not self.state.slot_alarm
                  and list(beams) == after)
         return {'jobs': jobs, 'occupied': list(beams), 'target_slot': target,
-                'alarm': self._slot_alarm or wrong_slot, 'handoff_ready': ready,
-                'dispatch_ready': not self._slot_alarm and list(beams) == before}
+                'alarm': self.state.slot_alarm or wrong_slot, 'handoff_ready': ready,
+                'dispatch_ready': not self.state.slot_alarm and list(beams) == before}
 
     def payload_ready(self):
         status = self.slot_status()
