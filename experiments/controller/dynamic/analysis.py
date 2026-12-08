@@ -56,6 +56,11 @@ def summarize(r):
 
 
 def records(root):
+    if (root/"traces.jsonl.gz").exists():
+        with gzip.open(root/"traces.jsonl.gz","rt") as src:
+            for line in src:
+                yield json.loads(line)
+        return
     for f in sorted(root.glob('*/*json.gz')):
         with gzip.open(f) as src:
             yield json.load(src)
