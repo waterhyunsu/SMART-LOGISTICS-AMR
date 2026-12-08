@@ -71,10 +71,11 @@ if __name__ == '__main__':
     ap.add_argument('out',type=Path)
     ap.add_argument('--exe',type=Path,default=Path('/tmp/r3-build/probe'))
     ap.add_argument('--seeds',nargs='+',type=int,default=list(range(301,311)))
+    ap.add_argument('--scenes',nargs='+',type=int,default=list(range(1,8)))
     args = ap.parse_args()
     if os.getenv('ROS_AUTOMATIC_DISCOVERY_RANGE')!='LOCALHOST' or int(os.getenv('ROS_DOMAIN_ID','0')) in (0,3):
         ap.error('isolated domain required')
     args.out.mkdir()
     for seed in args.seeds:
-        for s in range(1,8):
+        for s in args.scenes:
             run('RPP',s,seed,args.out,args.exe,planner=Adapter(),prediction=True)

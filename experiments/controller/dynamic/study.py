@@ -42,6 +42,8 @@ def scene(s, seed, t):
         return [(i*.4, k*(.77+dy/2), .21,0.,0.) for k in (-1,1) for i in range(2,10)]
     if s == 7:
         return [(2+dx,i*.40,.23,0.,0.) for i in range(-6,7)]
+    if s == 8:
+        return [] if t < 2. else [bag]
     raise ValueError(s)
 
 

@@ -24,3 +24,9 @@ def test_guard_latches_and_brakes():
     assert guard(False,.11)
     assert guard(True,.5)
     assert not guard(False,.25)
+
+
+def test_unexpected_suitcase_appears_after_departure():
+    for seed in range(301,311):
+        assert scene(8,seed,1.95) == []
+        assert scene(8,seed,2.) == scene(8,seed,24.) == scene(2,seed,0)
