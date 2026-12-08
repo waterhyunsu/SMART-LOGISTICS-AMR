@@ -79,6 +79,17 @@ def drive(node,s,k,route):
     path = RosPath()
     path.header.frame_id = 'map'
     path.poses = [pose(X+x,y,a) for x,y,a in route]
+    if s == 3:
+        # Resolve the transport endpoint before the crossing clock starts.
+        wait(node,lambda:'/world/default/set_pose_vector' in gz.service_list(),12,'pose service absent')
+        warm = Pose_V()
+        model = warm.pose.add()
+        model.name = 'r3_object'
+        model.position.x,model.position.y,model.position.z = actual[0]+X,actual[1],.5
+        model.orientation.w = 1.
+        ok,reply = gz.request('/world/default/set_pose_vector',warm,Pose_V,Boolean,2500)
+        if not ok or not reply.data:
+            raise RuntimeError('pose service unavailable before dispatch')
     start = poses[-1][0]
     goal = FollowPath.Goal(path=path,controller_id='FollowPath',
                            goal_checker_id='general_goal_checker',progress_checker_id='progress_checker')
