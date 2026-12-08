@@ -85,7 +85,7 @@ class WebMission:
         raise InputConflict('last confirmed waypoint unavailable')
 
     def ready(self):
-        return (self.manager.optimizer.service_is_ready()
+        return (self.manager.devices_ready() and self.manager.optimizer.service_is_ready()
                 and self.navigation.dispatch_client.service_is_ready()
                 and self.navigation.lookup_client.service_is_ready())
 
@@ -97,6 +97,9 @@ class WebMission:
             raise RecoveryPending('external step reconciliation required')
         if self.manager.mission_status == 'completed' or not state.steps:
             reason = 'mission is complete or empty'
+        elif not self.manager.devices_ready():
+            self.authorized = False
+            reason = 'hardware or navigation readiness missing'
         elif not state.waiting and not self.manager.payload_ready():
             reason = 'check both bag sensors before dispatch'
         elif self.authorized:
@@ -123,6 +126,9 @@ class WebMission:
                 self.navigation.lookup()
             return
         if not self.authorized:
+            return
+        if not self.manager.devices_ready():
+            self.authorized = False
             return
         if self.manager.mission_status == 'completed':
             self.authorized = False

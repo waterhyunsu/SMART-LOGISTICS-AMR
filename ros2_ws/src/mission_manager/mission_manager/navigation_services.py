@@ -69,6 +69,8 @@ class NavigationServices:
     def __init__(self, manager, *, timeout_sec=5.0, request_stop=None):
         if not isfinite(timeout_sec) or timeout_sec <= 0:
             raise ValueError('navigation timeout must be finite and positive')
+        if manager.readiness is not None and not callable(request_stop):
+            raise ValueError('monitored execution requires a stop adapter')
         self.manager = manager
         self.boundary = NavigationDispatchBoundary(manager)
         self.timeout = timeout_sec
@@ -135,16 +137,28 @@ class NavigationServices:
         """Approve one new attempt after a matching absence report, without sending."""
         return self.boundary.approve_retry(lookup, explicitly_approved=explicitly_approved)
 
-    def _poll(self):
-        # Opt-in SIM adapter. Requesting a cancel is never proof of a stop.
+    def _check_stop(self):
+        # Requesting a cancel is never proof of a stop.
         # Keep requesting the same UUID across a signal bounce or lookup timeout.
         if self.request_stop is not None:
             state = self.manager.state
             gid = state.nav_goal_id
             if gid and not state.waiting and (
-                    self._stopping == gid or not self.manager.payload_ready()):
+                    self._stopping == gid or not self.manager.motion_ready()):
                 self._stopping = gid
-                self.request_stop(gid)
+                if self.manager.readiness is not None and not state.recovery_required:
+                    if self._dispatch is not None:
+                        self._hold_dispatch(self._dispatch)
+                    else:
+                        self.manager.require_dispatch_recovery(self.manager.current_goal(), gid)
+                try:
+                    self.request_stop(gid)
+                except Exception as error:
+                    self.manager.get_logger().error(f'Stop request unconfirmed: {error}',
+                                                    throttle_duration_sec=1.0)
+
+    def _poll(self):
+        self._check_stop()
         self._poll_dispatch()
         self._poll_active_lookup()
         self._poll_lookup()
@@ -223,6 +237,7 @@ class NavigationServices:
         self._finish_dispatch(active)
 
     def _report_event(self, request, response):
+        self._check_stop()
         self._poll_dispatch()
         active = self._dispatch
         goal = self.manager.current_goal()

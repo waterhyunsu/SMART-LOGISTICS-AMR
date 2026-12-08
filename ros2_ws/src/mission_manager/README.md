@@ -255,3 +255,11 @@ A·D·Nav2 UUID 일치, Nav2 `SUCCEEDED`, 지도 좌표의 도착 위치, A의 �
 # ROS 2 Jazzy 및 빌드한 워크스페이스 환경을 적용한 뒤 저장소 루트에서 실행
 python3 -m pytest -q ros2_ws/src/mission_manager/test/test_bag_slots.py
 ```
+
+### 강의실 주행 전 준비
+
+두 칸을 감시하면서 동시에 한 가방만 운반하려면 A와 C에 모두 `max_payload_bags:=1`을 지정한다. 비어 있어야 하는 칸도 검사한다. [정지 점검 절차](REAL_PREFLIGHT.md)에 상판 전후 비교, 칸별 감지 확인, 주행 승인 전 남은 조건을 정리했다.
+
+`MissionManager(readiness=Readiness())`를 사용하는 실행기는 정지 요청 콜백도 연결해야 한다. A의 단일 실행 스레드에서 `observe(hardware, navigation, stamp)`로 두 준비 결과와 **더 오래된 관측의 로컬 단조 시각(초)**을 전달한다. 다른 장치의 시계 값이나 응답 도착 시각으로 대체하지 않는다. 양쪽이 명시적으로 True이고 관측 후 1초 미만일 때만 준비로 본다. 1초는 시험값이다. 운행 중 준비가 끊기면 같은 UUID의 정지를 요청하고 복구 대기한다. 신호가 돌아와도 재송신하지 않는다.
+
+현재 이 연결은 실험용이다. 기존 SIM 게이트웨이의 실행 제한을 유지하며, 일반 실행에서 실제 장치 준비나 구동 정지를 보장하지 않는다.
