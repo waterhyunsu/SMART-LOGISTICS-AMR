@@ -14,7 +14,7 @@ import rclpy
 import yaml
 from gz.transport13 import Node
 from gz.msgs10.pose_v_pb2 import Pose_V
-from gz.msgs10.boolean_pb2 import Boolean
+from contextlib import nullcontext
 from nav2_msgs.action import FollowPath
 from nav_msgs.msg import Odometry, Path as RosPath
 from sensor_msgs.msg import LaserScan
@@ -53,7 +53,14 @@ def prepare(root,obj):
     return launch
 
 
-def drive(node,s,k,route):
+def move(worker,x,y):
+    worker.stdin.write(f'{x} {y}\n')
+    worker.stdin.flush()
+    if worker.stdout.readline().strip() != 'ok':
+        raise RuntimeError('Gazebo pose request did not succeed')
+
+
+def drive(node,s,k,route,worker):
     gz = Node()
     actual = []
     def collect(msg):
@@ -82,14 +89,7 @@ def drive(node,s,k,route):
     if s == 3:
         # Resolve the transport endpoint before the crossing clock starts.
         wait(node,lambda:'/world/default/set_pose_vector' in gz.service_list(),12,'pose service absent')
-        warm = Pose_V()
-        model = warm.pose.add()
-        model.name = 'r3_object'
-        model.position.x,model.position.y,model.position.z = actual[0]+X,actual[1],.5
-        model.orientation.w = 1.
-        ok,reply = gz.request('/world/default/set_pose_vector',warm,Pose_V,Boolean,2500)
-        if not ok or not reply.data:
-            raise RuntimeError('pose service unavailable before dispatch')
+        move(worker,actual[0]+X,actual[1])
     start = poses[-1][0]
     goal = FollowPath.Goal(path=path,controller_id='FollowPath',
                            goal_checker_id='general_goal_checker',progress_checker_id='progress_checker')
@@ -104,14 +104,7 @@ def drive(node,s,k,route):
         t = poses[-1][0]-start
         x,y,r,_,vy = scene(s,k,t)[0]
         if vy and t<9:
-            req = Pose_V()
-            model = req.pose.add()
-            model.name = 'r3_object'
-            model.position.x,model.position.y,model.position.z = x+X,y,.5
-            model.orientation.w = 1.
-            ok,ans = gz.request('/world/default/set_pose_vector',req,Pose_V,Boolean,1000)
-            if not ok or not ans.data:
-                raise RuntimeError('object update failed')
+            move(worker,x+X,y)
         last = t
         if t>25 and not future.done():
             result(node,handle.cancel_goal_async())
@@ -141,7 +134,10 @@ def simulate(p,s,k,out,route):
         try:
             rclpy.init(args=[])
             node = rclpy.create_node('r3_check',parameter_overrides=[Parameter('use_sim_time',value=True)])
-            data = drive(node,s,k,route)
+            with (subprocess.Popen([sys.executable,str(HERE/'move_object.py')],
+                                   stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+                  if s==3 else nullcontext()) as worker:
+                data = drive(node,s,k,route,worker)
             data.update(profile=p,sha=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip())
             (out/'gazebo.json').write_text(json.dumps(data,allow_nan=False))
             print(p,s,k,data['status'],data['code'],data['gap'],len(data['scan_min']),flush=True)
