@@ -120,7 +120,7 @@ def trial(proc, s, seed, planner=None, prediction=False):
             start = perf_counter()
             path = planner(p,obs,t)
             cost += (perf_counter()-start)*1000
-        status,v,w,ms,rss,cpu = probe(proc,p,obs,path or [])
+        status,v,w,ms,rss,cpu = probe(proc,p,obs,LINE if i==0 and path is None else path or [])
         latched = guard(latched, g)
         raw_v, raw_w = v,w
         hold = path is None or yielding
