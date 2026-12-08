@@ -20,7 +20,7 @@ class PersistentMission:
         'bind_nav_goal',
     })
 
-    def __init__(self, path, mission_id):
+    def __init__(self, path, mission_id, *, monitor_bag_slots=False):
         self.db = sqlite3.connect(path)
         self.db.execute('PRAGMA synchronous=FULL')
         self.db.execute(
@@ -37,6 +37,11 @@ class PersistentMission:
                 raise ValueError('invalid mission snapshot') from error
         else:
             self._state = MissionState(mission_id, [])
+            if monitor_bag_slots:
+                self._state.slot_jobs = [None, None]
+        if monitor_bag_slots != (self._state.slot_jobs is not None):
+            self.db.close()
+            raise ValueError('slot monitoring mode differs from stored mission')
         self.recovery_required = bool(self.recovered and (self._state.current or self._state.home_status == 'returning'))
         # Requests and deferred candidates never survive a process restart.
         candidate = deepcopy(self._state)
@@ -52,6 +57,11 @@ class PersistentMission:
         values.setdefault('home_status', 'away')
         values.setdefault('attempt_id', None)
         values.setdefault('nav_goal_id', None)
+        values.setdefault('slot_jobs', None)
+        values.setdefault('slot_alarm', False)
+        if type(values['slot_alarm']) is not bool or (
+                values['slot_alarm'] and values['slot_jobs'] is None):
+            raise ValueError('invalid slot alarm')
         steps = [TaskStep(**step) for step in values['steps']]
         state = MissionState(values['mission_id'], steps)
         if set(values) != set(state.__dict__):
@@ -117,6 +127,13 @@ class PersistentMission:
         values['steps'] = state.steps
         values['completed'] = completed
         state.__dict__.update(values)
+        slots = state.slot_jobs
+        if slots is not None:
+            if not isinstance(slots, list) or len(slots) != 2:
+                raise ValueError('invalid bag slots')
+            jobs = [job for job in slots if job is not None]
+            if len(set(jobs)) != len(jobs) or set(jobs) != state.onboard_jobs():
+                raise ValueError('slot contents disagree with handoffs')
         return state
 
     def _commit(self, candidate):
@@ -152,18 +169,27 @@ class PersistentMission:
         value = getattr(self._state, name)
         return value if callable(value) else deepcopy(value)
 
+    def set_slot_alarm(self, active):
+        """Persist edges only, including while D reconciliation is pending."""
+        if self._state.slot_jobs is None or type(active) is not bool:
+            raise ValueError('invalid slot alarm')
+        if self._state.slot_alarm != active:
+            candidate = deepcopy(self._state)
+            candidate.slot_alarm = active
+            self._commit(candidate)
+
     def handoff(self, event_id, mission_id, step_id):
         outcome, _ = self.handoff_transition(event_id, mission_id, step_id)
         return outcome
 
-    def handoff_transition(self, event_id, mission_id, step_id):
+    def handoff_transition(self, event_id, mission_id, step_id, *, verified_slot=None):
         """Return the ACK and whether this call durably completed the current step."""
         if event_id in self._state.handoff_results:
             return self._state.handoff(event_id, mission_id, step_id), False
         if self.recovery_required:
             raise RecoveryPending('external step reconciliation required after restart')
         candidate = deepcopy(self._state)
-        outcome = candidate.handoff(event_id, mission_id, step_id)
+        outcome = candidate.handoff(event_id, mission_id, step_id, verified_slot=verified_slot)
         completed_now = (outcome == 'accepted' and step_id == self._state.current
                          and candidate.current is None)
         self._commit(candidate)

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MOVEIT · 적재함 테스트</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:16px/1.5 system-ui,sans-serif;color:#122941;background:#eef3f8}
+header{background:#102641;color:white;padding:17px 5%;display:flex;align-items:center;gap:18px}
+b.logo{font:italic 900 26px Arial}i,a{color:#71e4d0}a{margin-left:auto}
+main{max-width:960px;margin:24px auto;padding:0 16px}
+section,article{background:white;border:1px solid #cedae6;border-radius:18px;padding:21px;margin-bottom:16px}
+h1,h2,p{margin:0 0 9px}h1{font-size:28px}h2{font-size:18px}small,p{color:#48627b}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+button{font:inherit;font-weight:700;cursor:pointer;border:1px solid #b3c5d3;border-radius:10px;background:white;color:#183253;padding:11px 16px}
+button[aria-pressed=true],button.primary{background:#006b60;color:white;border-color:#006b60}
+button:disabled{background:#e8eef3;color:#677889;cursor:default;border-color:transparent}
+button:focus-visible{outline:3px solid #fe8d18}
+[data-current=true]{border:2px solid #008575;background:#f2fffa;padding:20px}
+strong{display:block;font-size:27px;margin:8px 0}nav{display:flex;gap:8px;flex-wrap:wrap}
+#confirm{width:100%;font-size:22px;margin-top:8px;padding:16px}
+#note{color:#984909;min-height:24px}#status{color:#007669}
+@media(max-width:700px){.grid{grid-template-columns:1fr;gap:0}header{font-size:13px}main{margin:10px auto}}
+</style>
+<header><b class="logo">MOVE<i>IT</i></b> MOCK · 주행 없음 <a href="/" target="_blank" rel="noopener">관제 열기 ↗</a></header>
+<main>
+<section>
+<small id="source">입력 확인 중</small>
+<h1>두 칸 수하물 인계 테스트</h1>
+<p>주문을 등록하고 실행하세요. 모의 도착 후 지정된 칸의 상태를 바꾸고 인계를 확인하세요.</p>
+<nav><button id="pair" disabled>예시 2건 등록</button><button id="run" disabled>미션 실행</button></nav>
+</section>
+<div class="grid" id="slots"></div>
+<section aria-live="polite"><small id="status">연결 중</small><h1 id="task">상태 수신 대기</h1>
+<p id="note"></p><button class="primary" id="confirm" disabled>인계 대기</button></section>
+<small>예시 주문은 S4 → G8, S3 → G7입니다. 다른 주문은 관제에서 등록하세요. 새 미션은 실행기를 재시작하세요.</small>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+const values=[false,true,null], names=['비어 있음','감지됨','미확인'];
+let virtual, busy=false, connected=false, message='', snap=null;
+async function request(path,data){
+  const res=await fetch(path,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+  const result=await res.json();
+  if(!res.ok || result.status && result.status!=='ACCEPTED' || result.outcome==='rejected')
+    throw Error(result.detail || result.reason || result.status || '요청 결과 확인 필요');
+  return result;
+}
+async function act(fn){
+  if(busy)return;
+  busy=true; message=''; render();
+  try{await fn();snap=await request('/api/state')}
+  catch(e){message=e.message; try{snap=await request('/api/state')}catch{connected=false}}
+  finally{busy=false;render()}
+}
+for(let i=0;i<2;i++){
+  const box=document.createElement('article');
+  box.id='box'+i;
+  box.innerHTML='<h2>'+(i+1)+'번 적재함</h2><strong>—</strong><p></p><nav></nav>';
+  values.forEach((v,j)=>{
+    const b=document.createElement('button'); b.textContent=names[j]; b.disabled=true;
+    b.id='s'+(i+1)+'-'+['0','1','x'][j];
+    b.onclick=()=>act(async()=>{
+      virtual=(await request('/lab/inputs',{slot:i+1,occupied:v})).virtual;
+    });
+    box.querySelector('nav').append(b);
+  });
+  el('slots').append(box);
+}
+function render(){
+  const a=snap?.a_state, s=a?.bag_slots, goal=a?.current_goal;
+  const ok=connected && snap?.a_connected && !!s && !a.recovery_required;
+  const step=a?.steps?.find(x=>x.step_id===goal?.step_id);
+  const action=step?.kind==='PICKUP'?'적재':'하역';
+  const open=snap?.handoffs?.some(h=>h.mission_id===a.mission_id && h.step_id===step?.step_id &&
+    ['PENDING_SEND','UNCONFIRMED','RECOVERY_PENDING','ACCEPTED'].includes(h.status));
+  el('pair').disabled=busy||!ok||a.jobs.length>0;
+  el('run').disabled=busy||!ok||!a.jobs.length||a.run_authorized||a.mission_status==='completed'||
+    a.plan_status!=='applied'||!s.dispatch_ready||!a.ready;
+  for(let i=0;i<2;i++){
+    const box=el('box'+i);
+    box.dataset.current=!!ok&&s.target_slot===i+1;
+    box.querySelector('strong').textContent=ok?names[values.indexOf(s.occupied[i])]:'미확인';
+    box.querySelector('p').textContent=ok?(s.jobs[i]||'확정 주문 없음'):'상태 수신 대기';
+    box.querySelectorAll('button').forEach((b,j)=>{
+      b.disabled=busy||!ok||!virtual;
+      b.setAttribute('aria-pressed',String(!!ok&&values[j]===s.occupied[i]));
+    });
+  }
+  el('status').textContent=ok?'계획 v'+a.active_version+'  ·  주문 '+a.jobs.length+'건  ·  인계 '+a.steps.filter(x=>x.status==='completed').length+'회':'연결 또는 복구 확인 중';
+  el('task').textContent=!ok?'조작 대기':a.mission_status==='completed'?'HOME 복귀 완료':
+    !goal?'실행 대기':!a.waiting_confirmation?goal.waypoint_id+' 모의 이동 중':
+    goal.waypoint_id+' 도착 · '+s.target_slot+'번 칸 '+action;
+  el('note').textContent=message||(!ok?'':s.alarm?'지정 칸과 감지 상태가 다릅니다. 기존 상태를 확인해 주세요.':
+    s.occupied.includes(null)?'센서 미확인 · 두 칸을 확인해 주세요.':open?'기존 인계 기록을 관제에서 확인해 주세요.':'');
+  el('confirm').disabled=busy||!ok||!step||!a.waiting_confirmation||!s.handoff_ready||open;
+  el('confirm').textContent=ok&&step&&a.waiting_confirmation?s.target_slot+'번 칸 '+action+' 확인':'인계 대기';
+}
+el('pair').onclick=()=>act(async()=>{
+ for(const [pickup,dropoff] of [['S4','G8'],['S3','G7']])await request('/api/job-requests',{pickup,dropoff});
+});
+el('run').onclick=()=>act(()=>request('/api/mission/run',{mission_id:snap.a_state.mission_id}));
+el('confirm').onclick=()=>act(()=>request('/api/handoffs',{mission_id:snap.a_state.mission_id,step_id:snap.a_state.current_goal.step_id}));
+async function connect(){
+  try{virtual=(await request('/lab/inputs')).virtual}
+  catch{setTimeout(connect,1500);return}
+  el('source').textContent=virtual?'가상 적외선 입력 · 두 칸 개별 조작':'센서 입력 · 가상 조작 잠금';
+  const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
+  ws.onmessage=e=>{connected=true;snap=JSON.parse(e.data);render()};
+  ws.onclose=()=>{connected=false;render();setTimeout(connect,1500)};
+}
+connect();
+</script>
+</html>

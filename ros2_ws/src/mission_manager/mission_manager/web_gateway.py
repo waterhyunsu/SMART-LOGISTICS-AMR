@@ -97,6 +97,8 @@ class WebMission:
             raise RecoveryPending('external step reconciliation required')
         if self.manager.mission_status == 'completed' or not state.steps:
             reason = 'mission is complete or empty'
+        elif not state.waiting and not self.manager.payload_ready():
+            reason = 'check both bag sensors before dispatch'
         elif self.authorized:
             return {'outcome': 'accepted', 'reason': 'already authorized'}
         elif not self.ready():
@@ -125,7 +127,8 @@ class WebMission:
         if self.manager.mission_status == 'completed':
             self.authorized = False
             return
-        if state.waiting or state.nav_goal_id or not self.ready():
+        if (state.waiting or state.nav_goal_id or not self.ready()
+                or not self.manager.payload_ready()):
             return
         if not state.current and self._pending() != set(state.order):
             if self.manager.request is None:
@@ -151,6 +154,7 @@ class WebMission:
             'prerequisite_ids': list(step.prerequisite_ids), 'status': manager.step_status(step.step_id),
         } for step in state.steps.values()]
         return {
+            **({'bag_slots': manager.slot_status()} if state.slot_jobs is not None else {}),
             'source': 'SIM', 'mission_id': state.mission_id, 'mission_status': manager.mission_status,
             'plan_status': manager.plan_status, 'cost_revision': self.revision,
             'active_version': state.active_version, 'recovery_required': state.recovery_required,

@@ -59,7 +59,21 @@ class MissionManager(Node):
             'max_payload_bags', 0, ParameterDescriptor(read_only=True)).value
         if self.max_payload_bags < 0:
             raise ValueError('max_payload_bags must be nonnegative')
-        self.state = PersistentMission(database, mission_id)
+        monitor = self.declare_parameter(
+            'monitor_bag_slots', False, ParameterDescriptor(read_only=True)).value
+        if monitor and self.max_payload_bags != 2:
+            raise ValueError('two-slot monitoring requires max_payload_bags=2')
+        self.state = PersistentMission(database, mission_id, monitor_bag_slots=monitor)
+        self._beams = (None, None)
+        self._sample_time = None
+        self._sample_step = None
+        topic = self.declare_parameter(
+            "bag_slot_topic", "", ParameterDescriptor(read_only=True)).value
+        if topic:
+            if not monitor:
+                raise ValueError("bag_slot_topic requires monitoring")
+            from mission_manager.slot_topic import subscribe
+            subscribe(self, topic)
         self.timeout = self.declare_parameter('optimizer_timeout_sec', 5.0).value
         if not isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError('optimizer_timeout_sec must be finite and positive')
@@ -199,9 +213,56 @@ class MissionManager(Node):
         return NavigationGoal(self.state.mission_id, step_id, self.state.active_version,
                               waypoint, self.state.attempt_id)
 
+    def observe_slots(self, first, second, *, age=0.0):
+        """Receive one local, debounced pair. True means blocked, None means unknown."""
+        if self.state.slot_jobs is None:
+            raise ValueError('slot monitoring is disabled')
+        if any(v is not None and type(v) is not bool for v in (first, second)):
+            raise ValueError('expected bool or None per slot')
+        self._beams = (first, second)
+        self._sample_time = monotonic() - age
+        self._sample_step = (self.state.current if self.state.waiting
+                             and not self.state.recovery_required else None)
+        expected = tuple(job is not None for job in self.state.slot_jobs)
+        if self._beams == expected:
+            self.state.set_slot_alarm(False)
+        elif not self.state.waiting and any(
+                seen is not None and seen != want for seen, want in zip(self._beams, expected)):
+            if not self.state.slot_alarm:
+                self.get_logger().warning('Unexpected bag occupancy, further dispatch blocked')
+            self.state.set_slot_alarm(True)
+
+    def slot_status(self):
+        jobs = self.state.slot_jobs
+        if jobs is None:
+            return None
+        fresh = self._sample_time is not None and monotonic() - self._sample_time <= 1.0
+        beams = self._beams if fresh else (None, None)
+        before = [job is not None for job in jobs]
+        target = self.state.target_slot()
+        after = before.copy()
+        if target:
+            after[target - 1] = not after[target - 1]
+        # While waiting only the designated slot may change. During travel an
+        # unexpected change must be restored before a handoff can be accepted.
+        wrong_slot = any(seen is not None and seen != before[i]
+                         and not (self.state.waiting and i + 1 == target)
+                         for i, seen in enumerate(beams))
+        ready = (self.state.waiting and not self.state.recovery_required and target is not None
+                 and self._sample_step == self.state.current and not self.state.slot_alarm
+                 and list(beams) == after)
+        return {'jobs': jobs, 'occupied': list(beams), 'target_slot': target,
+                'alarm': self.state.slot_alarm or wrong_slot, 'handoff_ready': ready,
+                'dispatch_ready': not self.state.slot_alarm and list(beams) == before}
+
+    def payload_ready(self):
+        status = self.slot_status()
+        return status is None or status['dispatch_ready']
+
     def claim_next_goal(self):
         """Commit one logical dispatch before returning it to the D adapter."""
-        if (self.state.recovery_required or self.current_goal() is not None or self.request is not None):
+        if (not self.payload_ready() or self.state.recovery_required
+                or self.current_goal() is not None or self.request is not None):
             return None
         if self.candidate is not None:
             self._apply_candidate()
@@ -270,7 +331,7 @@ class MissionManager(Node):
 
     def approve_goal_retry(self, check):
         """Authorize a single retry after D rules out the previous execution."""
-        if (not self.state.recovery_required or self.state.waiting
+        if (not self.payload_ready() or not self.state.recovery_required or self.state.waiting
                 or self._retry_check is None or check != self._retry_check):
             return None
         self.state._commit_recovery_retry(check.attempt_id)
@@ -285,7 +346,10 @@ class MissionManager(Node):
         if not all(isinstance(value, str) and value.strip()
                    for value in (event_id, mission_id, step_id)):
             raise ValueError('event_id, mission_id and step_id must be nonempty strings')
-        outcome, completed_now = self.state.handoff_transition(event_id, mission_id, step_id)
+        slots = self.slot_status()
+        verified = slots['target_slot'] if slots and slots['handoff_ready'] else None
+        outcome, completed_now = self.state.handoff_transition(
+            event_id, mission_id, step_id, verified_slot=verified)
         if completed_now and self.candidate is not None:
             self._apply_candidate()
         return outcome

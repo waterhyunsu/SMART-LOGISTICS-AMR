@@ -66,12 +66,14 @@ class _Dispatch:
 class NavigationServices:
     """Translate wire requests to the existing durable dispatch/recovery API."""
 
-    def __init__(self, manager, *, timeout_sec=5.0):
+    def __init__(self, manager, *, timeout_sec=5.0, request_stop=None):
         if not isfinite(timeout_sec) or timeout_sec <= 0:
             raise ValueError('navigation timeout must be finite and positive')
         self.manager = manager
         self.boundary = NavigationDispatchBoundary(manager)
         self.timeout = timeout_sec
+        self.request_stop = request_stop
+        self._stopping = None
         self.dispatch_client = manager.create_client(DispatchGoal, 'dispatch_goal')
         self.lookup_client = manager.create_client(LookupGoal, 'lookup_goal')
         self.event_service = manager.create_service(
@@ -134,6 +136,15 @@ class NavigationServices:
         return self.boundary.approve_retry(lookup, explicitly_approved=explicitly_approved)
 
     def _poll(self):
+        # Opt-in SIM adapter. Requesting a cancel is never proof of a stop.
+        # Keep requesting the same UUID across a signal bounce or lookup timeout.
+        if self.request_stop is not None:
+            state = self.manager.state
+            gid = state.nav_goal_id
+            if gid and not state.waiting and (
+                    self._stopping == gid or not self.manager.payload_ready()):
+                self._stopping = gid
+                self.request_stop(gid)
         self._poll_dispatch()
         self._poll_active_lookup()
         self._poll_lookup()
