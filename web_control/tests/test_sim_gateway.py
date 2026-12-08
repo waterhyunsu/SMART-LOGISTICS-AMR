@@ -527,3 +527,30 @@ def test_unload_pressed_during_recovery_is_sent_once_with_same_event_after_d_con
         assert gw.accepted[-1] == h["event_id"] and gw.accepted.count(h["event_id"]) == 1
         state = http.get("/api/state").json()["a_state"]
         assert asyncio.run(app.state.svc.sync_with_a(state, min_interval=0)) == 0
+
+
+def test_resume_is_forwarded_once_without_automatic_retry(tmp_path):
+    import json
+    body = {"mission_id": "m", "attempt_id": "old"}
+    sent = []
+
+    def handler(req):
+        if req.method == "GET":
+            return httpx.Response(200, json={"bag_resume": {"slots": [1], "ready": True}})
+        assert req.url.path == "/v1/resume"
+        sent.append(json.loads(req.content))
+        if len(sent) == 1:
+            raise httpx.ReadTimeout("lost")
+        if len(sent) == 2:
+            return httpx.Response(409, json={"error": "recovery_pending"})
+        return httpx.Response(200, json={"outcome": "accepted"})
+
+    client = HttpMissionClient(transport=httpx.MockTransport(handler))
+    with TestClient(create_app(tmp_path / "sim.db", client, "SIM", False)) as api:
+        url = "/api/mission/resume"
+        assert api.get("/api/state").json()["a_state"]["bag_resume"]["ready"]
+        assert api.post(url, json={"mission_id": "m"}).status_code == 422
+        assert api.post(url, json=dict(body, force=True)).status_code == 422
+        for status in (504, 409, 200):
+            assert api.post(url, json=body).status_code == status
+        assert sent == [body] * 3

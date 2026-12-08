@@ -30,7 +30,7 @@ POST 본문은 `application/json`으로 보낸다. E는 최초 전송 전에 A�
 | 미션 실행 | `POST /v1/run` · `{"mission_id":"…"}` | `{"outcome":"accepted" 또는 "rejected","reason":"…"}`. C의 계획 승인과 C·D 서비스 준비를 확인한다. `ready`는 서비스 탐색 결과이며 실제 송신 시 D가 Nav2 상태를 다시 검사한다. 최초 계획 계산 중이면 계획 적용 후 다시 실행을 요청한다. |
 | 적재·하역 확인 | `POST /v1/handoffs` · `{"mission_id":"…","step_id":"JOB-1-PICKUP","event_id":"…"}` | `{"outcome":"accepted" 또는 "rejected" 또는 "conflict"}`. 도착 전 인계는 거부된다. 재전송에는 같은 세 ID를 사용한다. |
 
-다른 미션 ID 또는 같은 `job_id`로 수거·전달 지점을 변경한 요청은 HTTP 409 `error=conflict`, 잘못된 입력은 422다. 중복이라는 문구만으로 접수를 성공 처리하지 않는다. 복구 제한에 걸린 새 요청은 409 `error=recovery_pending`이며, 이미 처리한 인계는 복구 중에도 기존 결과를 받는다. 시간 초과·연결 유실·5xx는 결과 미확인으로 기록하고 같은 요청을 재전송한다. A 재시작 뒤에는 실행 승인을 다시 받아야 하고, 외부 상태 확인이 필요한 목표는 기존 복구 정책을 따른다.
+다른 미션 ID 또는 같은 `job_id`로 수거·전달 지점을 변경한 요청은 HTTP 409 `error=conflict`, 잘못된 입력은 422다. 중복이라는 문구만으로 접수를 성공 처리하지 않는다. 복구 제한에 걸린 새 요청은 409 `error=recovery_pending`이며, 이미 처리한 인계는 복구 중에도 기존 결과를 받는다. 주문·인계의 시간 초과·연결 유실·5xx는 결과 미확인으로 기록하고 같은 요청을 재전송한다. 재출발은 상태를 먼저 조회한다. A 재시작 뒤에는 실행 승인을 다시 받아야 하고, 외부 상태 확인이 필요한 목표는 기존 복구 정책을 따른다.
 
 ## 공항 웹 다중 주문 재현 (초기 2건 + 주행 중 1건)
 
@@ -91,3 +91,30 @@ PR #25의 코드 커밋 `e5cd612`에서 Jazzy 패키지 5개를 빌드했다. `c
 | HOME | `601aa3cd9b984c9a83b91c550d6ea91a` |
 
 공동 시연은 E의 SIM 어댑터가 연결된 브라우저에서 위 절차로 확인한다.
+
+## 가방 이탈 후 재출발 승인 · SIM 전용
+
+[갤럭시 S24 화면 구현 규칙](../../../docs/TEAM_GUIDES/E_TWO_SLOT_UI.md#5-s24-재적재-확인-및-출발-공항-sim)을 참고한다. 브라우저는 E의 `POST /api/mission/resume`을 사용한다. E가 두 필드를 그대로 A의 `POST /v1/resume`에 한 번 전달한다.
+
+- 요청은 `{"mission_id":"…","attempt_id":"…"}`만 받는다. A의 `GET /v1/state`에서 `bag_resume`이 null이면 적용 대상이 아니다. 대상이면 `{"slots":[1],"ready":true}`처럼 누락이 관측된 칸 목록과 현재 승인 가능 여부를 보낸다.
+- A가 이 실행에서 정지를 요청한 주행에 한해 확정 적재 칸의 실제 비어 있음이 관측돼야 한다. 신호 미확인만으로 가방 이탈을 확정하지 않는다. 재시작이나 일반 통신 장애에는 이 버튼을 제공하지 않는다.
+- 승인 시 두 센서와 원장의 일치, 같은 UUID에 대한 D의 NO_ACTIVE_GOAL과 지연 송신 없음, 조회 요청 후 2초 미만, 서비스와 취소 경로 준비를 다시 검사한다. 이 시간은 SIM 시험 기준이다. D 응답은 물리적 정지 증거가 아니다.
+- SQLite에 시도 ID 교체가 반영돼야 200 `{"outcome":"accepted","attempt_id":"새 ID"}`를 반환한다. 기존 실행 루프가 새 UUID로 같은 목적지에 송신한다. 과거 ID는 409 conflict, 준비 미완료는 409 recovery_pending, 잘못된 본문은 422, 저장 오류는 503 unconfirmed다. 응답을 잃으면 상태부터 조회한다. 재출발은 주문·인계 자동 재전송 대상에서 제외한다.
+
+### 선택 실행
+
+격리된 공항 SIM에서 시작한다. 일반 D와 A를 중복 실행하지 않는다. 아래 명령은 저장소 루트 기준이며 터미널마다 Jazzy 환경과 같은 작업공간, LOCALHOST, 실차와 다른 ROS 도메인(0·3 제외), 공항 지도를 사용한다. C는 같은 비용표와 상한 1로 실행한다.
+
+```bash
+# D 전용 터미널. SIM 취소 요청을 받는 기존 실험 래퍼
+python3 experiments/airport_sim/verify_slot_stop.py d --ros-args \
+  -p use_sim_time:=true -p wait_for_nav2_before_dispatch:=true \
+  -p "waypoints_file:=$PWD/experiments/airport_sim/assets/waypoints.yaml"
+
+# A 전용 터미널. COST와 MISSION_DB는 위 실행 절과 같다.
+ros2 run mission_manager mission_web_gateway --sim-bag-stop --cost-snapshot "$COST" \
+  --ros-args -p use_sim_time:=true -p "database_path:=$MISSION_DB" \
+  -p max_payload_bags:=1 -p monitor_bag_slots:=true -p bag_slot_topic:=/bag_slots
+```
+
+E는 RUN_MODE=SIM으로 실행한다. 전용 SIM 도메인에서 단일 모의 발행기가 /bag_slots에 std_msgs/msg/Int8MultiArray를 20Hz로 계속 보낸다. [0,0]으로 출발해 S4 도착 후 [1,0]과 적재 인계를 넣는다. G8 이동 중 [0,0]으로 이탈을 만들고 취소를 확인한다. [1,0] 복원 후 작업자가 재출발을 승인하고 G8 도착 후 [0,0]과 하역 인계를 넣는다. 명령 한 번만 발행하면 1초 후 신호 미확인이 된다. 기본 실행은 SIM 취소 기능이 꺼져 있다. 이 모드로 실차를 구동하지 않는다.

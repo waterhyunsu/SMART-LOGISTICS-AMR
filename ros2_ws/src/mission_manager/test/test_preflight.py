@@ -153,3 +153,91 @@ def test_frozen_stamp_or_stale_sensor_cannot_pass():
     assert not live_stream([now] * 6, now)
     assert not live_stream(fresh, now + 2_000_000_000)
     assert not live_stream(fresh, now - 2_000_000_000)
+
+
+def test_bag_resume_http_requires_current_stop_and_explicit_approval(tmp_path, monkeypatch):
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+    from mission_manager.web_gateway import make_app
+    from mission_manager import navigation_services
+
+    with one_bag(tmp_path / 'db') as node:
+        stopped, sent = [], []
+        nav = NavigationServices(node, request_stop=stopped.append)
+        for client in (node.optimizer, nav.dispatch_client, nav.lookup_client):
+            monkeypatch.setattr(client, 'service_is_ready', lambda: True)
+        from rclpy.task import Future
+        monkeypatch.setattr(nav.dispatch_client, 'call_async',
+                            lambda req: sent.append(req.nav_goal_id) or Future())
+        web = WebMission(node, nav, 'r', {'HOME', 'A'})
+        node.observe_slots(False, False)
+        assert node.arrive(node.claim_next_goal().step_id)
+        node.observe_slots(True, False)
+        mid = node.state.mission_id
+        assert node.handoff('load', mid, 'a-p') == 'accepted'
+        goal = node.claim_next_goal()
+        assert nav.dispatch(goal)
+        body = dict(mission_id=mid, attempt_id=goal.attempt_id)
+
+        def report(observation):
+            lookup = nav.boundary.begin_recovery_lookup()
+            nav._record_lookup(lookup, observation, True)
+
+        async def scenario():
+            async with TestClient(TestServer(make_app(web))) as c:
+                async def state():
+                    return (await (await c.get('/v1/state')).json())['bag_resume']
+
+                async def approve(status, **overrides):
+                    res = await c.post('/v1/resume', json={**body, **overrides})
+                    assert res.status == status, await res.text()
+                    return await res.json()
+
+                assert await state() is None
+                await approve(409)
+                node.observe_slots(None, False)
+                nav._poll()
+                assert stopped == sent and node.state.recovery_required
+                assert await state() is None
+                node.observe_slots(False, False)
+                nav._poll()
+                assert await state() == {'slots': [1], 'ready': False}
+                report(NavigationObservation.NO_ACTIVE_GOAL)
+                await approve(409)
+                node.observe_slots(False, True)
+                await approve(409)
+                node.observe_slots(True, False)
+                report(NavigationObservation.UNKNOWN)
+                await approve(409)
+                report(NavigationObservation.NO_ACTIVE_GOAL)
+                assert (await state())['ready']
+                assert len(sent) == 1
+                await approve(409, attempt_id='stale')
+                await approve(409, mission_id='stale')
+                await approve(422, force='yes')
+                node.observe_slots(None, False)
+                await approve(409)
+                node.observe_slots(True, False)
+                now = [navigation_services.monotonic() + 3.]
+                monkeypatch.setattr(navigation_services, 'monotonic', lambda: now[0])
+                await approve(409)
+                monkeypatch.setattr(nav.lookup_client, 'call_async', lambda req: Future())
+                lookup = nav.lookup()
+                now[0] += 2.1
+                nav._record_lookup(lookup, NavigationObservation.NO_ACTIVE_GOAL, True)
+                await approve(409)
+                report(NavigationObservation.NO_ACTIVE_GOAL)
+                node.state.db.execute('PRAGMA query_only=ON')
+                await approve(503)
+                assert node.current_goal() == goal and len(sent) == 1
+                node.state.db.execute('PRAGMA query_only=OFF')
+                assert (await approve(200))['outcome'] == 'accepted'
+                await approve(409)
+                web.advance()
+                web.advance()
+                assert await state() is None
+                assert len(set(sent)) == len(sent) == 2
+                assert node.current_goal().attempt_id != goal.attempt_id
+                assert node.state.slot_jobs == ['a', None] and node.state.completed == {'a-p'}
+
+        asyncio.run(scenario())

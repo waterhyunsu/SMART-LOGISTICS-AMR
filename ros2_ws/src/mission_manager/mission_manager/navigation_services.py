@@ -76,6 +76,8 @@ class NavigationServices:
         self.timeout = timeout_sec
         self.request_stop = request_stop
         self._stopping = None
+        self._lost_slots = None
+        self._lookup_started = None
         self.dispatch_client = manager.create_client(DispatchGoal, 'dispatch_goal')
         self.lookup_client = manager.create_client(LookupGoal, 'lookup_goal')
         self.event_service = manager.create_service(
@@ -137,6 +139,19 @@ class NavigationServices:
         """Approve one new attempt after a matching absence report, without sending."""
         return self.boundary.approve_retry(lookup, explicitly_approved=explicitly_approved)
 
+    def bag_resume(self):
+        """Only a missing, assigned bag on a goal stopped by this process."""
+        state = self.manager.state
+        if (not self._lost_slots or not state.recovery_required or state.waiting
+                or self._stopping != state.nav_goal_id):
+            return None
+        report = self.last_report
+        ready = (report is not None and report.lookup.nav_goal_id == self._stopping
+                 and report.observation is NavigationObservation.NO_ACTIVE_GOAL
+                 and report.no_pending_dispatch and 0 <= monotonic() - self._lookup_started < 2.0
+                 and self.manager.motion_ready())
+        return {'slots': sorted(self._lost_slots), 'ready': ready}
+
     def _check_stop(self):
         # Requesting a cancel is never proof of a stop.
         # Keep requesting the same UUID across a signal bounce or lookup timeout.
@@ -145,8 +160,15 @@ class NavigationServices:
             gid = state.nav_goal_id
             if gid and not state.waiting and (
                     self._stopping == gid or not self.manager.motion_ready()):
-                self._stopping = gid
-                if self.manager.readiness is not None and not state.recovery_required:
+                if self._stopping != gid:
+                    # A restart or an unrelated recovery must not become a bag retry.
+                    self._stopping = gid
+                    self._lost_slots = set() if self._dispatch is not None else None
+                slots = self.manager.slot_status()
+                if slots and self._lost_slots is not None:
+                    self._lost_slots.update(i for i, (job, seen) in enumerate(
+                        zip(slots['jobs'], slots['occupied']), 1) if job and seen is False)
+                if not state.recovery_required:
                     if self._dispatch is not None:
                         self._hold_dispatch(self._dispatch)
                     else:
@@ -293,6 +315,8 @@ class NavigationServices:
                 self._record_lookup(lookup, NavigationObservation.UNKNOWN)
 
     def _record_lookup(self, lookup, observation, no_pending_dispatch=False):
+        # Bound the age from the request, including time spent awaiting D.
+        self._lookup_started = self._lookup[1].deadline - self.timeout if self._lookup else monotonic()
         self._lookup = None
         if observation is NavigationObservation.NO_ACTIVE_GOAL and not no_pending_dispatch:
             observation = NavigationObservation.UNKNOWN

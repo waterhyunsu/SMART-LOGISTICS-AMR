@@ -1,5 +1,7 @@
 # web_control — E 웹 관제 (FastAPI·SQLite)
 
+**S24 현장 화면 작업 전** [두 칸 화면 가이드 §5](../docs/TEAM_GUIDES/E_TWO_SLOT_UI.md#5-s24-재적재-확인-및-출발-공항-sim)를 먼저 읽는다. 가방 이탈 후 재출발은 전용 API를 한 번만 호출한다.
+
 E 가이드([E_WEB_DASHBOARD.md](../docs/TEAM_GUIDES/E_WEB_DASHBOARD.md)) 1·2번 범위와 최소 관제 화면.
 
 - **Job 요청과 인계 요청을 분리**해 각각 E가 ID(`request_id`, `event_id`)를 발급하고 **전송 전에 SQLite에 기록**한다.
@@ -22,9 +24,10 @@ E 가이드([E_WEB_DASHBOARD.md](../docs/TEAM_GUIDES/E_WEB_DASHBOARD.md)) 1·2�
 | 화면 갱신 | `GET /v1/state` | `a_state`에 그대로 넣음 |
 | 주문 등록 | `POST /v1/jobs` `{mission_id, job_id, pickup, dropoff}` | 처음 보내기 전에 `/v1/state`의 `mission_id`를 읽어 기록에 저장, 재전송에도 같은 값 |
 | 미션 실행 | `POST /v1/run` `{mission_id}` | A가 허용 여부 결정 |
+| 재적재 후 출발 | `POST /v1/resume` `{mission_id, attempt_id}` | `POST /api/mission/resume`에서 전달. 자동 재전송 금지 |
 | 적재·하역 확인 | `POST /v1/handoffs` `{mission_id, step_id, event_id}` | 끊기면 같은 세 ID로 재전송 |
 
-- 응답: 409 `conflict` → `CONFLICT`, 409 `recovery_pending` → `RECOVERY_PENDING`, 422 → `REJECTED`, 503·5xx·시간 초과·연결 끊김 → `UNCONFIRMED`(같은 요청 재전송)
+- 주문·인계 응답: 409 `conflict` → `CONFLICT`, 409 `recovery_pending` → `RECOVERY_PENDING`, 422 → `REJECTED`, 503·5xx·시간 초과·연결 끊김 → `UNCONFIRMED`(같은 요청 재전송)
 - 결과 미확인(`UNCONFIRMED`) 주문·인계는 A가 다시 응답하면 자동 동기화(`AUTO_SYNC`, 2초 간격)로 같은 ID를 재전송한다. 화면의 재전송 버튼으로 바로 보낼 수도 있다. 복구 대기는 A 복구가 끝난 뒤 재전송
 - 시작 지점·비용표 버전은 **A가 정한다** (E가 보내지 않음, 화면은 `a_state.cost_revision` 표시)
 - "duplicate" 같은 문구만 보고 접수 성공으로 처리하지 않는다 (MOCK 전용 해석은 SIM에서 끔)
