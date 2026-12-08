@@ -1,0 +1,14 @@
+bench:
+  ros__parameters:
+    FollowPath:
+      desired_linear_vel: 0.5
+      inflation_cost_scaling_factor: 3.0
+      lookahead_dist: 0.6
+      plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
+      rotate_to_heading_angular_vel: 1.8
+      use_collision_detection: true
+      use_rotate_to_heading: true
+    controller_frequency: 20.0
+    goal:
+      xy_goal_tolerance: 0.15
+      yaw_goal_tolerance: 0.25

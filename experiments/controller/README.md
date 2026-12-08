@@ -2,6 +2,8 @@
 
 연구 담당은 **윤현수(A)**, Nav2 통합·튜닝과 실차 주행은 **홍근태(D)**다. [ADR-017](../../docs/DECISIONS.md)과 [최초 기획서 §7](../../docs/reference/ORIGINAL_PROPOSAL.md)을 따른다.
 
+[동적 장면·Frenet 융합 결과와 통합 보류 사유](dynamic/README.md)
+
 [현재 단계·추가 실험·브랜치 운영 계획](PLAN.md) · [실험별 출처와 체크섬](results/manifest.csv)
 
 연구 1의 NavFn Dijkstra가 만든 길을 고정했다. 연구 2의 방문 순서 계산은 개입시키지 않았다. 이번 실험은 세 제어기에 같은 길을 주고 Gazebo에서 바퀴가 실제로 움직인 궤적을 비교한다.
