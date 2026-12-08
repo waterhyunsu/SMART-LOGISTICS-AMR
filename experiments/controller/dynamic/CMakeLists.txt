@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.16)
+project(moveit_r3_probe)
+find_package(ament_cmake REQUIRED)
+find_package(nav2_core REQUIRED)
+find_package(pluginlib REQUIRED)
+add_executable(probe probe.cpp)
+ament_target_dependencies(probe nav2_core pluginlib)
+# Keep costmap callback code alive until the node destroys its callback groups.
+find_library(GRID_LAYERS NAMES layers HINTS "${nav2_core_DIR}/../../../lib" REQUIRED)
+target_link_libraries(probe "-Wl,--no-as-needed" ${GRID_LAYERS} "-Wl,--as-needed")
