@@ -27,6 +27,7 @@ def dispatcher(tmp_path):
     disp.proofs = {}
     disp.pending_seals = set()
     disp.consumed = set()
+    disp.cancels = {}
     disp.states = {}
     disp.records = {}
     disp.log = Mock()
@@ -195,3 +196,34 @@ def test_busy_follow_sender_does_not_delay_parent_cancel(dispatcher):
         worker.join(timeout=3)
     dispatcher._cancel_children()
     assert dispatcher.proofs[parent].children == {child}
+
+
+def test_lost_cancel_retries_only_the_unfinished_owned_uuid(dispatcher, monkeypatch):
+    from rclpy.task import Future
+    from stop_evidence import StopEvidence
+
+    child, foreign = "b" * 32, "c" * 32
+    proof = StopEvidence({child})
+    proof.status({child: 2, foreign: 2})
+    dispatcher.proofs["parent"] = proof
+    dispatcher.cancels = {}
+    client = dispatcher.cancel_client = Mock()
+    first, second = Future(), Future()
+    client.call_async.side_effect = [first, second]
+    clock = [10.]
+    monkeypatch.setattr("owned_stop_dispatcher.time.monotonic", lambda: clock[0])
+    dispatcher._cancel_children()
+    clock[0] += .5
+    dispatcher._cancel_children()
+    assert client.call_async.call_count == 1
+    clock[0] += .51
+    dispatcher._cancel_children()
+    assert client.call_async.call_count == 2
+    client.remove_pending_request.assert_called_once_with(first)
+    assert all(bytes(call.args[0].goal_info.goal_id.uuid).hex() == child
+               for call in client.call_async.call_args_list)
+    proof.status({child: 5})
+    clock[0] += 2.
+    dispatcher._cancel_children()
+    assert client.call_async.call_count == 2 and not dispatcher.cancels
+    assert not proof.quiet  # Foreign action still active.

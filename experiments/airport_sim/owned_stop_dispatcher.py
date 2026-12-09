@@ -21,6 +21,7 @@ from stop_evidence import StopEvidence
 
 
 WORLD_ODOM = "/airport/world_odom"
+CANCEL_RETRY_S = 1.0
 
 
 class OwnedStopDispatcher(Nav2Dispatcher):
@@ -139,15 +140,28 @@ class OwnedStopDispatcher(Nav2Dispatcher):
     def _cancel_children(self):
         for gid in tuple(self.pending_seals):
             self._seal(gid)
+        targets = {child for gid, proof in self.proofs.items() if gid not in self.consumed
+                   for child in proof.cancel_targets()}
+        now = time.monotonic()
+        for child, (deadline, future) in list(self.cancels.items()):
+            if child in targets and now < deadline:
+                continue
+            if future is not None and not future.done():
+                self.cancel_client.remove_pending_request(future)
+            del self.cancels[child]
         if not self.cancel_client.service_is_ready():
             return
-        for gid, proof in self.proofs.items():
-            if gid in self.consumed:
-                continue
-            for child in proof.cancel_targets() - self.cancels.keys():
-                request = CancelGoal.Request()
-                request.goal_info.goal_id = UUID(uuid=list(bytes.fromhex(child)))
-                self.cancels[child] = self.cancel_client.call_async(request)
+        # Only the action status can retire a stop request. If the child is
+        # still ACCEPTED/EXECUTING, retry the same UUID at most once per second.
+        for child in targets - self.cancels.keys():
+            request = CancelGoal.Request()
+            request.goal_info.goal_id = UUID(uuid=list(bytes.fromhex(child)))
+            try:
+                future = self.cancel_client.call_async(request)
+            except RuntimeError as error:
+                self.log.warn(f"SIM controller cancel pending for {child}: {error}")
+                future = None
+            self.cancels[child] = (now + CANCEL_RETRY_S, future)
 
     def inspect(self, gid):
         if gid in self.consumed:

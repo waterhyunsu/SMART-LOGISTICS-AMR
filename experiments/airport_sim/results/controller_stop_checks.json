@@ -135,5 +135,36 @@
     },
     "handoffs": 2,
     "home_error_m": 0.03505194961988738
+  },
+  "lost_child_cancel": {
+    "before": {
+      "first_dropped": [
+        "be3dcdfd17817721cb67f75a5a213ed1",
+        "c22bdf08caaa0e18ad00aac54a7d4c4b"
+      ],
+      "forwarded": [],
+      "last_lookup": "[INFO] [1796835540.809422466] [d_navigation_mock]: [lookup_goal] check=16aa1088 b3544d1c3a6f477b9912595f4d865f36 → UNKNOWN, no_pending_dispatch=False (error_code=0; controller stop unconfirmed)",
+      "sends": 1
+    },
+    "after": {
+      "first_dropped": [
+        "91b99fd71abfbf32fab3a9fa83fc6e52",
+        "559002acc9f14e3c32da099ecb35123e"
+      ],
+      "forwarded": [
+        "559002acc9f14e3c32da099ecb35123e"
+      ],
+      "last_lookup": "[INFO] [1796835591.844244924] [d_navigation_mock]: [lookup_goal] check=c69ddad2 17038ab0b94e4c72ae00bcb550790b9c → NO_ACTIVE_GOAL, no_pending_dispatch=True (confirmed ABORTED)",
+      "sends": 1,
+      "measurement": {
+        "parent": "17038ab0b94e4c72ae00bcb550790b9c",
+        "terminal": 6,
+        "initial": "error_code=0; controller stop unconfirmed",
+        "refused": "another dispatch is active, pending or uncertain",
+        "confirmed": "confirmed ABORTED",
+        "elapsed_sim_s": 3.852,
+        "sends": 1
+      }
+    }
   }
 }
