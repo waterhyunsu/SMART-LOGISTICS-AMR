@@ -265,3 +265,15 @@ def test_bag_loss_motion_replays_the_observed_trip(files, tmp_path, change):
     else:
         with pytest.raises(ValueError):
             bag_loss_motion(tmp_path, summary, stationary, trace)
+
+
+def test_canceled_result_can_include_stop_uncertainty(tmp_path):
+    from report_runs import dispatch_events
+
+    path = tmp_path / 'd.log'
+    gid = 'a' * 32
+    path.write_text(f'[RESULT] {gid} → CANCELED controller stop unconfirmed\n')
+    assert dispatch_events(path) == [('RESULT', gid, 'CANCELED')]
+    path.write_text(f'[RESULT] {gid} → SUCCEEDED controller stop unconfirmed\n')
+    with pytest.raises(ValueError, match='Unrecognized'):
+        dispatch_events(path)

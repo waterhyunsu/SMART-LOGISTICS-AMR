@@ -31,6 +31,8 @@ def dispatch_events(path):
         elif kind == "SEND":
             match = re.fullmatch(r"([0-9a-f]{32}) → (waypoint \S+)(?: .*)?", payload)
         else:
+            if payload.endswith(" → CANCELED controller stop unconfirmed"):
+                payload = payload.removesuffix(" controller stop unconfirmed")
             match = re.fullmatch(r"([0-9a-f]{32}) → (\w+)", payload)
         require(match, f"Unrecognized D {kind} event: {payload}")
         events.append((kind.removeprefix("LATE-"), *match.groups()))
