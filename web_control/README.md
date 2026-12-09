@@ -5,7 +5,7 @@ E 가이드([E_WEB_DASHBOARD.md](../docs/TEAM_GUIDES/E_WEB_DASHBOARD.md)) 1·2�
 - **Job 요청과 인계 요청을 분리**해 각각 E가 ID(`request_id`, `event_id`)를 발급하고 **전송 전에 SQLite에 기록**한다.
 - A의 결과를 `ACCEPTED` / `REJECTED` / `CONFLICT` / `UNCONFIRMED`(응답 미확인) / `RECOVERY_PENDING`(A 복구 확인 대기)로 구분해 기록한다.
 - A 상태와 E 기록이 어긋나면 같은 ID로 다시 보내 A의 결과로 맞춘다 (자동 동기화).
-- 재전송은 **같은 ID**를 사용한다. 서버 재시작 시 `PENDING_SEND`·`UNCONFIRMED` 기록을 복구한다. `RECOVERY_PENDING`은 같은 미션의 A 상태에 `recovery_required: false`가 확인돼야 기존 ID로 재전송한다.
+- 재전송은 **같은 ID**를 사용한다. 서버 재시작 시 `PENDING_SEND`·`UNCONFIRMED` 기록을 복구한다. `RECOVERY_PENDING`은 같은 미션의 A 상태에 `recovery_required: false`가 확인돼야 기존 ID로 재전송한다. 보류 기록의 수동 재전송에도 같은 확인을 적용하며 SIM에서는 앞서 접수된 미확정 요청을 먼저 처리한다.
 - A가 재시작 후 복구 확인 중(`RecoveryPending`)이면 새 인계는 처리되지 않으므로 `RECOVERY_PENDING`으로 두고, 복구 후 같은 ID로 재전송한다 ([mission_manager README](../ros2_ws/src/mission_manager/README.md) "D·E 복구 연동 경계" 3번).
 - 화면의 미션·Job·TaskStep 상태는 **A가 준 값만** 표시한다. E의 기록으로 상태를 확정하지 않는다 (INTERFACES §5.3, §11.4).
 

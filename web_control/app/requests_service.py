@@ -73,6 +73,9 @@ class RequestService:
         return await self._send_job(rid)
 
     async def retry_job(self, request_id: str) -> dict:
+        row = self.get_job_request(request_id)
+        if row and await self._still_held(row, request_id):
+            return self.get_job_request(request_id)
         return await self._send_job(request_id)
 
     async def _send_job(self, request_id: str) -> dict:
@@ -176,14 +179,16 @@ class RequestService:
     async def retry_handoff(self, event_id: str) -> dict:
         """같은 event_id·mission_id·step_id 로 재전송."""
         row = self.get_handoff(event_id)
-        if row is None:
-            raise KeyError(event_id)
-        if row["status"] in FINAL_STATUSES:
-            return row
+        if row and await self._still_held(row, event_id):
+            return self.get_handoff(event_id)
         return await self._send_handoff(event_id)
 
     async def _send_handoff(self, event_id: str) -> dict:
         row = self.get_handoff(event_id)
+        if row is None:
+            raise KeyError(event_id)
+        if row["status"] in FINAL_STATUSES:
+            return row
         self.db.execute("UPDATE handoff_events SET attempts=attempts+1, updated_at=? WHERE event_id=?",
                         (now(), event_id))
         try:
@@ -226,6 +231,24 @@ class RequestService:
             "ORDER BY created_at, kind DESC, seq"
         )
 
+    async def _still_held(self, row, key):
+        if row["status"] != "RECOVERY_PENDING":
+            return False
+        try:
+            released = _released_mission(await self.client.snapshot())
+        except Exception:
+            return True
+        if not released or released != row["mission_id"]:
+            return True
+        # A manual retry must not overtake an earlier request in the SIM queue.
+        if getattr(self.client, "idempotent_resend", False):
+            for pending in self._open_requests():
+                if pending["id"] == key:
+                    break
+                if pending["mission_id"] in (None, released):
+                    return True
+        return False
+
     async def _replay(self, rows, min_interval=None):
         counts = {"job_requests": 0, "handoffs": 0}
         blocked = set()
@@ -249,7 +272,7 @@ class RequestService:
                         blocked.add(mission)
                     continue
                 self._sync_tried[key] = now_mono
-            send = self._send_job if kind == "job_requests" else self.retry_handoff
+            send = self._send_job if kind == "job_requests" else self._send_handoff
             result = await send(key)
             counts[kind] += 1
             if result["status"] in FINAL_STATUSES:

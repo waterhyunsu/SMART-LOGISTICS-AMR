@@ -237,6 +237,9 @@ def test_restart_preserves_held_order_and_handoff_until_same_mission_is_clear(db
             assert asyncio.run(svc.sync_with_a(state["a_state"], min_interval=0)) == 0
         assert svc.get_job_request(pending_job["request_id"])["status"] == "RECOVERY_PENDING"
         assert svc.get_handoff(pending_handoff["event_id"])["status"] == "RECOVERY_PENDING"
+        for path, key in [("job-requests", pending_job["request_id"]), ("handoffs", pending_handoff["event_id"])]:
+            held = http.post(f"/api/{path}/{key}/retry").json()
+            assert (held["status"], held["attempts"]) == ("RECOVERY_PENDING", 1)
         assert posts(gw, "/v1/jobs") == job_posts and posts(gw, "/v1/handoffs") == handoff_posts
         gw.d_confirms()
         assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=0)) == 2
@@ -263,6 +266,9 @@ def test_replay_uses_recorded_order_across_orders_and_handoffs(db_path, gw, rest
                    ("02" if older == "job" else "01", event["event_id"]))
         gw.d_confirms()
         begin = len(gw.requests)
+        later = (f"/api/job-requests/{job['request_id']}/retry" if older == "handoff"
+                 else f"/api/handoffs/{event['event_id']}/retry")
+        assert http.post(later).json()["attempts"] == 1
         if restart:
             asyncio.run(http.app.state.svc.recover())
         else:
