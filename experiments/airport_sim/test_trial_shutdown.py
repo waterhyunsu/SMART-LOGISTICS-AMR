@@ -86,3 +86,41 @@ def test_fifo_fails_if_nav2_dies_after_the_mission(tmp_path, monkeypatch):
     monkeypatch.setattr(run_case, "stop", lambda process: None)
     with pytest.raises(RuntimeError, match="fifo.launch.log"):
         run_case.main()
+
+
+@pytest.mark.parametrize("mission_fails, shutdown_fails", [(False, False), (False, True), (True, True)])
+def test_ready_trial_stops_its_own_nav2_before_signaling_launch(
+        tmp_path, monkeypatch, mission_fails, shutdown_fails):
+    from uuid import UUID
+
+    monkeypatch.setenv("ROS_DOMAIN_ID", "113")
+    monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
+    monkeypatch.setenv("GZ_PARTITION", "test_lifecycle_stop")
+    monkeypatch.setattr(sys, "argv", ["run_case.py", "fifo", str(tmp_path)])
+    events = []
+
+    def start(cmd, **kwargs):
+        events.append(("start", cmd))
+        return cmd
+
+    def run(cmd, **kwargs):
+        mode = cmd[3]
+        events.append((mode, cmd))
+        if (mode == "mission" and mission_fails) or (mode == "shutdown" and shutdown_fails):
+            raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(run_case.subprocess, "Popen", start)
+    monkeypatch.setattr(run_case.subprocess, "run", run)
+    monkeypatch.setattr(run_case, "stop", lambda cmd: events.append(("signal", cmd)))
+    if mission_fails or shutdown_fails:
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            run_case.main()
+        assert error.value.cmd[3] == ("mission" if mission_fails else "shutdown")
+    else:
+        run_case.main()
+    launch = events[0][1]
+    token = next(arg.split(":=", 1)[1] for arg in launch if arg.startswith("trial_id:="))
+    assert UUID(token).hex == token
+    shutdown_cmd, = [cmd for event, cmd in events if event == "shutdown"]
+    assert shutdown_cmd[-1] == token
+    assert events[-2:] == [("shutdown", shutdown_cmd), ("signal", launch)]

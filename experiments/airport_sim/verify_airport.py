@@ -20,6 +20,7 @@ from logistics_msgs.msg import TaskStep
 from mission_manager.navigation_services import NavigationServices
 from mission_manager.node import MissionManager
 from nav2_msgs.action import ComputePathToPose
+from nav2_msgs.srv import ManageLifecycleNodes
 from nav_msgs.msg import Odometry
 from rcl_interfaces.srv import GetParameters
 from rclpy.action import ActionClient
@@ -31,7 +32,7 @@ from route_optimizer.planner import segment_cost
 from sensor_msgs.msg import LaserScan
 from tf2_ros import Buffer, TransformListener
 
-from sim_environment import require_airport_sim
+from sim_environment import require_airport_sim, shutdown_service
 
 
 ASSETS = Path(__file__).resolve().parent / "assets"
@@ -391,6 +392,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     modes.add_parser("init")
+    shutdown = modes.add_parser("shutdown")
+    shutdown.add_argument("trial_id")
     costs = modes.add_parser("costs")
     costs.add_argument("output", type=Path)
     mission = modes.add_parser("mission")
@@ -421,6 +424,14 @@ def main():
         try:
             if args.mode == "init":
                 initialize(node, waypoints["HOME"])
+            elif args.mode == "shutdown":
+                name = shutdown_service(args.trial_id)
+                client = node.create_client(ManageLifecycleNodes, name)
+                wait(node, client.service_is_ready, 3, f"Missing trial service {name}")
+                request = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.SHUTDOWN)
+                if not result(node, client.call_async(request), timeout=20).success:
+                    raise RuntimeError(f"Nav2 shutdown failed at {name}")
+                print(f"Nav2 lifecycle shutdown confirmed at {name}", flush=True)
             elif args.mode == "costs":
                 record_costs(node, waypoints, args.output)
             else:

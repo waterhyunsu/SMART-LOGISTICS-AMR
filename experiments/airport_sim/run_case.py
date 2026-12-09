@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+from uuid import uuid4
 
 from sim_environment import require_airport_sim
 
@@ -68,9 +69,25 @@ def main():
             stack.callback(stop, proc)
             return proc
 
-        start(["ros2", "launch", str(HERE / "airport.launch.py")], prefix + ".launch.log")
+        trial_id = uuid4().hex
+        start(["ros2", "launch", str(HERE / "airport.launch.py"), f"trial_id:={trial_id}"], prefix + ".launch.log")
         with (root / (prefix + ".init.log")).open("x") as stream:
             subprocess.run([*check, "init"], stdout=stream, stderr=subprocess.STDOUT, check=True)
+
+        shutdown_cmd = [*check, "shutdown", trial_id]
+
+        def stop_navigation(exc_type, _exc, _tb):
+            # Keep Gazebo and TF alive until the navigation manager finishes teardown.
+            with (root / (prefix + ".shutdown.log")).open("x") as stream:
+                try:
+                    subprocess.run(shutdown_cmd, stdout=stream, stderr=subprocess.STDOUT,
+                                   timeout=30, check=True)
+                except (subprocess.SubprocessError, OSError) as error:
+                    print(error, file=stream)
+                    if exc_type is None:
+                        raise
+
+        stack.push(stop_navigation)
         if not snapshot.exists():
             subprocess.run([*check, "costs", str(snapshot)], check=True)
         else:

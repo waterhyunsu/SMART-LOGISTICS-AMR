@@ -61,3 +61,28 @@ def test_common_environment_requires_local_discovery_and_a_partition(monkeypatch
         require_airport_sim()
     monkeypatch.setenv("GZ_PARTITION", "test_airport")
     require_airport_sim()
+
+
+@pytest.mark.parametrize("peers", ["192.0.2.10", "localhost;other-host", "127.0.0.1;2001:db8::1"])
+def test_explicit_remote_peers_stop_the_trial_before_launch(tmp_path, monkeypatch, peers):
+    monkeypatch.setenv("ROS_DOMAIN_ID", "106")
+    monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
+    monkeypatch.setenv("GZ_PARTITION", "test_local_peers")
+    monkeypatch.setenv("ROS_STATIC_PEERS", peers)
+    root = tmp_path / "evidence"
+    monkeypatch.setattr(sys, "argv", ["run_case.py", "one-bag", str(root)])
+    monkeypatch.setattr(run_case.subprocess, "Popen", Mock(side_effect=AssertionError("started a process")))
+    with pytest.raises(SystemExit) as stop:
+        run_case.main()
+    assert stop.value.code == 2 and not root.exists()
+
+
+@pytest.mark.parametrize("peers", ["", "localhost", "127.0.0.2;::1"])
+def test_loopback_peers_are_allowed(monkeypatch, peers):
+    from sim_environment import require_airport_sim
+
+    monkeypatch.setenv("ROS_DOMAIN_ID", "106")
+    monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
+    monkeypatch.setenv("GZ_PARTITION", "test_local_peers")
+    monkeypatch.setenv("ROS_STATIC_PEERS", peers)
+    require_airport_sim()

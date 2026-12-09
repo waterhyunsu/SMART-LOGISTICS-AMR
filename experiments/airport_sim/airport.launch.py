@@ -23,14 +23,20 @@ from launch.event_handlers import OnShutdown
 from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
-from launch_ros.actions import Node
+from launch_ros.actions import Node, SetRemap
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 
 
 def setup(context):
     # ros2 launch loads this file by path without adding its directory to sys.path.
-    run_path(str(ASSETS.parent / "sim_environment.py"))["require_airport_sim"]()
+    env = run_path(str(ASSETS.parent / "sim_environment.py"))
+    env["require_airport_sim"]()
+    trial_id = LaunchConfiguration("trial_id").perform(context)
+    remaps = []
+    if trial_id:
+        remaps.append(SetRemap(src="/lifecycle_manager_navigation/manage_nodes",
+                               dst=env["shutdown_service"](trial_id)))
 
     nav2 = Path(get_package_share_directory("nav2_bringup"))
     tb3 = Path(get_package_share_directory("nav2_minimal_tb3_sim"))
@@ -99,6 +105,7 @@ def setup(context):
              parameters=[{"use_sim_time": True, "robot_description":
                           (tb3 / "urdf" / "turtlebot3_waffle.urdf").read_text()}],
              output="screen"),
+        *remaps,
         TimerAction(period=7.0, actions=[IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(nav2 / "launch" / "bringup_launch.py")),
             launch_arguments={"map": str(ASSETS / "airport.yaml"), "use_sim_time": "true",
@@ -114,6 +121,7 @@ def setup(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument("trial_id", default_value=""),
         DeclareLaunchArgument("headless", default_value="true"),
         DeclareLaunchArgument("use_rviz", default_value="false"),
         OpaqueFunction(function=setup),
