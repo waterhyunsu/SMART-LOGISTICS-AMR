@@ -60,10 +60,11 @@ class Database:
             self._conn.executescript(SCHEMA)
             self._conn.commit()
 
-    def execute(self, sql: str, params=()) -> None:
+    def execute(self, sql: str, params=()) -> int:
         with self._lock:
-            self._conn.execute(sql, params)
+            cursor = self._conn.execute(sql, params)
             self._conn.commit()
+            return cursor.rowcount
 
     def all(self, sql: str, params=()) -> list[dict]:
         with self._lock:

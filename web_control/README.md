@@ -9,6 +9,8 @@ E 가이드([E_WEB_DASHBOARD.md](../docs/TEAM_GUIDES/E_WEB_DASHBOARD.md)) 1·2�
 - A가 재시작 후 복구 확인 중(`RecoveryPending`)이면 새 인계는 처리되지 않으므로 `RECOVERY_PENDING`으로 두고, 복구 후 같은 ID로 재전송한다 ([mission_manager README](../ros2_ws/src/mission_manager/README.md) "D·E 복구 연동 경계" 3번).
 - 화면의 미션·Job·TaskStep 상태는 **A가 준 값만** 표시한다. E의 기록으로 상태를 확정하지 않는다 (INTERFACES §5.3, §11.4).
 
+관제 화면은 주문 등록 시 `intent_id`를 한 번 생성한다. 응답이 끊기면 같은 탭에서 새로고침해도 **같은 요청 확인**으로 기존 기록을 조회한다. 동일 ID의 지점 변경은 409로 거절한다. 같은 구간에 다른 가방을 보내려면 **같은 구간 새 주문 작성**을 누른 뒤 등록한다. API에서 ID를 생략하면 호출마다 새 주문을 만든다.
+
 ## SIM 연결 (A HTTP/JSON 게이트웨이, 공항 다중 주문)
 
 계약: [WEB_SIM.md](../ros2_ws/src/mission_manager/WEB_SIM.md) (PR #25 "A↔E 연결 계약"). 주문을 한 건씩 여러 번 등록할 수 있다. 첫 주문 출발 후에도 **작업 요청**으로 새 주문을 추가한다. 자세한 순서와 통과 기준은 위 문서의 공항 웹 다중 주문 재현 절을 따른다.
@@ -25,7 +27,7 @@ E 가이드([E_WEB_DASHBOARD.md](../docs/TEAM_GUIDES/E_WEB_DASHBOARD.md)) 1·2�
 | 적재·하역 확인 | `POST /v1/handoffs` `{mission_id, step_id, event_id}` | 끊기면 같은 세 ID로 재전송 |
 
 - 응답: 409 `conflict` → `CONFLICT`, 409 `recovery_pending` → `RECOVERY_PENDING`, 422 → `REJECTED`, 503·5xx·시간 초과·연결 끊김 → `UNCONFIRMED`(같은 요청 재전송)
-- 결과 미확인(`UNCONFIRMED`) 주문·인계는 A가 다시 응답하면 자동 동기화(`AUTO_SYNC`, 2초 간격)로 같은 ID를 재전송한다. 화면의 재전송 버튼으로 바로 보낼 수도 있다. 복구 대기는 A 복구가 끝난 뒤 재전송
+- 결과 미확인(`UNCONFIRMED`) 주문·인계는 A가 다시 응답하면 자동 동기화(`AUTO_SYNC`, 2초 간격)로 같은 ID를 재전송한다. 화면의 재전송 버튼으로 바로 보낼 수도 있다. 복구 대기 주문은 같은 미션의 복구가 끝난 후 기존 주문 ID로 자동 재전송한다. 이 과정에서 운행 승인은 별도로 유지한다.
 - 시작 지점·비용표 버전은 **A가 정한다** (E가 보내지 않음, 화면은 `a_state.cost_revision` 표시)
 - "duplicate" 같은 문구만 보고 접수 성공으로 처리하지 않는다 (MOCK 전용 해석은 SIM에서 끔)
 - 지점: 공항 SIM 원본 `experiments/airport_sim/assets/waypoints.yaml`(A·C·D 공용, main)을 그대로 읽는다. 수거는 `S1~S4`, 전달은 `G1~G8`만 고를 수 있고 기본 선택은 **S4 → G8**
@@ -289,7 +291,7 @@ python3 -m pytest -q tests      # lark 오류가 나면: pip install lark
 | `test_503_unconfirmed_is_not_failure` | 503 unconfirmed → `UNCONFIRMED`, 재전송 후 수락 |
 | `test_recovery_pending_then_resend_after_recovery` | 409 recovery_pending → `RECOVERY_PENDING`, 복구 후 같은 ID 수락 |
 | `test_run_during_recovery_is_503_to_browser` | 복구 중 실행 요청은 브라우저에 503 |
-| `test_second_different_order_is_conflict` | 단일 주문 미션에 다른 주문 → `CONFLICT` |
+| `test_two_orders_and_reuse_of_a_job_id` | 주행 중 새 주문 수락, 기존 주문 ID에 다른 지점을 지정하면 충돌 |
 | `test_stale_mission_id_on_run_is_409` | 다른 mission_id 실행 요청 → 409 |
 | `test_duplicate_wording_is_not_treated_as_accepted` | 재전송에서 'duplicate' 응답이 와도 SIM에서는 `ACCEPTED`로 해석하지 않음 |
 | `test_state_unreachable_keeps_request_open` | A 연결 실패 시 mission_id를 못 읽으면 보내지 않고 `UNCONFIRMED` |
@@ -307,7 +309,7 @@ python3 -m pytest -q tests      # lark 오류가 나면: pip install lark
 | GET | `/api/map/image` | 배경 지도 원본 PGM (지도가 없으면 404) |
 | GET | `/api/state` | A 상태(`a_state`: A 상태 값 그대로) + E 발신 기록 |
 | WS | `/ws` | 위 상태를 변경 시 전송 |
-| POST | `/api/job-requests` `{pickup, dropoff}` | Job 요청 (새 request_id) |
+| POST | `/api/job-requests` `{pickup, dropoff}` | Job 요청. 선택 필드 `intent_id`는 소문자 16진수 32자리 |
 | POST | `/api/job-requests/{request_id}/retry` | 같은 ID 재전송 |
 | POST | `/api/mission/run` `{mission_id}` | 미션 실행 요청 (INTERFACES §11.1). A가 허용 여부 결정 (SIM: A `POST /v1/run`) |
 | POST | `/api/handoffs` `{mission_id, step_id}` | 인계 요청 (새 event_id). 같은 단계에 결과 미확인·수락 기록이 있으면 409 |
@@ -333,9 +335,7 @@ web_control/
 
 ## 미구현·미검증
 
-- **SIM 실제 연결:** 위 "확인 범위" 참고. PR #25 `54528af`의 재시작 복구는 실제 A로 아직 확인하지 않았다(공동 확인 항목).
 - **REAL 미구현.**
-- SIM은 미션 1개·주문 1건 단위다 (A 게이트웨이 범위). 같은 미션에 다른 주문은 A가 409로 거절한다.
 - MOCK의 Job 재전송: 같은 주문 재전송 시 MOCK 대역의 `duplicate job or step` 거절을 "이미 등록됨"으로 해석한다(재전송일 때만, MOCK 한정).
   SIM에서는 이 해석을 쓰지 않는다 (WEB_SIM.md).
 - A·E 재시작 후 DB·미션 상태 대조는 SIM(VM)에서 했다(A 같은 DB 재시작, E 재시작 복구, 같은 ID 재전송 1회 반영). 가이드의 반복 대조 자동화는 하지 않았다.

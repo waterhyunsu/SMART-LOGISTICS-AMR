@@ -19,7 +19,7 @@ let S = { config: null, wps: {}, snap: null, lastA: null, lastAt: null };   // l
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
   const body = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(typeof body.detail === 'string' ? body.detail : r.statusText);
+  if (!r.ok) throw Object.assign(new Error(typeof body.detail === 'string' ? body.detail : r.statusText), { status: r.status });
   return body;
 }
 function msg(text, ok, keepFault) {
@@ -391,13 +391,71 @@ function draw(a) {
 }
 
 // ------------------------------------------------------------------ 요청
-$('#job-form').onsubmit = async (e) => {
-  e.preventDefault();
-  const f = new FormData(e.target);
-  try { const r = await api('/api/job-requests', { method: 'POST', body: JSON.stringify({ pickup: f.get('pickup'), dropoff: f.get('dropoff') }) });
-        msg(`${r.request_id}: ${KO[r.status]}${r.job_id ? ` → ${r.job_id}` : ''}`, r.status === 'ACCEPTED'); }
-  catch (err) { msg(err.message); }
-};
+function setupJobForm(form) {
+  const { pickup, dropoff } = form.elements;
+  const submit = form.querySelector('[type=submit]');
+  const newOrder = $('#new-job');
+  const storageKey = 'moveit.pendingOrder.' + S.config.run_mode;
+  let intent;
+  try {
+    intent = JSON.parse(sessionStorage.getItem(storageKey) || 'null');
+  } catch {
+    msg('주문 기록을 읽을 수 없습니다. 브라우저의 사이트 저장 권한을 확인해 주세요.', false);
+    return;
+  }
+  let sending = false;
+  let received = false;
+
+  function refresh() {
+    pickup.disabled = dropoff.disabled = !!intent && !received;
+    submit.disabled = sending || received;
+    submit.textContent = received ? '요청 기록됨' : intent ? '같은 요청 확인' : '작업 요청';
+    newOrder.hidden = !received;
+  }
+  function reset() {
+    intent = null;
+    received = false;
+    refresh();
+  }
+  if (intent) {
+    pickup.value = intent.pickup;
+    dropoff.value = intent.dropoff;
+  }
+  newOrder.onclick = reset;
+  form.onchange = () => { if (received) reset(); };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    if (sending || received) return;
+    sending = true;
+    try {
+      if (!intent) {
+        // getRandomValues also works on the robot's plain HTTP LAN address.
+        const id = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+          value => value.toString(16).padStart(2, '0')).join('');
+        intent = { intent_id: id, pickup: pickup.value, dropoff: dropoff.value };
+      }
+      sessionStorage.setItem(storageKey, JSON.stringify(intent));
+      refresh();
+      const r = await api('/api/job-requests', { method: 'POST', body: JSON.stringify(intent) });
+      if (r?.request_id !== `req-${intent.intent_id}` || !r.job_id || !KO[r.status]) {
+        throw new Error('접수 기록을 확인할 수 없습니다. 같은 요청 확인을 눌러 주세요.');
+      }
+      received = true;
+      sessionStorage.removeItem(storageKey);
+      msg(`${r.request_id}: ${KO[r.status]} → ${r.job_id}`, r.status === 'ACCEPTED');
+    } catch (err) {
+      if (err.status === 422 || err.status === 409) {
+        sessionStorage.removeItem(storageKey);
+        reset();
+      }
+      msg(err.message, false);
+    } finally {
+      sending = false;
+      refresh();
+    }
+  };
+  refresh();
+}
 document.querySelectorAll('[data-fault]').forEach((b) => b.onclick = async () => {
   const body = { drop_next_ack: false, timeout_next: false, not_ready: !(S.snap?.a_state?.ready ?? true) }; body[b.dataset.fault] = true;
   await api('/api/mock/faults', { method: 'POST', body: JSON.stringify(body) });
@@ -431,6 +489,7 @@ $('#recovery-toggle').onclick = async () => {
   pick.innerHTML = opts(S.config.pickups); drop.innerHTML = opts(S.config.dropoffs);
   if (S.config.pickups.includes('S4') && S.config.dropoffs.includes('G8')) { pick.value = 'S4'; drop.value = 'G8'; }  // 첫 연동 주문
   else { pick.value = S.config.pickups.find((id) => id !== 'HOME') || S.config.pickups[0]; drop.selectedIndex = S.config.dropoffs.length - 1; }
+  setupJobForm($('#job-form'));
   $('#plan-src').textContent = S.config.cost_revision
     ? `시작 지점 ${S.config.start_waypoint} · 비용표 ${S.config.cost_revision} (MOCK 설정값)`
     : '시작 지점·비용표 버전은 A가 정합니다 (현재 값은 미션 정보에 표시)';

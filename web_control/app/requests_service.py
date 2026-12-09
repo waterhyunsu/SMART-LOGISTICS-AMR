@@ -52,15 +52,20 @@ class RequestService:
             await self.on_change()
 
     # ------------------------------------------------------------------ Job 요청
-    async def request_job(self, pickup: str, dropoff: str) -> dict:
-        token = uuid.uuid4().hex[:12]
-        rid, jid = f"req-{token}", f"JOB-{token[:8].upper()}"
+    async def request_job(self, pickup: str, dropoff: str, *, intent_id: str | None = None) -> dict:
+        rid = f"req-{intent_id or uuid.uuid4().hex}"
+        jid = f"JOB-{uuid.uuid4().hex.upper()}"
         t = now()
-        self.db.execute(
+        inserted = self.db.execute(
             "INSERT INTO job_requests(request_id, pickup, dropoff, status, job_id, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?)",
+            "VALUES (?,?,?,?,?,?,?) ON CONFLICT(request_id) DO NOTHING",
             (rid, pickup, dropoff, "PENDING_SEND", jid, t, t),
         )
+        if not inserted:
+            row = self.get_job_request(rid)
+            if (row["pickup"], row["dropoff"]) != (pickup, dropoff):
+                raise RequestRejected("같은 주문 요청 ID에 다른 지점이 지정되었습니다")
+            return row
         return await self._send_job(rid)
 
     async def retry_job(self, request_id: str) -> dict:
@@ -235,6 +240,12 @@ class RequestService:
             # SIM: mission_id를 못 읽어 A에 아직 보내지 않은 기록은 A가 다시 응답하면 보낸다
             if r["job_id"] in a_jobs or (never_sent and r["mission_id"] is None) or (idempotent and r["mission_id"] == a_state["mission_id"]):
                 due.append(("j", r["request_id"]))
+        if not recovering:
+            for row in self.db.all(
+                "SELECT request_id FROM job_requests WHERE status='RECOVERY_PENDING' AND mission_id=?",
+                (a_state["mission_id"],),
+            ):
+                due.append(("j", row["request_id"]))
         sent, t = 0, time.monotonic()
         for kind, key in due:
             if t - self._sync_tried.get(key, -1e9) < min_interval:

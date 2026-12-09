@@ -82,6 +82,7 @@ def load_waypoints(path: str | Path | None = None) -> dict:
 
 
 class JobIn(BaseModel):
+    intent_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     pickup: str
     dropoff: str
 
@@ -247,7 +248,10 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
                                      f"전달: {', '.join(wp_conf['dropoffs'])})")
         if body.pickup == body.dropoff:
             raise HTTPException(422, "수거 지점과 전달 지점이 같습니다")
-        return await svc.request_job(body.pickup, body.dropoff)
+        try:
+            return await svc.request_job(body.pickup, body.dropoff, intent_id=body.intent_id)
+        except RequestRejected as e:
+            raise HTTPException(409, str(e)) from e
 
     @app.post("/api/job-requests/{request_id}/retry")
     async def retry_job_request(request_id: str):
