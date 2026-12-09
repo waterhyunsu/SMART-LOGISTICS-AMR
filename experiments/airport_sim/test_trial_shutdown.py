@@ -98,6 +98,8 @@ def test_ready_trial_stops_its_own_nav2_before_signaling_launch(
     monkeypatch.setenv("GZ_PARTITION", "test_lifecycle_stop")
     monkeypatch.setattr(sys, "argv", ["run_case.py", "fifo", str(tmp_path)])
     events = []
+    audited = []
+    monkeypatch.setattr(run_case, "save_trip_audit", lambda root, policy: audited.append((root, policy)))
 
     def start(cmd, **kwargs):
         events.append(("start", cmd))
@@ -118,6 +120,7 @@ def test_ready_trial_stops_its_own_nav2_before_signaling_launch(
         assert error.value.cmd[3] == ("mission" if mission_fails else "shutdown")
     else:
         run_case.main()
+    assert audited == ([] if mission_fails or shutdown_fails else [(tmp_path, "fifo")])
     launch = events[0][1]
     token = next(arg.split(":=", 1)[1] for arg in launch if arg.startswith("trial_id:="))
     assert UUID(token).hex == token

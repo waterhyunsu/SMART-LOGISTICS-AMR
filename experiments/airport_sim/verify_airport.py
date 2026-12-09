@@ -11,7 +11,7 @@ from time import monotonic, sleep
 
 import rclpy
 import yaml
-from compare_orders import EXTRA_ORDER, INITIAL_ORDERS
+from compare_orders import SCENARIOS
 from action_msgs.msg import GoalStatusArray
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
@@ -38,16 +38,6 @@ from sim_environment import require_airport_sim, shutdown_service
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 STARTUP_TIMEOUT = 45
-ONE_BAG_ORDERS = (("S1", "G2"), ("S1", "G1"))
-ONE_BAG_EXTRA = ("S2", "G1")
-TWO_SLOT_ORDERS = (("S4", "G8"), ("S3", "G7"))
-TWO_SLOT_EXTRA = ("S4", "G6")
-SCENARIOS = {
-    "two-slots": (TWO_SLOT_ORDERS, TWO_SLOT_EXTRA),
-    "one-bag": (ONE_BAG_ORDERS, ONE_BAG_EXTRA),
-    "single": ([("S4", "G8")], None),
-    "multi": (INITIAL_ORDERS, EXTRA_ORDER),
-}
 
 
 def wait(node, predicate, timeout, detail):
@@ -371,11 +361,15 @@ def run_mission(manager, scenario, snapshot, goal_timeout, waypoints, trajectory
                     raise RuntimeError("Expected operator handoff after simulated beam change")
                 event["slot"] = index + 1
                 event["slots_after"] = slots.copy()
+            event["plan_version_before_handoff"] = state.active_version
+            if state.active_version != goal.plan_version:
+                raise RuntimeError("Active plan changed before operator handoff")
             answer = manager.handoff(f"event-{goal.step_id}", state.mission_id, goal.step_id)
             if answer != "accepted":
                 raise RuntimeError(f"Handoff rejected: {answer}")
-            if injection_here and state.active_version != goal.plan_version + 1:
-                raise RuntimeError("A did not apply the new plan after handoff")
+            event["plan_version_after_handoff"] = state.active_version
+            if state.active_version != goal.plan_version + (1 if injection_here else 0):
+                raise RuntimeError("Unexpected active plan after operator handoff")
             step = next(step for step in work if step.step_id == goal.step_id)
             if step.kind == TaskStep.PICKUP:
                 loaded.add(step.job_id)

@@ -162,22 +162,18 @@ def main():
             raise RuntimeError("Unexpected D sends or cancellations")
         print("PASS", evidence)
         return
-    if limit:
-        from report_runs import audit
-        from verify_airport import SCENARIOS
+    save_trip_audit(root, args.policy)
 
-        initial, extra = SCENARIOS[scenario]
 
-        evidence = audit(result_path, result_path.with_suffix(".trajectory.csv"), snapshot,
-                         root / (prefix + ".d.log"), orders=(*initial, extra),
-                         limit=limit)
-        if limit == 2 and evidence["peak_bags"] != 2:
-            raise RuntimeError("Both slots must be occupied together during this trial")
-        with (root / f"{scenario}.audit.json").open("x") as stream:
-            json.dump(evidence, stream, indent=2)
-            stream.write("\n")
-        print(f"PASS: {evidence['goals']} goals, {evidence['accepted_handoffs']} handoffs, "
-              f"peak {evidence['peak_bags']} bag, HOME once")
+def save_trip_audit(root, policy):
+    from report_runs import audit_current_trial
+
+    evidence = audit_current_trial(root, policy)
+    with (root / f"{policy}.audit.json").open("x") as stream:
+        json.dump(evidence, stream, indent=2)
+        stream.write("\n")
+    print(f"PASS: {evidence['goals']} goals, {evidence['accepted_handoffs']} handoffs, "
+          f"peak {evidence['peak_bags']} bag(s), HOME once")
 
 
 def terminate_trial(signum, _frame):

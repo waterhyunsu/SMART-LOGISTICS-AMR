@@ -8,7 +8,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from compare_orders import EXTRA_ORDER, INITIAL_ORDERS, comparison
+from compare_orders import EXTRA_ORDER, INITIAL_ORDERS, SCENARIOS, comparison
 from route_optimizer.cost_snapshot import load_snapshot
 from route_optimizer.planner import segment_cost
 
@@ -24,7 +24,8 @@ def full_step(short):
 
 
 def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
-          orders=(*INITIAL_ORDERS, EXTRA_ORDER), limit=4):
+          orders=(*INITIAL_ORDERS, EXTRA_ORDER), limit=4, require_handoff_versions=False, require_slots=False,
+          expected_initial=None):
     revision, _, costs = load_snapshot(snapshot)
     cost_document = json.loads(snapshot.read_text())
     require(cost_document["cost_revision"] == revision, "Cost snapshot changed during audit")
@@ -43,11 +44,14 @@ def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
         require(steps[:-1] == expected_steps, "Executed steps differ from expected route")
     ids = [g["uuid"] for g in goals]
     log = dispatch_log.read_text()
-    sent = re.findall(r"\[SEND\] ([0-9a-f]{32}) → waypoint (\S+)", log)
-    require(len(set(ids)) == len(goals) and sent == [(g["uuid"], g["waypoint"]) for g in goals],
-            "D dispatch order, UUID or waypoint differs from mission")
-    successes = re.findall(r"\[(?:LATE-)?RESULT\] ([0-9a-f]{32}) → (\w+)", log)
-    require(successes == [(uid, "SUCCEEDED") for uid in ids], "D terminal results differ from mission")
+    expected_events = []
+    for g in goals:
+        expected_events.extend((("SEND", g["uuid"], "waypoint " + g["waypoint"]),
+                                ("RESULT", g["uuid"], "SUCCEEDED")))
+    observed_events = [(kind.removeprefix("LATE-"), uid, value) for kind, uid, value in
+                       re.findall(r"\[(SEND|(?:LATE-)?RESULT)\] ([0-9a-f]{32}) → ((?:waypoint )?\S+)", log)]
+    require(len(set(ids)) == len(goals) and observed_events == expected_events,
+            "D sends and terminal results do not match the sequential mission")
     positions = {}
     max_gap_ns = 0
     with trace.open() as stream:
@@ -68,6 +72,16 @@ def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
     peak = 0
     values = {k: 0.0 for k in ("planned_m", "planned_empty_m", "sim_driven_m", "sim_empty_m")}
     first_delivery = next(i for i, g in enumerate(goals) if g["step"].endswith("-drop"))
+    initial = run["initial_order"]
+    require(Counter(initial) == Counter(required_steps[:-2]), "Initial plan does not cover initial orders")
+    if expected_initial is not None:
+        require(initial == expected_initial, "Initial plan differs from the cost-table comparison")
+    require(initial[:first_delivery + 1] == steps[:first_delivery + 1],
+            "Executed prefix differs from initial plan")
+    version_fields = ("plan_version_before_handoff", "plan_version_after_handoff")
+    check_versions = require_handoff_versions or any(key in g for g in goals for key in version_fields)
+    has_slots = require_slots or any("slot" in g or "slots_after" in g for g in goals)
+    slots = [None, None]
     injection = run["injection"]
     g = goals[first_delivery]
     require(injection["candidate_after_handoff"] == steps[first_delivery + 1:-1],
@@ -92,7 +106,7 @@ def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
                 and math.dist(endpoint, g["world_xy"]) <= 1e-8
                 and math.isclose(error, g["world_error_m"], abs_tol=1e-8),
                 "Arrival position or error differs from Gazebo trace and cost snapshot")
-        require(set(g["bags_at_departure"]) == onboard and previous == g["from"], "Leg start mismatch")
+        require(Counter(g["bags_at_departure"]) == Counter(onboard) and previous == g["from"], "Leg start mismatch")
         if i:
             require(g["start_ns"] == goals[i-1]["end_ns"], "Non-contiguous trace")
         start, end = by_stamp[g["start_ns"]], by_stamp[g["end_ns"]]
@@ -106,6 +120,11 @@ def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
             values["planned_empty_m"] += planned
             values["sim_empty_m"] += distance
         if step:
+            if check_versions:
+                expected_before = g["plan_version_at_dispatch"]
+                expected_after = expected_before + int(i == first_delivery)
+                require((g.get(version_fields[0]), g.get(version_fields[1])) == (expected_before, expected_after),
+                        "Plan versions at handoff do not match the deferred replan")
             _, number, kind = step.split("-")
             job = f"job-{number}"
             wp = orders[int(number)-1][0 if kind == "pickup" else 1]
@@ -114,34 +133,75 @@ def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
                 require(job not in onboard and len(onboard) < limit, "Capacity or duplicate pickup")
                 onboard.add(job)
             else:
+                require(job in onboard, "Delivery before pickup")
                 onboard.remove(job)
+            if has_slots:
+                occupant = None if kind == "pickup" else job
+                require(occupant in slots, "No matching slot for handoff")
+                target_slot = slots.index(occupant)
+                slots[target_slot] = job if kind == "pickup" else None
+                require(type(g.get("slot")) is int and g["slot"] == target_slot + 1
+                        and g.get("slots_after") == slots, "Recorded slot handoff differs from bag placement")
             peak = max(peak, len(onboard))
         else:
             require(g["waypoint"] == "HOME" and not onboard, "HOME with outstanding baggage")
+            require(not any(key in g for key in ("handoff", "slot", "slots_after", *version_fields)),
+                    "Unexpected baggage handoff on the final HOME return")
         previous = g["waypoint"]
     for key, value in values.items():
         require(math.isclose(run[key], value, abs_tol=1e-8), f"Total mismatch in {key}")
     require(peak == run["max_simultaneous_virtual_bags"], "Peak load mismatch")
+    if check_versions:
+        delivery = goals[first_delivery]
+        values["replan_handoff"] = {"step": delivery["step"], "waypoint": delivery["waypoint"],
+                                    "before": delivery[version_fields[0]], "after": delivery[version_fields[1]]}
     return {**values, "peak_bags": peak, "goals": len(goals), "accepted_handoffs": len(goals)-1,
             "world_samples": len(stamps), "max_pose_gap_s": max_gap_s,
             "home_error_m": goals[-1]["world_error_m"], "injected_on": injection["waypoint"],
             "visited": ["HOME"] + [g["waypoint"] for g in goals]}
 
 
+def audit_multi_trial(root, name, plan, *, require_handoff_versions=False):
+    initial = plan["initial_from_home"][name]["order"]
+    if name == "optimized":
+        replanned = plan["dynamic_from_first_delivery_handoff"]
+        order = [*replanned["completed"], *replanned["replan"]["order"]]
+        log = "opt.d.log"
+    else:
+        order = [*initial, "P5", "D5"]
+        log = "fifo.d.log"
+    return audit(root / f"{name}.json", root / f"{name}.trajectory.csv", root / "cost_snapshot.json",
+                 root / log, [full_step(s) for s in order], expected_initial=[full_step(s) for s in initial],
+                 require_handoff_versions=require_handoff_versions)
+
+
+def audit_current_trial(root, policy):
+    snapshot = root / "cost_snapshot.json"
+    if policy in ("fifo", "optimized"):
+        return audit_multi_trial(root, policy, comparison(snapshot), require_handoff_versions=True)
+    initial, extra = SCENARIOS[policy]
+    two_slots = policy == "two-slots"
+    evidence = audit(root / f"{policy}.json", root / f"{policy}.trajectory.csv", snapshot,
+                     root / f"{policy}.d.log", orders=(*initial, extra), limit=2 if two_slots else 1,
+                     require_handoff_versions=True, require_slots=two_slots)
+    require(not two_slots or evidence["peak_bags"] == 2, "Both slots must be occupied together during this trial")
+    return evidence
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    root = parser.parse_args().directory
-    snapshot = root / "cost_snapshot.json"
-    result = comparison(snapshot)
-    optimized = result["dynamic_from_first_delivery_handoff"]
-    sequences = {"optimized": [*optimized["completed"], *optimized["replan"]["order"]],
-                 "fifo": [kind+str(i) for i in range(1,6) for kind in ("P","D")]}
-    results = {"cost_revision": result["cost_revision"]}
-    for name, short_steps in sequences.items():
-        results[name] = audit(root/f"{name}.json", root/f"{name}.trajectory.csv", snapshot,
-                              root/("opt.d.log" if name == "optimized" else "fifo.d.log"),
-                              [full_step(s) for s in short_steps])
+    parser.add_argument("--policy", choices=("one-bag", "two-slots", "fifo", "optimized"),
+                        help="Recheck one current trial, including versions observed across handoff")
+    args = parser.parse_args()
+    root = args.directory
+    if args.policy:
+        print(json.dumps(audit_current_trial(root, args.policy), indent=2))
+        return
+    plan = comparison(root / "cost_snapshot.json")
+    results = {"cost_revision": plan["cost_revision"]}
+    for name in ("optimized", "fifo"):
+        results[name] = audit_multi_trial(root, name, plan)
     print(json.dumps(results, indent=2))
 
 

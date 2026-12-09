@@ -56,3 +56,91 @@ def test_inconsistent_trip_records_fail(files, mismatch):
     summary.write_text(json.dumps(doc))
     with pytest.raises(ValueError):
         audit(*files)
+
+
+@pytest.mark.parametrize("change", ["swapped_initial_pickups", "missing_initial_step",
+                                    "extra_bag_on_departure", "applied_at_arrival", "applied_after_next_dispatch"])
+def test_handoff_and_plan_evidence_matches_execution(files, change):
+    summary = files[0]
+    doc = json.loads(summary.read_text())
+    goals = doc["goals"]
+    for goal, following in zip(goals, goals[1:]):
+        goal["plan_version_before_handoff"] = goal["plan_version_at_dispatch"]
+        goal["plan_version_after_handoff"] = following["plan_version_at_dispatch"]
+    delivery = next(goal for goal in goals if goal["step"].endswith("-drop"))
+    if change == "swapped_initial_pickups":
+        order = doc["initial_order"]
+        order[0], order[1] = order[1], order[0]
+    elif change == "missing_initial_step":
+        doc["initial_order"].pop()
+    elif change == "extra_bag_on_departure":
+        delivery["bags_at_departure"].append(delivery["bags_at_departure"][0])
+    elif change == "applied_at_arrival":
+        delivery["plan_version_before_handoff"] = 2
+    else:
+        delivery["plan_version_after_handoff"] = 1
+    summary.write_text(json.dumps(doc))
+    with pytest.raises(ValueError):
+        audit(*files)
+
+
+@pytest.mark.parametrize("bad_slot", ["wrong_slot", "other_bag", "missing", "home_handoff"])
+def test_audit_checks_recorded_slot_assignments(tmp_path, bad_slot):
+    names = ["fifo.json", "fifo.trajectory.csv", "cost_snapshot.json", "fifo.d.log"]
+    with ZipFile(ARCHIVE) as archive:
+        for name in names:
+            (tmp_path / name).write_bytes(archive.read(name))
+    paths = [tmp_path / name for name in names]
+    doc = json.loads(paths[0].read_text())
+    for goal in doc["goals"][:-1]:
+        job, kind = goal["step"].rsplit("-", 1)
+        goal.update(slot=1, slots_after=[job if kind == "pickup" else None, None])
+    paths[0].write_text(json.dumps(doc))
+    assert audit(*paths)["peak_bags"] == 1
+    handoff = doc["goals"][1]
+    if bad_slot == "wrong_slot":
+        handoff["slot"] = 2
+    elif bad_slot == "other_bag":
+        handoff["slots_after"][1] = "job-1"
+    elif bad_slot == "missing":
+        del handoff["slots_after"]
+    else:
+        doc["goals"][-1]["handoff"] = "accepted"
+    paths[0].write_text(json.dumps(doc))
+    with pytest.raises(ValueError):
+        audit(*paths)
+
+
+def test_next_send_cannot_precede_previous_nav2_result(files):
+    log = files[-1]
+    lines = log.read_text().splitlines()
+    first_result = next(i for i, line in enumerate(lines) if "[RESULT]" in line)
+    second_send = [i for i, line in enumerate(lines) if "[SEND]" in line][1]
+    lines[first_result], lines[second_send] = lines[second_send], lines[first_result]
+    log.write_text("\n".join(lines))
+    with pytest.raises(ValueError):
+        audit(*files)
+
+
+def test_new_runs_require_both_versions_for_every_handoff(files):
+    with pytest.raises(ValueError, match="handoff"):
+        audit(*files, require_handoff_versions=True)
+
+
+def test_single_policy_replay_requires_current_evidence(files, monkeypatch, capsys):
+    import sys
+    from report_runs import main
+
+    summary = files[0]
+    monkeypatch.setattr(sys, "argv", ["report_runs.py", str(summary.parent), "--policy", "optimized"])
+    with pytest.raises(ValueError, match="handoff"):
+        main()
+    doc = json.loads(summary.read_text())
+    for goal, following in zip(doc["goals"], doc["goals"][1:]):
+        goal["plan_version_before_handoff"] = goal["plan_version_at_dispatch"]
+        goal["plan_version_after_handoff"] = following["plan_version_at_dispatch"]
+    summary.write_text(json.dumps(doc))
+    main()
+    proof = json.loads(capsys.readouterr().out)
+    assert proof["replan_handoff"] == {"step": "job-2-drop", "waypoint": "G1", "before": 1, "after": 2}
+    assert proof["visited"][-1] == "HOME"
