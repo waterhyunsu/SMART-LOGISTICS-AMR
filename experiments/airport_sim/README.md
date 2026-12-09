@@ -29,7 +29,9 @@ source /opt/ros/jazzy/setup.bash
 
 첫 목표 송신 직후 또는 주행 중에 `acknowledge goal request for compute_path_to_pose`가 뜨면 `*.launch.log`의 bt_navigator 경고와 `*.d.log`의 같은 회차 송신·종료를 함께 확인한다. 첫 FollowPath가 시작된 뒤에도 같은 주행 UUID의 다음 경로 계산 요청에서 이 경고가 발생할 수 있다. 공항 SIM의 기본 NavigateToPose 트리에서는 ComputePathToPose 액션의 수락 응답을 최대 100ms까지 기다린다. Jazzy의 이 포트는 해당 계획 액션의 취소 요청 응답에도 쓰인다. 경로 계산 완료 시간, FollowPath 제어기와 가방 이탈 후 재출발 승인은 각각 기존 설정을 따른다. Nav2 프로필에서 별도 BT XML을 명시하면 지정한 파일을 그대로 사용한다.
 
-시작 시 지도 서버, AMCL 순서로 lifecycle ACTIVE를 확인한다. 노드마다 제한 시간은 45초이며, 시간 초과 로그에 마지막으로 확인한 상태를 남긴다. 읽기 전용 GetState 응답이 10초 안에 오지 않으면 해당 요청을 제거하고 남은 시간 안에서 새로 조회한다. 시간이 소진되면 목표를 보내기 전에 종료한다. `failed to send response to /map_server/change_state`가 있으면 지도 읽기 로그와 상태 전환 응답을 함께 확인한다. Jazzy Fast DDS는 요청을 받은 뒤 응답 수신자와의 연결이 제한 시간 안에 확인되지 않으면 응답을 쓰기 전에 종료할 수 있다. 공항 SIM은 Nav2의 지도 서버 상태 전환 응답에만 500ms를 허용한다(기본 100ms). 별도 DDS 프로필을 사용하거나 다른 미들웨어를 선택한 경우에는 운영자 설정을 따른다. 지도 서버가 INACTIVE에 머물면 출발을 보류하며 상태 전환 명령을 다시 보내지 않는다.
+S1로 움직이기 시작한 뒤 발생한 경우에는 경고 문구만으로 서버와 클라이언트 중 지연된 쪽을 특정할 수 없다. Jazzy의 `BtActionNode`는 ROS 시각으로 계산한 남은 시간이 이미 소진되면 해당 tick에서 응답을 읽기 전에 실패할 수 있다. 기본 SIM 동작 그대로 두 프로세스의 수락 응답을 계측하는 방법과 실제 대조 결과는 [S1 경로 요청 진단](diagnostics/planner_ack/README.md)에 있다.
+
+시작 시 지도 서버, AMCL 순서로 lifecycle ACTIVE를 확인한다. 노드마다 제한 시간은 45초이며, 시간 초과 로그에 마지막으로 확인한 상태를 남긴다. 읽기 전용 GetState 응답이 10초 안에 오지 않으면 해당 요청을 제거하고 남은 시간 안에서 새로 조회한다. 시간이 소진되면 목표를 보내기 전에 종료한다. `failed to send response to /map_server/change_state`가 있으면 지도 읽기 로그와 상태 전환 응답을 함께 확인한다. Jazzy Fast DDS는 요청을 받은 뒤 응답 수신자와의 연결이 제한 시간 안에 확인되지 않으면 응답을 쓰기 전에 종료할 수 있다. 공항 SIM은 응답 유실을 재현한 map_server·waypoint_follower·velocity_smoother의 change_state 응답 writer에 500ms를 허용한다(기본 100ms). 별도 DDS 프로필을 사용하거나 다른 미들웨어를 선택한 경우에는 운영자 설정을 따른다. 지도 서버가 INACTIVE에 머물면 출발을 보류하며 상태 전환 명령을 다시 보내지 않는다.
 
 공항 실행기 `run_case.py`는 Nav2 준비 확인을 마친 회차마다 전용 종료 서비스를 사용한다. 미션 종료 또는 중단 시 Gazebo와 TF가 살아 있는 동안 Nav2의 lifecycle 종료 응답을 기다리고 충돌 감시 노드 하나가 FINALIZED 상태인지 조회한 뒤 launch를 종료한다. 관리 서비스가 응답해도 충돌 감시 노드 상태가 미확인이면 실패다. 응답은 결과 폴더의 `*.shutdown.log`에 남는다. 준비 확인 전에 중단된 회차는 자신이 시작한 프로세스만 정리한다. 정상 미션에서도 종료 서비스 실패나 launch의 프로세스 사망 기록이 있으면 회차는 실패다.
 

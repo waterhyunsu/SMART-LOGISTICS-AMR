@@ -20,7 +20,7 @@ from route_optimizer.cost_snapshot import load_snapshot
 from unique_identifier_msgs.msg import UUID
 from report_runs import stationary_window
 from sim_environment import require_airport_sim
-from verify_airport import steps, wait
+from verify_airport import steps, wait, wait_plan
 
 CANCEL = '/airport_sim/stop_bag_goal'
 
@@ -72,7 +72,7 @@ def trial(node, snapshot, output):
     points = json.loads(snapshot.read_text())['metadata']['waypoints']
     errors, arrival_stamps = {}, {}
     node.register_jobs(steps(1, 'S4', 'G8'), 'HOME', revision)
-    wait(node, lambda: state.active_version == 1, 20, 'Missing initial plan')
+    wait_plan(node, lambda: state.active_version == 1, 'initial plan')
 
     def send(target, goal=None):
         goal = goal or node.claim_next_goal()

@@ -48,6 +48,16 @@ def wait(node, predicate, timeout, detail):
         rclpy.spin_once(node, timeout_sec=0.05)
 
 
+def wait_plan(manager, ready, phase):
+    def observed():
+        status = manager.plan_status
+        if status in ("timeout", "failed", "rejected", "recovery_required"):
+            raise RuntimeError(f"{phase}: A reported {status}; see the mission and C service logs")
+        return ready()
+
+    wait(manager, observed, 20, f"{phase} not observed within 20s")
+
+
 def result(node, future, timeout=10):
     wait(node, future.done, timeout, "ROS request timed out")
     return future.result()
@@ -289,7 +299,7 @@ def run_mission(manager, scenario, snapshot, goal_timeout, waypoints, trajectory
     work = [step for number, order in enumerate(initial, 1) for step in steps(number, *order)]
     manager.register_jobs(work, "HOME", revision)
     state = manager.state
-    wait(manager, lambda: state.active_version == 1, 20, "C initial plan not applied")
+    wait_plan(manager, lambda: state.active_version == 1, "initial plan")
     slots = [None, None] if scenario == "two-slots" else None
     limit = {"one-bag": 1, "two-slots": 2}.get(scenario, 4)
     if slots is not None:
@@ -329,8 +339,8 @@ def run_mission(manager, scenario, snapshot, goal_timeout, waypoints, trajectory
                          "displacement_m": math.dist(odom, start_position)}
             work.extend(steps(len(initial) + 1, *extra))
             manager.register_jobs(work[-2:], goal.waypoint_id, revision)
-            wait(manager, lambda: manager.plan_status == "deferred"
-                 or state.active_version > goal.plan_version, 20, "C replacement plan did not arrive")
+            wait_plan(manager, lambda: manager.plan_status == "deferred"
+                      or state.active_version > goal.plan_version, "replacement plan")
             if manager.current_goal() != goal or state.active_version != goal.plan_version:
                 raise RuntimeError("Candidate replaced the moving goal")
             check_payload([goal.step_id, *manager.candidate.ordered_step_ids], state.steps, loaded,

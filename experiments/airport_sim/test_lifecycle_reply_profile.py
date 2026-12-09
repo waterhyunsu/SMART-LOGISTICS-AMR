@@ -8,17 +8,19 @@ import pytest
 @pytest.fixture
 def select_profile(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    return run_path(str(Path(__file__).with_name("airport.launch.py")))["map_reply_profile"]
+    return run_path(str(Path(__file__).with_name("airport.launch.py")))["lifecycle_reply_profile"]
 
 
-def test_only_map_transition_reply_gets_a_longer_match_window(select_profile):
+def test_only_observed_lifecycle_writers_get_a_longer_match_window(select_profile):
     root = ET.parse(select_profile({"RMW_IMPLEMENTATION": "rmw_fastrtps_cpp"})).getroot()
-    profile, = list(root)
-    assert profile.tag.endswith("}publisher")
-    assert profile.attrib == {"profile_name": "rr/map_server/change_stateReply"}
-    assert profile.findtext(".//{*}kind") == "RELIABLE"
-    assert profile.findtext(".//{*}max_blocking_time/{*}sec") == "0"
-    assert profile.findtext(".//{*}max_blocking_time/{*}nanosec") == "500000000"
+    nodes = ("map_server", "waypoint_follower", "velocity_smoother")
+    assert sorted(profile.get("profile_name") for profile in root) == sorted(
+        f"rr/{node}/change_stateReply" for node in nodes)
+    for profile in root:
+        assert profile.tag.endswith("}publisher")
+        assert profile.findtext(".//{*}kind") == "RELIABLE"
+        assert profile.findtext(".//{*}max_blocking_time/{*}sec") == "0"
+        assert profile.findtext(".//{*}max_blocking_time/{*}nanosec") == "500000000"
 
 
 @pytest.mark.parametrize("settings", [

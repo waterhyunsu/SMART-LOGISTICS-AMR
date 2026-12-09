@@ -128,3 +128,22 @@ def test_ready_trial_stops_its_own_nav2_before_signaling_launch(
     shutdown_cmd, = [cmd for event, cmd in events if event == "shutdown"]
     assert shutdown_cmd[-1] == token
     assert events[-2:] == [("shutdown", shutdown_cmd), ("signal", launch)]
+
+
+def test_requested_probe_is_scoped_to_nav2_and_must_record_a_handshake(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROS_DOMAIN_ID", "113")
+    monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
+    monkeypatch.setenv("GZ_PARTITION", "test_missing_probe")
+    probe = tmp_path / "probe.so"
+    probe.touch()
+    monkeypatch.setattr(sys, "argv", ["run_case.py", "one-bag", str(tmp_path),
+                                     "--trace-planner-acks", str(probe)])
+    starts = []
+    monkeypatch.setattr(run_case.subprocess, "Popen", lambda cmd, **kw: starts.append(cmd))
+    monkeypatch.setattr(run_case.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(run_case, "stop", lambda proc: None)
+    monkeypatch.setattr(run_case, "save_trip_audit", lambda *args: pytest.fail("missing capture"))
+    with pytest.raises(RuntimeError, match="planner handshake"):
+        run_case.main()
+    assert starts[0][starts[0].index("--launch-prefix-filter") + 1] == "^(bt_navigator|planner_server)$"
+    assert all("--launch-prefix" not in cmd for cmd in starts[1:])

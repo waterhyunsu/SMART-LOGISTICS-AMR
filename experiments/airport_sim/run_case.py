@@ -8,6 +8,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import socket
 import subprocess
@@ -118,7 +119,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("policy", choices=("fifo", "optimized", "one-bag", "two-slots", "slot-stop"))
     parser.add_argument("results", type=Path)
+    parser.add_argument("--trace-planner-acks", type=Path, metavar="PROBE_SO",
+                        help="trace Nav2 planner goal handshakes with the optional SIM probe")
     args = parser.parse_args()
+    trace_args = []
+    if args.trace_planner_acks:
+        library = args.trace_planner_acks.resolve()
+        if not library.is_file() or any(c.isspace() or c == ":" for c in str(library)):
+            parser.error("Use a planner probe file with no whitespace or colon in its path")
+        preload = os.pathsep.join(filter(None, (str(library), os.environ.get("LD_PRELOAD"))))
+        trace_args = ["--launch-prefix", f"env LD_PRELOAD={shlex.quote(preload)}",
+                      "--launch-prefix-filter", "^(bt_navigator|planner_server)$"]
     try:
         require_airport_sim()
     except ValueError as exc:
@@ -146,7 +157,8 @@ def main():
             if snapshot.exists():
                 validate_cached_costs(snapshot)
             trial_id = uuid4().hex
-            start(["ros2", "launch", str(HERE / "airport.launch.py"), f"trial_id:={trial_id}"], prefix + ".launch.log")
+            start(["ros2", "launch", *trace_args, str(HERE / "airport.launch.py"),
+                   f"trial_id:={trial_id}"], prefix + ".launch.log")
             with (root / (prefix + ".init.log")).open("x") as stream:
                 subprocess.run([*check, "init"], stdout=stream, stderr=subprocess.STDOUT, check=True)
 
@@ -188,6 +200,13 @@ def main():
     launch_log = root / (prefix + ".launch.log")
     if "process has died" in launch_log.read_text():
         raise RuntimeError(f"Check SIM process failure in {launch_log.name}")
+    if args.trace_planner_acks:
+        from plan_ack_trace import summarize
+
+        with launch_log.open() as stream:
+            rows = summarize(stream)
+        if not any(row["reply_rc"] == 0 and row["round_trip_ms"] is not None for row in rows):
+            raise RuntimeError(f"No complete planner handshake recorded in {launch_log.name}")
     save_trip_audit(root, args.policy)
 
 
