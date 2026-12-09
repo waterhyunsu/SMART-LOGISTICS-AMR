@@ -117,7 +117,7 @@ def load_waypoints(path, frame_id='map'):
 
 
 PENDING_STATES = ('SENT', 'ACTIVE', 'UNCERTAIN', 'RESULT_UNKNOWN')
-CONFIRMED_NOT_ACTIVE = ('ABORTED', 'CANCELED', 'REJECTED')
+CONFIRMED_NOT_ACTIVE = ('CANCELED', 'REJECTED')
 
 
 def uuid_hex(msg_uuid):
@@ -280,7 +280,8 @@ class Nav2Dispatcher:
         return True, 'ok'
 
     def has_pending(self, exclude=None):
-        return any(r.state in PENDING_STATES
+        # NavigateToPose may abort while its delayed FollowPath still executes.
+        return any(r.state in PENDING_STATES or r.terminal == 'ABORTED'
                    for k, r in self.records.items() if k != exclude)
 
     # ---------- sender ----------
@@ -367,7 +368,7 @@ class Nav2Dispatcher:
         if status == GoalStatus.STATUS_SUCCEEDED:
             self._terminal(gid, 'SUCCEEDED', '', err)
         elif status == GoalStatus.STATUS_ABORTED:
-            self._terminal(gid, 'ABORTED', f'error_code={err}', err)
+            self._terminal(gid, 'ABORTED', f'error_code={err}; controller stop unconfirmed', err)
         elif status == GoalStatus.STATUS_CANCELED:
             self._terminal(gid, 'CANCELED', '', err)
         else:
@@ -729,7 +730,7 @@ def run_a(scenario):
     elif scenario == 'abort':
         check('ABORTED 이벤트 수신', node.wait_event(['ABORTED'], 15.0))
         obs, nop = node.lookup(ctx)
-        check('lookup → NO_ACTIVE_GOAL + no_pending_dispatch=True', obs == 'NO_ACTIVE_GOAL' and nop)
+        check('lookup → UNKNOWN (하위 주행 정지 미확인)', obs == 'UNKNOWN' and not nop)
     elif scenario in ('uncertain', 'result_error'):
         check('UNCERTAIN 이벤트 수신', node.wait_event(['UNCERTAIN'], 15.0))
         for i in (1, 2):

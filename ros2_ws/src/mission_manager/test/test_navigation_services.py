@@ -68,7 +68,8 @@ def run_process(stack, tmp_path, namespace, name, params):
 
 @pytest.mark.parametrize('mode,result_error,d_accept_timeout,expected', [
     ('succeed', False, 0.6, NavigationObservation.ARRIVED),
-    ('abort', False, 0.6, NavigationObservation.NO_ACTIVE_GOAL),
+    ('abort', False, 0.6, NavigationObservation.UNKNOWN),
+    ('reject', False, 0.6, NavigationObservation.NO_ACTIVE_GOAL),
     ('no_response', False, 0.6, NavigationObservation.UNKNOWN),
     ('succeed', True, 0.6, NavigationObservation.UNKNOWN),
     ('no_response', False, 10.0, NavigationObservation.UNKNOWN),
@@ -145,7 +146,9 @@ def test_gate1_separate_processes(tmp_path, monkeypatch, mode, result_error, d_a
         assert goal_id in d_log.read_text()
         assert '누적 Nav2 송신 1회' in d_log.read_text()
         assert '누적 Nav2 송신 2회' not in d_log.read_text()
-        if mode != 'no_response':
+        if mode == 'reject':
+            assert '[MOCK] 거절' in nav_log.read_text() and '[EXEC]' not in nav_log.read_text()
+        elif mode != 'no_response':
             assert f'받은 UUID={goal_id}' in nav_log.read_text()
         if expected is NavigationObservation.UNKNOWN:
             stop_d()
