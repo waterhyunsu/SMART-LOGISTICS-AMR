@@ -28,6 +28,18 @@ def check(condition, reason):
         raise RuntimeError(reason)
 
 
+def stationary_window(points):
+    check(len(points) >= 10, 'Missing stationary odometry')
+    duration_ns = points[-1][0] - points[0][0]
+    gaps = [b[0] - a[0] for a, b in zip(points, points[1:])]
+    check(duration_ns >= 2_000_000_000 and min(gaps) > 0 and max(gaps) <= 250_000_000,
+          'Stationary odometry is incomplete or out of order')
+    offsets = [math.dist(p, points[0][1]) for _, p in points]
+    check(all(d < .02 for d in offsets), 'Robot moved or odometry is invalid')
+    return dict(samples=len(points), duration_s=duration_ns / 1e9, max_gap_s=max(gaps) / 1e9,
+                max_drift_m=max(offsets))
+
+
 def run_d(node):
     requested = set()
 
@@ -119,8 +131,7 @@ def trial(node, snapshot, output):
     beams[0] = True
     wait(node, lambda: node.payload_ready() and poses[-1][0] >= poses[index][0] + 2_000_000_000,
          10, 'No stationary window')
-    drift = max(math.dist(p, poses[index][1]) for _, p in poses[index:])
-    check(drift < .02 and len(poses) - index >= 10, 'Robot still moving or missing odometry')
+    window = stationary_window(poses[index:])
     check(set(statuses) == set(ids) and node.claim_next_goal() is None
           and bridge.approve_retry(lookup) is None, 'Resumed without approval')
     retry = bridge.approve_retry(lookup, explicitly_approved=True)
@@ -132,7 +143,8 @@ def trial(node, snapshot, output):
     arrive('HOME')
     check(len(set(ids)) == 4 and set(statuses) == set(ids) and node.mission_status == 'completed'
           and not any(state.slot_jobs) and len(state.completed) == 2, 'Incomplete mission')
-    output.write_text(json.dumps(dict(ids=ids, canceled=ids[1], max_drift_m=drift,
+    output.write_text(json.dumps(dict(ids=ids, canceled=ids[1], max_drift_m=window["max_drift_m"],
+                                      stationary_window=window,
                                       world_errors_m=errors, handoffs=2, home=state.home_status), indent=2) + '\n')
 
 

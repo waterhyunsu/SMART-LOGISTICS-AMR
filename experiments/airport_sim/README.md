@@ -158,7 +158,7 @@ python3 experiments/airport_sim/run_case.py slot-stop "$evidence"
 cat "$evidence/slot-stop.json"
 ```
 
-S4 인계 후 G8로 0.5m 이상 이동하면 가상 1번 칸의 감지가 사라진다. A의 실험용 콜백이 /airport_sim/stop_bag_goal에 해당 UUID를 보내고, D 실험 래퍼는 일치하는 활성 목표만 한 번 취소한다. 취소 요청 자체는 정지 증거가 아니다. Nav2 CANCELED, D의 NO_ACTIVE_GOAL과 지연 송신 없음, Gazebo 위치를 함께 검사한다. 2초 안정화 뒤 가방 신호를 복구하고 다음 2초 동안 최대 위치 변화가 2cm 미만이어야 한다. 이 값은 제동 거리가 아니다.
+S4 인계 후 G8로 0.5m 이상 이동하면 가상 1번 칸의 감지가 사라진다. A의 실험용 콜백이 /airport_sim/stop_bag_goal에 해당 UUID를 보내고, D 실험 래퍼는 일치하는 활성 목표만 한 번 취소한다. 취소 요청 자체는 정지 증거가 아니다. Nav2 CANCELED, D의 NO_ACTIVE_GOAL과 지연 송신 없음, Gazebo 위치를 함께 검사한다. 2초 안정화 뒤 가방 신호를 복구하고 다음 2초 동안 최대 위치 변화가 2cm 미만이어야 한다. 이 구간에서 시간이 역행하거나 같은 시각이 반복되거나 월드 좌표 간격이 0.25초를 넘으면 정지를 확인할 수 없어 시험을 실패 처리한다. 관측 시간, 표본 수, 최대 간격과 최대 변위는 결과 JSON의 `stationary_window`에서 확인한다. 이 값은 제동 거리가 아니다.
 
 가방 미복구 또는 승인 누락 시 재시도는 금지한다. 실행기가 작업자 승인을 모의한 뒤 새 시도와 새 UUID로 G8을 다시 요청한다. S4·G8·HOME 도착 오차는 각각 0.40m 이내여야 하며, 인계 2회, D 송신 순서 S4 → G8(취소) → G8 → HOME, 추가 송신 없음을 대조한다. 상세 기록은 slot-stop.d.log와 slot-stop.launch.log에 남는다.
 
