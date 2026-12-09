@@ -1,5 +1,6 @@
 """Airport SIM dispatcher with sender-side FollowPath ownership and Gazebo stop evidence."""
 import fcntl
+import json
 from functools import partial
 import os
 from pathlib import Path
@@ -53,6 +54,22 @@ class OwnedStopDispatcher(Nav2Dispatcher):
         (directory / "lock").touch(exist_ok=False)
         destination = directory / "tree.xml"
         tree.write(destination, encoding="utf-8")
+        if pending:
+            checked_sim = self.node.get_clock().now().nanoseconds
+            checked_steady = time.monotonic()
+            evidence = {}
+            for gid in sorted(pending):
+                proof = self.proofs.get(gid)
+                if not proof or not proof.confirmed(checked_sim, checked_steady):
+                    raise ValueError("Missing fresh evidence for replacement")
+                evidence[gid] = {
+                    "children": {child: proof.states[child] for child in sorted(proof.children)},
+                    "last_received": proof.received, "positions": list(proof.samples),
+                }
+            with (directory / "release.json").open("x") as stream:
+                json.dump(dict(replacement=ticket.nav_goal_id, checked_sim_ns=checked_sim,
+                               checked_steady=checked_steady, parents=evidence), stream)
+        # Serializing evidence must not extend its validity.
         if not all(self.confirmed_stop(gid) for gid in pending):
             raise ValueError("Controller stop evidence expired before dispatch")
         self.consumed.update(pending)

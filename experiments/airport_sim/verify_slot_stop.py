@@ -1,5 +1,6 @@
 """Airport SIM only. Inject a missing bag during G8 navigation and audit recovery."""
 import csv
+from functools import partial
 import json
 import math
 import os
@@ -61,6 +62,22 @@ def trial(node, snapshot, output):
     def status(msg):
         for entry in msg.status_list:
             statuses[bytes(entry.goal_info.goal_id.uuid).hex()] = entry.status
+
+    owned = (output.parent / "follow-ownership" / "base.xml").is_file()
+    motion_changes, last_motion = [], {}
+
+    def motion_status(action, message):
+        for entry in message.status_list:
+            uid = bytes(entry.goal_info.goal_id.uuid).hex()
+            if last_motion.get((action, uid)) != entry.status:
+                last_motion[action, uid] = entry.status
+                motion_changes.append((time.monotonic(), node.get_clock().now().nanoseconds,
+                                       action, uid, entry.status))
+
+    if owned:
+        for action in ("navigate_to_pose", "follow_path", "spin", "backup", "drive_on_heading", "assisted_teleop"):
+            node.create_subscription(GoalStatusArray, f"/{action}/_action/status",
+                                     partial(motion_status, action), qos_profile_action_status_default)
 
     node.create_subscription(Odometry, '/airport/world_odom', track, 500)
     node.create_subscription(GoalStatusArray, '/navigate_to_pose/_action/status',
@@ -153,7 +170,12 @@ def trial(node, snapshot, output):
         writer.writerow(("stamp_ns", "x_m", "y_m", "yaw_rad"))
         writer.writerows((stamp, *pose) for stamp, pose in poses
                          if arrival_stamps["S4"] <= stamp <= arrival_stamps["HOME"])
-    output.write_text(json.dumps(dict(cost_revision=revision, arrival_stamps_ns=arrival_stamps,
+    if owned:
+        with output.with_suffix(".actions.csv").open("x", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(("received_steady", "observed_sim_ns", "action", "uuid", "status"))
+            writer.writerows(motion_changes)
+    output.write_text(json.dumps(dict(owned_follow=owned, cost_revision=revision, arrival_stamps_ns=arrival_stamps,
                                       loss_stamp_ns=loss[0], ids=ids, canceled=ids[1], max_drift_m=window["max_drift_m"],
                                       stationary_window=window,
                                       world_errors_m=errors, handoffs=2, home=state.home_status), indent=2) + '\n')

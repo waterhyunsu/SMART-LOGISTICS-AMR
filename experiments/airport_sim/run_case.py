@@ -233,6 +233,8 @@ def main():
         if not any(row["reply_rc"] == 0 and row["round_trip_ms"] is not None for row in rows):
             kind = "FollowPath" if follow else "planner"
             raise RuntimeError(f"No complete {kind} handshake recorded in {launch_log.name}")
+    if args.owned_follow_plugin and not (root / "slot-stop.actions.csv").is_file():
+        raise ValueError("Independent goal observations missing from owned-stop trial")
     save_trip_audit(root, args.policy)
 
 

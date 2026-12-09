@@ -267,6 +267,58 @@ def bag_loss_motion(root, evidence, stationary, trace):
             "loss_to_window_start_m": sum(math.dist(a, b) for a, b in zip(approach, approach[1:]))}
 
 
+def audit_owned_stop(root, evidence, trajectory):
+    parent, replacement = evidence["ids"][1:3]
+    ledger = root / "follow-ownership"
+    directory = ledger / parent
+    require((directory / "closed").is_file(), "Canceled parent not sealed")
+    record = json.loads((ledger / replacement / "release.json").read_text())
+    require(record["replacement"] == replacement and set(record["parents"]) == {parent},
+            "Stop release belongs to another attempt")
+    proof = record["parents"][parent]
+    reserved = {p.name for p in directory.iterdir() if re.fullmatch("[0-9a-f]{32}", p.name)}
+    launch = (root / "slot-stop.launch.log").read_text()
+    issued = re.findall(rf"MOVEIT_BT_SEND {parent} ([0-9a-f]{{32}})\b", launch)
+    require(reserved and set(issued) == reserved == set(proof["children"])
+            and len(issued) == len(reserved), "Controller goal ownership differs from sender")
+    checked = record["checked_steady"]
+    seen = {}
+    replacement_seen = None
+    last_change_sim_ns = 0
+    with (root / "slot-stop.actions.csv").open() as stream:
+        for row in csv.DictReader(stream):
+            received = float(row["received_steady"])
+            key = row["action"], row["uuid"]
+            if key == ("navigate_to_pose", replacement) and replacement_seen is None:
+                replacement_seen = received
+            if received <= checked:
+                seen[key] = int(row["status"])
+                last_change_sim_ns = max(last_change_sim_ns, int(row["observed_sim_ns"]))
+    require(seen.get(("navigate_to_pose", parent)) == 5 and replacement_seen is not None and
+            checked < replacement_seen, "Parent cancellation and replacement do not bracket release")
+    require(all(seen.get(("follow_path", child)) == state for child, state in proof["children"].items())
+            and all(state in (4, 5, 6) for state in seen.values()),
+            "Controller terminal state not corroborated by observer")
+    points = [(stamp, tuple(pose)) for stamp, pose in proof["positions"]]
+    measured = stationary_window(points)
+    require("max_yaw_drift_rad" in measured and
+            0 <= checked - proof["last_received"] <= .25 and
+            0 <= record["checked_sim_ns"] - points[-1][0] <= 250_000_000,
+            "Missing or stale stop observation at release")
+    require(points[0][0] > evidence["loss_stamp_ns"] and
+            record["checked_sim_ns"] < evidence["arrival_stamps_ns"]["G8"],
+            "Stop observation outside recovery interval")
+    # Both observers must support two seconds after the last action transition.
+    world = world_samples(trajectory)
+    begin = max(last_change_sim_ns, points[0][0])
+    corroborated = stationary_window([p for p in world if begin <= p[0] <= points[-1][0]])
+    independent = dict(world)
+    require(all(independent.get(stamp) == pose for stamp, pose in points),
+            "Release poses differ from independent Gazebo observations")
+    return dict(parent=parent, replacement=replacement, children=len(issued), stationary=measured,
+                corroborated_stationary_s=corroborated["duration_s"])
+
+
 def audit_bag_loss(root, require_trace):
     evidence = json.loads((root / "slot-stop.json").read_text())
     errors = evidence.get("world_errors_m")
@@ -293,7 +345,10 @@ def audit_bag_loss(root, require_trace):
     trace = root / "slot-stop.trajectory.csv"
     markers = ("arrival_stamps_ns", "loss_stamp_ns", "cost_revision")
     if require_trace or trace.exists() or any(key in evidence for key in markers):
-        return {**evidence, **bag_loss_motion(root, evidence, points, trace)}
+        result = {**evidence, **bag_loss_motion(root, evidence, points, trace)}
+        if evidence.get("owned_follow") or (root / "slot-stop.actions.csv").exists():
+            result["stop_release"] = audit_owned_stop(root, evidence, trace)
+        return result
     return {**evidence, "arrival_check": "summary_only"}
 
 

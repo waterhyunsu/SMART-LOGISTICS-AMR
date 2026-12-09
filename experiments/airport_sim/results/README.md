@@ -132,3 +132,7 @@ done
 또 다른 회차에서 별도 클라이언트가 `assisted_teleop`을 시작하고 조작 입력 없이 4초간 유지했다. 수정 전에는 아직 실행 중인데도 D가 NO_ACTIVE_GOAL을 반환했다. 수정 후에는 UNKNOWN이고 D 송신은 1회였다. 해당 클라이언트가 스스로 취소하고 2.16초의 SIM 시간이 지난 뒤 정지 근거를 확인했다. 이 시험은 D의 서비스 경계를 직접 검사했다.
 
 원본 서비스 응답 요약과 송신 로그 발췌는 [controller_stop_checks.json](controller_stop_checks.json)에 있다.
+
+### 실제 재출발에 사용한 정지 증거 재검사
+
+`owned_release_inputs.zip`은 G8 재시도 직전에 D가 사용한 정지 근거와 별도 프로세스가 관측한 ROS 상태·월드 궤적을 함께 보존한다. 취소된 G8에서 실제로 송신한 하위 UUID 3개 모두 종료됐다. 재시도 판단에 사용한 63표본·2.232초 동안 위치·방향 변화는 0이었고, 독립 관측 자료에서도 같은 구간을 확인했다. 재출발부터 하역·HOME 복귀까지 완료했고 HOME 오차는 0.038m였다. 압축을 풀고 `python3 experiments/airport_sim/report_runs.py <압축을 푼 디렉터리> --policy slot-stop`을 실행하면 `stop_release`에서 대조 결과를 볼 수 있다.
