@@ -72,6 +72,7 @@ def test_stationary_xy_with_rotating_body_keeps_hold(dispatcher):
     msg.child_frame_id = "base_footprint"
     for i in range(61):
         stamp = 1_000_000_000 + i * 36_000_000
+        dispatcher.node.get_clock().now().nanoseconds = stamp
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 1_000_000_000)
         msg.pose.pose.orientation.w = math.cos(i * .004)
         msg.pose.pose.orientation.z = math.sin(i * .004)
@@ -120,7 +121,7 @@ def test_missing_motion_status_writer_invalidates_previous_window(dispatcher):
     proof.status({'child': 6})
     dispatcher.proofs[gid] = proof
     for i in range(61):
-        proof.position(1_000_000_000 + i * 36_000_000, (0., 0., 0.), i * .036)
+        proof.position(1_000_000_000 + i * 36_000_000, (0., 0., 0.), i * .036, 1_000_000_000 + i * 36_000_000)
     assert proof.confirmed(3_160_000_000, 2.16)
     writer = Mock()
     writer.get_publisher_count.return_value = 0
@@ -157,6 +158,7 @@ def test_release_needs_world_pose_from_one_airport_observer(dispatcher, frame, b
     msg.header.frame_id, msg.child_frame_id = frame, base
     for i in range(61):
         stamp = 1_000_000_000 + i * 36_000_000
+        dispatcher.node.get_clock().now().nanoseconds = stamp
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 1_000_000_000)
         dispatcher._position(msg)
     assert evidence.confirmed(stamp, evidence.received or 0.) is expected
@@ -303,3 +305,31 @@ def test_frozen_sim_clock_keeps_controller_cancel_timer_running(tmp_path, monkey
         executor.shutdown()
         node.destroy_node()
         ctx.try_shutdown()
+
+
+def test_queued_world_positions_from_before_terminal_cannot_confirm_stop(dispatcher):
+    from nav_msgs.msg import Odometry
+    from stop_evidence import StopEvidence
+
+    parent = "parent"
+    dispatcher.records[parent] = SimpleNamespace(terminal="ABORTED")
+    proof = StopEvidence({"child"})
+    dispatcher.proofs[parent] = proof
+    proof.status({"child": 6})
+    msg = Odometry()
+    msg.header.frame_id, msg.child_frame_id = "world", "base_footprint"
+    msg.pose.pose.orientation.w = 1.
+
+    def deliver(stamp, now):
+        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 10**9)
+        dispatcher.node.get_clock().now().nanoseconds = now
+        dispatcher._position(msg)
+
+    terminal_time = 3_160_000_000
+    for i in range(61):
+        deliver(1_000_000_000 + i * 36_000_000, terminal_time)
+    assert not dispatcher.confirmed_stop(parent)
+    for i in range(1, 61):
+        now = terminal_time + i * 36_000_000
+        deliver(now, now)
+    assert dispatcher.confirmed_stop(parent)

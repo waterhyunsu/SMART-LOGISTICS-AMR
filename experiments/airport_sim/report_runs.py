@@ -303,6 +303,9 @@ def audit_owned_stop(root, evidence, trajectory):
             "Controller terminal state not corroborated by observer")
     points = [(stamp, tuple(pose)) for stamp, pose in proof["positions"]]
     measured = stationary_window(points)
+    if "not_before_sim_ns" in proof:
+        require(0 < proof["not_before_sim_ns"] <= points[0][0],
+                "Stop observation predates the dispatcher's terminal observation")
     require("max_yaw_drift_rad" in measured and
             0 <= checked - proof["last_received"] <= .25 and
             0 <= record["checked_sim_ns"] - points[-1][0] <= 250_000_000,

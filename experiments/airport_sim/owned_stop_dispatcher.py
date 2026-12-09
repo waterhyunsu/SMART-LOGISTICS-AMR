@@ -77,6 +77,7 @@ class OwnedStopDispatcher(Nav2Dispatcher):
                     raise ValueError("Missing fresh evidence for replacement")
                 evidence[gid] = {
                     "children": {child: proof.states[child] for child in sorted(proof.children)},
+                    "not_before_sim_ns": proof.not_before_ns,
                     "last_received": proof.received, "positions": list(proof.samples),
                 }
             with (directory / "release.json").open("x") as stream:
@@ -140,9 +141,9 @@ class OwnedStopDispatcher(Nav2Dispatcher):
             if gid not in self.consumed and self.records[gid].terminal in UNCONFIRMED_STOP:
                 if (message.header.frame_id == "world" and message.child_frame_id == "base_footprint"
                         and self._motion_status_ready() and self._world_observer_ready()):
-                    proof.position(stamp, pose, time.monotonic())
+                    proof.position(stamp, pose, time.monotonic(), self.node.get_clock().now().nanoseconds)
                 else:
-                    proof.samples.clear()
+                    proof.reset_window()
 
     def _cancel_children(self):
         for gid in tuple(self.pending_seals):

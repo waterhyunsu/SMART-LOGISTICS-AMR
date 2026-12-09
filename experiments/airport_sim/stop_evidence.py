@@ -11,6 +11,8 @@ class StopEvidence:
         self.quiet = False
         self.samples = deque(maxlen=512)
         self.received = None
+        self.not_before_ns = None
+        self.last_clock_ns = None
 
     def status(self, updates):
         self.states.update(updates)
@@ -19,13 +21,30 @@ class StopEvidence:
             self.states.get(child) in (4, 5, 6) for child in self.children
         ) and all(state in (4, 5, 6) for state in self.states.values())
         if not self.quiet:
-            self.samples.clear()
+            self.reset_window()
+
+    def reset_window(self):
+        self.samples.clear()
+        self.not_before_ns = None
+        self.last_clock_ns = None
+        self.received = None
 
     def cancel_targets(self):
         return {child for child in self.children if self.states.get(child) in (1, 2)}
 
-    def position(self, stamp_ns, pose, received):
+    def position(self, stamp_ns, pose, received, sim_now_ns):
         if not self.quiet:
+            return
+        if sim_now_ns <= 0:
+            self.reset_window()
+            return
+        if self.last_clock_ns is not None and sim_now_ns < self.last_clock_ns:
+            self.reset_window()
+        self.last_clock_ns = sim_now_ns
+        if self.not_before_ns is None:
+            self.not_before_ns = sim_now_ns
+        # Delivery can lag behind action status by an entire subscription queue.
+        if stamp_ns < self.not_before_ns:
             return
         if self.samples and (stamp_ns <= self.samples[-1][0] or
                              stamp_ns - self.samples[-1][0] > 250_000_000 or

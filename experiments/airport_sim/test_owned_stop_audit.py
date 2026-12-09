@@ -10,7 +10,7 @@ from report_runs import audit_owned_stop
 @pytest.mark.parametrize("fault", [
     None, "unsealed", "missing_sender", "wrong_parent", "foreign_active",
     "child_active", "late_terminal", "replaced_early", "stale_clock", "different_pose", "between_samples",
-    "wrong_recovery_server",
+    "wrong_recovery_server", "preterminal_pose",
 ])
 def test_release_requires_ownership_terminal_status_and_fresh_world_pose(tmp_path, fault):
     parent, child, replacement = ("a" * 32, "b" * 32, "c" * 32)
@@ -28,6 +28,8 @@ def test_release_requires_ownership_terminal_status_and_fresh_world_pose(tmp_pat
     proof = {"replacement": replacement, "checked_sim_ns": 3_100_000_000,
              "checked_steady": 4., "parents": {parent: {
                  "last_received": 3.9, "positions": points, "children": {child: 5, "spin." + child: 5}}}}
+    if fault == "preterminal_pose":
+        proof["parents"][parent]["not_before_sim_ns"] = points[0][0] + 1
     if fault == "wrong_parent":
         proof["parents"]["other"] = proof["parents"].pop(parent)
     if fault == "stale_clock":

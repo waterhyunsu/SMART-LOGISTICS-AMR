@@ -395,5 +395,14 @@
       "release": false,
       "checks": 109
     }
+  },
+  "queued_world_poses": {
+    "fixture": "Actual Gazebo world odometry buffered across a synthetic terminal transition at HOME.",
+    "before_samples": 65,
+    "before_span_s": 2.304,
+    "immediate_release": false,
+    "after_samples": 64,
+    "after_window_release": true,
+    "terminal_ns": 11985000000
   }
 }
