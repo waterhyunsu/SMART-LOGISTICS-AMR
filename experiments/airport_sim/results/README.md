@@ -106,3 +106,23 @@ PY
 | 250ms | 167 | 5.976초 | 1.108m | 0.797m |
 
 [원본](cancel_ack_inputs.zip)에 같은 회차의 액션 UUID·시각, 제어기 로그, 결과 수신 이후 Gazebo 월드 좌표를 보관했다. 두 경우 모두 한 번씩 측정했다. `result_observed_ns`는 클라이언트가 취소 응답과 최종 결과를 모두 확인한 호스트 단조 시각이며, 표의 관측 길이는 월드 좌표 메시지의 첫·마지막 SIM 시각 차이다. 첫 표본을 원점으로 각 표본까지의 직선거리 중 최댓값을 사용했다. 취소를 승인했다는 응답이나 상위 CANCELED만으로 차체 정지 또는 재출발 가능을 판정할 수 없다. 이 실험은 적재함 센서·사람의 재승인을 포함한 미션 회차와 별도다.
+
+### 가방 이탈 후 정지와 제자리 회전 대조
+
+`owned_stop_inputs.zip`에는 비용표, 관측 궤적, 정지 표본, 미션 결과와 D 로그의 송신·취소·종료·조회 행을 담았다. 세 회차 모두 S4와 G8에서 인계하고 HOME에 한 번 복귀했다.
+
+| 회차 | 가방 이탈 뒤 관측 |
+|---|---|
+| repo01 | 하위 목표 종료와 위치 정지를 확인한 뒤 재승인. HOME 오차 0.034m |
+| foreign01 | 별도 클라이언트의 하위 목표가 4초 뒤에도 실행 중. D는 UNKNOWN, 자체 송신은 2회. 해당 클라이언트가 취소한 후 재출발. 이탈부터 정지 관측 시작까지 이동 1.950m |
+| rotation01 | 하위 목표 종료 직후 Gazebo의 독립 각속도 입력으로 5초간 회전. 마지막 2.16초 동안 위치 변화 0.0066m, 방향 변화 0.753rad(43.2도). D는 UNKNOWN이고 추가 송신 0회. 회전을 끝내고 정지 확인 뒤 재적재·승인·재출발. HOME 오차 0.035m |
+
+독립 클라이언트의 관측은 해당 회차의 `control.txt`에 있다. 처음 두 회차의 궤적은 위치만 기록했다. rotation01의 정지 관측은 위치와 방향을 모두 기록했으며 57표본·2.016초 동안 최대 위치·방향 변화가 모두 0이었다. 1도 허용치는 이 SIM의 비교 조건이며 실차 기준은 미확정이다.
+
+```bash
+evidence="$(mktemp -d)"
+unzip -q experiments/airport_sim/results/owned_stop_inputs.zip -d "$evidence"
+for trial in repo01 foreign01 rotation01; do
+  python3 experiments/airport_sim/report_runs.py "$evidence/$trial" --policy slot-stop
+done
+```

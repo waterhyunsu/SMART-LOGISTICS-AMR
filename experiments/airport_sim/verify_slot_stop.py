@@ -20,7 +20,7 @@ from rclpy.qos import qos_profile_action_status_default
 from rclpy.time import Time
 from route_optimizer.cost_snapshot import load_snapshot
 from unique_identifier_msgs.msg import UUID
-from report_runs import stationary_window
+from report_runs import planar_pose, stationary_window
 from sim_environment import require_airport_sim
 from verify_airport import steps, wait, wait_plan
 
@@ -56,8 +56,7 @@ def trial(node, snapshot, output):
     poses, statuses, ids = [], {}, []
 
     def track(msg):
-        pos = msg.pose.pose.position
-        poses.append((Time.from_msg(msg.header.stamp).nanoseconds, (pos.x, pos.y)))
+        poses.append((Time.from_msg(msg.header.stamp).nanoseconds, planar_pose(msg.pose.pose)))
 
     def status(msg):
         for entry in msg.status_list:
@@ -69,7 +68,7 @@ def trial(node, snapshot, output):
     wait(node, lambda: poses and node.payload_ready() and stop.get_subscription_count() == 1
          and bridge.dispatch_client.service_is_ready() and bridge.lookup_client.service_is_ready()
          and node.optimizer.service_is_ready(), 45, 'Missing telemetry or services')
-    check(not statuses and math.dist(poses[-1][1], (0, 0)) <= .25, 'Not a fresh SIM')
+    check(not statuses and math.dist(poses[-1][1][:2], (0, 0)) <= .25, 'Not a fresh SIM')
     revision, _, _ = load_snapshot(snapshot)
     points = json.loads(snapshot.read_text())['metadata']['waypoints']
     errors, arrival_stamps = {}, {}
@@ -93,7 +92,7 @@ def trial(node, snapshot, output):
         wait(node, lambda: poses[-1][0] >= settled, 5, 'Stale pose at arrival')
         pos = points[target]
         arrival_stamps[target] = poses[-1][0]
-        errors[target] = math.dist(poses[-1][1], (pos['x'], pos['y']))
+        errors[target] = math.dist(poses[-1][1][:2], (pos['x'], pos['y']))
         check(errors[target] <= .40, f'World position mismatch at {target}')
 
     def handoff(loaded):
@@ -105,9 +104,9 @@ def trial(node, snapshot, output):
     send('S4')
     arrive('S4')
     handoff(True)
-    start = poses[-1][1]
+    start = poses[-1][1][:2]
     original = send('G8')
-    wait(node, lambda: math.dist(start, poses[-1][1]) >= .5, 45, 'No motion')
+    wait(node, lambda: math.dist(start, poses[-1][1][:2]) >= .5, 45, 'No motion')
     check(statuses.get(ids[1]) == GoalStatus.STATUS_EXECUTING, 'G8 not active')
     beams[0] = False
     loss = poses[-1]
@@ -135,8 +134,8 @@ def trial(node, snapshot, output):
     stationary = poses[index:]
     with output.with_suffix(".stationary.csv").open("x", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(("stamp_ns", "x_m", "y_m"))
-        writer.writerows((stamp, x, y) for stamp, (x, y) in stationary)
+        writer.writerow(("stamp_ns", "x_m", "y_m", "yaw_rad"))
+        writer.writerows((stamp, *pose) for stamp, pose in stationary)
     window = stationary_window(stationary)
     check(set(statuses) == set(ids) and node.claim_next_goal() is None
           and bridge.approve_retry(lookup) is None, 'Resumed without approval')
@@ -151,8 +150,8 @@ def trial(node, snapshot, output):
           and not any(state.slot_jobs) and len(state.completed) == 2, 'Incomplete mission')
     with output.with_suffix(".trajectory.csv").open("x", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(("stamp_ns", "x_m", "y_m"))
-        writer.writerows((stamp, x, y) for stamp, (x, y) in poses
+        writer.writerow(("stamp_ns", "x_m", "y_m", "yaw_rad"))
+        writer.writerows((stamp, *pose) for stamp, pose in poses
                          if arrival_stamps["S4"] <= stamp <= arrival_stamps["HOME"])
     output.write_text(json.dumps(dict(cost_revision=revision, arrival_stamps_ns=arrival_stamps,
                                       loss_stamp_ns=loss[0], ids=ids, canceled=ids[1], max_drift_m=window["max_drift_m"],

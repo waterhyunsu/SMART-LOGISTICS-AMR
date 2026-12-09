@@ -192,22 +192,44 @@ def audit_multi_trial(root, name, plan, *, require_handoff_versions=False):
                  require_handoff_versions=require_handoff_versions)
 
 
+def planar_pose(pose):
+    """Gazebo ground-truth x, y and heading. Invalid orientations cannot establish a stop."""
+    q = pose.orientation
+    norm = math.hypot(q.x, q.y, q.z, q.w)
+    yaw = math.nan
+    if math.isclose(norm, 1., abs_tol=.001):
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y),
+                         norm * norm - 2 * (q.y * q.y + q.z * q.z))
+    return pose.position.x, pose.position.y, yaw
+
+
 def stationary_window(points):
     require(len(points) >= 10, 'Missing stationary odometry')
     duration_ns = points[-1][0] - points[0][0]
     gaps = [b[0] - a[0] for a, b in zip(points, points[1:])]
     require(duration_ns >= 2_000_000_000 and min(gaps) > 0 and max(gaps) <= 250_000_000,
             'Stationary odometry is incomplete or out of order')
-    offsets = [math.dist(p, points[0][1]) for _, p in points]
+    offsets = [math.dist(p[:2], points[0][1][:2]) for _, p in points]
     require(all(d < .02 for d in offsets), 'Robot moved or odometry is invalid')
-    return dict(samples=len(points), duration_s=duration_ns / 1e9, max_gap_s=max(gaps) / 1e9,
-                max_drift_m=max(offsets))
+    result = dict(samples=len(points), duration_s=duration_ns / 1e9, max_gap_s=max(gaps) / 1e9,
+                  max_drift_m=max(offsets))
+    if any(len(p) != 2 for _, p in points):
+        require(all(len(p) == 3 and math.isfinite(p[2]) for _, p in points),
+                "Incomplete stationary heading")
+        yaw0 = points[0][1][2]
+        yaw_delta = max(abs(math.remainder(p[2] - yaw0, math.tau)) for _, p in points)
+        require(yaw_delta < math.radians(1.), "Robot rotated during stationary window")
+        result["max_yaw_drift_rad"] = yaw_delta
+    return result
 
 
 def world_samples(path):
     with path.open() as stream:
-        return [(int(row["stamp_ns"]), (float(row["x_m"]), float(row["y_m"])))
-                for row in csv.DictReader(stream)]
+        rows = csv.DictReader(stream)
+        require(rows.fieldnames and {"stamp_ns", "x_m", "y_m"} <= set(rows.fieldnames),
+                "Missing world pose columns")
+        columns = ("x_m", "y_m", "yaw_rad") if "yaw_rad" in rows.fieldnames else ("x_m", "y_m")
+        return [(int(row["stamp_ns"]), tuple(float(row[name]) for name in columns)) for row in rows]
 
 
 def bag_loss_motion(root, evidence, stationary, trace):
@@ -237,10 +259,10 @@ def bag_loss_motion(root, evidence, stationary, trace):
             "Stationary samples differ from full trajectory")
     for target, stamp in arrivals.items():
         wp = waypoints[target]
-        error = math.dist(positions[stamp], (wp["x"], wp["y"]))
+        error = math.dist(positions[stamp][:2], (wp["x"], wp["y"]))
         require(error <= .40 and math.isclose(error, evidence["world_errors_m"][target], abs_tol=1e-8),
                 f"Bag loss arrival differs from world trajectory at {target}")
-    approach = [xy for stamp, xy in samples if loss <= stamp <= begin]
+    approach = [xy[:2] for stamp, xy in samples if loss <= stamp <= begin]
     return {"arrival_check": "world_trajectory", "loss_to_window_start_s": (begin - loss) / 1e9,
             "loss_to_window_start_m": sum(math.dist(a, b) for a, b in zip(approach, approach[1:]))}
 

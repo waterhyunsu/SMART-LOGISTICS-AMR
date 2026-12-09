@@ -24,14 +24,14 @@ class StopEvidence:
     def cancel_targets(self):
         return {child for child in self.children if self.states.get(child) in (1, 2)}
 
-    def position(self, stamp_ns, xy, received):
+    def position(self, stamp_ns, pose, received):
         if not self.quiet:
             return
         if self.samples and (stamp_ns <= self.samples[-1][0] or
                              stamp_ns - self.samples[-1][0] > 250_000_000 or
                              received - self.received > .25):
             self.samples.clear()
-        self.samples.append((stamp_ns, xy))
+        self.samples.append((stamp_ns, pose))
         self.received = received
         while self.samples and stamp_ns - self.samples[0][0] > 2_250_000_000:
             self.samples.popleft()
@@ -43,7 +43,6 @@ class StopEvidence:
                 0 <= sim_now_ns - self.samples[-1][0] <= 250_000_000):
             return False
         try:
-            stationary_window(list(self.samples))
+            return "max_yaw_drift_rad" in stationary_window(list(self.samples))
         except ValueError:
             return False
-        return True

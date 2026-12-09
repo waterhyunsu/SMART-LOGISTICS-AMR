@@ -14,6 +14,7 @@ from rclpy.qos import qos_profile_action_status_default
 from rclpy.time import Time
 from unique_identifier_msgs.msg import UUID
 
+from report_runs import planar_pose
 from stop_evidence import StopEvidence
 
 
@@ -87,10 +88,10 @@ class OwnedStopDispatcher(Nav2Dispatcher):
 
     def _position(self, message):
         stamp = Time.from_msg(message.header.stamp).nanoseconds
-        pos = message.pose.pose.position
+        pose = planar_pose(message.pose.pose)
         for gid, proof in self.proofs.items():
             if gid not in self.consumed and self.records[gid].terminal in UNCONFIRMED_STOP:
-                proof.position(stamp, (pos.x, pos.y), time.monotonic())
+                proof.position(stamp, pose, time.monotonic())
 
     def _cancel_children(self):
         if not self.cancel_client.service_is_ready():

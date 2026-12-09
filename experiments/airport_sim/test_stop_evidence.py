@@ -3,7 +3,7 @@ import pytest
 from stop_evidence import StopEvidence
 
 
-def stationary(proof, pos=(0., 0.)):
+def stationary(proof, pos=(0., 0., 0.)):
     for i in range(61):
         proof.position(1_000_000_000 + i * 36_000_000, pos, i * .036)
 
@@ -20,7 +20,7 @@ def test_requires_every_owned_child_terminal_and_fresh_stillness():
     assert not p.confirmed(3_160_000_000, 3.)
     assert not p.confirmed(4_000_000_000, 2.16)
     assert not p.confirmed(2_000_000_000, 2.16)
-    p.position(3_196_000_000, (0.1, 0.), 2.196)
+    p.position(3_196_000_000, (0.1, 0., 0.), 2.196)
     assert not p.confirmed(3_196_000_000, 2.196)
 
 

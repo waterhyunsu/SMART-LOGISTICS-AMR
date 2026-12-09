@@ -46,3 +46,24 @@ def test_seal_tracks_only_registered_children_and_preserves_tree_settings(dispat
     dispatcher._seal(gid)
     assert (tree.parent / "closed").is_file()
     assert dispatcher.proofs[gid].cancel_targets() == {child}
+
+
+def test_stationary_xy_with_rotating_body_keeps_hold(dispatcher):
+    import math
+    from nav_msgs.msg import Odometry
+    from stop_evidence import StopEvidence
+    from unittest.mock import patch
+
+    dispatcher.records['parent'] = SimpleNamespace(terminal="CANCELED")
+    proof = StopEvidence({'child'})
+    proof.status({'child': 5})
+    dispatcher.proofs['parent'] = proof
+    msg = Odometry()
+    for i in range(61):
+        stamp = 1_000_000_000 + i * 36_000_000
+        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 1_000_000_000)
+        msg.pose.pose.orientation.w = math.cos(i * .004)
+        msg.pose.pose.orientation.z = math.sin(i * .004)
+        with patch("owned_stop_dispatcher.time.monotonic", return_value=i * .036):
+            dispatcher._position(msg)
+    assert not proof.confirmed(stamp, 2.16)

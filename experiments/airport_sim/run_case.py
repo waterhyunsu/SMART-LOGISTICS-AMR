@@ -240,6 +240,8 @@ def save_trip_audit(root, policy):
     from report_runs import audit_current_trial
 
     evidence = audit_current_trial(root, policy, require_bag_loss_trace=True)
+    if policy == "slot-stop" and "max_yaw_drift_rad" not in evidence["stationary_window"]:
+        raise ValueError("Missing world heading in current stop evidence")
     with (root / f"{policy}.audit.json").open("x") as stream:
         json.dump(evidence, stream, indent=2)
         stream.write("\n")
