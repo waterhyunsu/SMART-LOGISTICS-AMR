@@ -153,14 +153,8 @@ def main():
     if "process has died" in launch_log.read_text():
         raise RuntimeError(f"Check SIM process failure in {launch_log.name}")
     if args.policy == "slot-stop":
-        import re
-        evidence = json.loads(result_path.read_text())
-        log = (root / "slot-stop.d.log").read_text()
-        if (re.findall(r"\[SEND\] (\w+) → waypoint (\w+)", log)
-                != list(zip(evidence["ids"], ["S4", "G8", "G8", "HOME"]))
-                or re.findall(r"\[CANCEL\] (\w+)", log) != [evidence["ids"][1]]):
-            raise RuntimeError("Unexpected D sends or cancellations")
-        print("PASS", evidence)
+        from report_runs import audit_current_trial
+        print("PASS", audit_current_trial(root, args.policy))
         return
     save_trip_audit(root, args.policy)
 

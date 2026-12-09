@@ -171,11 +171,11 @@ export GZ_PARTITION=moveit_slot_stop_106
 evidence="$(mktemp -d)"
 unzip -p experiments/airport_sim/results/measurement_inputs.zip cost_snapshot.json > "$evidence/cost_snapshot.json"
 python3 experiments/airport_sim/run_case.py slot-stop "$evidence"
-cat "$evidence/slot-stop.json"
+python3 experiments/airport_sim/report_runs.py "$evidence" --policy slot-stop
 ```
 
 S4 인계 후 G8로 0.5m 이상 이동하면 가상 1번 칸의 감지가 사라진다. A의 실험용 콜백이 /airport_sim/stop_bag_goal에 해당 UUID를 보내고, D 실험 래퍼는 일치하는 활성 목표만 한 번 취소한다. 취소 요청 자체는 정지 증거가 아니다. Nav2 CANCELED, D의 NO_ACTIVE_GOAL과 지연 송신 없음, Gazebo 위치를 함께 검사한다. 2초 안정화 뒤 가방 신호를 복구하고 다음 2초 동안 최대 위치 변화가 2cm 미만이어야 한다. 이 구간에서 시간이 역행하거나 같은 시각이 반복되거나 월드 좌표 간격이 0.25초를 넘으면 정지를 확인할 수 없어 시험을 실패 처리한다. 관측 시간, 표본 수, 최대 간격과 최대 변위는 결과 JSON의 `stationary_window`에서 확인한다. 이 값은 제동 거리가 아니다.
 
-가방 미복구 또는 승인 누락 시 재시도는 금지한다. 실행기가 작업자 승인을 모의한 뒤 새 시도와 새 UUID로 G8을 다시 요청한다. S4·G8·HOME 도착 오차는 각각 0.40m 이내여야 하며, 인계 2회, D 송신 순서 S4 → G8(취소) → G8 → HOME, 추가 송신 없음을 대조한다. 상세 기록은 slot-stop.d.log와 slot-stop.launch.log에 남는다.
+가방 미복구 또는 승인 누락 시 재시도는 금지한다. 실행기가 작업자 승인을 모의한 뒤 새 시도와 새 UUID로 G8을 다시 요청한다. S4·G8·HOME 도착 오차는 각각 0.40m 이내여야 하며, 인계 2회, D 송신 순서 S4 → G8(취소) → G8 → HOME, 추가 송신 없음을 대조한다. 재검사는 D 로그에서 첫 G8 목표의 취소 요청과 CANCELED 결과가 모두 새 G8 UUID 송신보다 앞서는지 대조한다. S4, 재출발한 G8, HOME은 각각 한 번 SUCCEEDED여야 한다. 정지 변위는 주행 중 Gazebo에서 측정한 값이며, 저장된 D 로그는 목표 처리 순서를 검증하는 데 사용한다.
 
 기본 D 노드와 일반 웹 실행에는 이 취소 경로를 연결하지 않는다. 취소 요청 유실, D 장애, 실물 센서와 하드웨어 비상 정지는 실차 안전 검증 대상이다.

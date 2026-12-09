@@ -144,3 +144,39 @@ def test_single_policy_replay_requires_current_evidence(files, monkeypatch, caps
     proof = json.loads(capsys.readouterr().out)
     assert proof["replan_handoff"] == {"step": "job-2-drop", "waypoint": "G1", "before": 1, "after": 2}
     assert proof["visited"][-1] == "HOME"
+
+
+@pytest.mark.parametrize("change", ["none", "lost_result", "wrong_result", "early_retry", "refused_cancel",
+                                    "wrong_canceled_id", "duplicate_uuid"])
+def test_bag_loss_audit_requires_cancel_completion_before_retry(tmp_path, change):
+    from report_runs import audit_current_trial
+
+    ids = [f"{n:032x}" for n in range(4)]
+    evidence = {"ids": ids.copy(), "canceled": ids[1], "home": "home", "handoffs": 2}
+    events = []
+    for i, waypoint in enumerate(("S4", "G8", "G8", "HOME")):
+        events.append(f"[SEND] {ids[i]} → waypoint {waypoint} (0, 0, 0)")
+        if i == 1:
+            events.append(f"[CANCEL] {ids[i]} 취소 요청")
+        result = "CANCELED" if i == 1 else "SUCCEEDED"
+        events.append(f"[RESULT] {ids[i]} → {result}")
+    if change == "lost_result":
+        events.pop(4)
+    elif change == "wrong_result":
+        events[4] = events[4].replace("CANCELED", "SUCCEEDED")
+    elif change == "early_retry":
+        events[4], events[5] = events[5], events[4]
+    elif change == "refused_cancel":
+        events[3] = events[3].replace("취소 요청", "취소 불가 (state=PENDING)")
+    elif change == "wrong_canceled_id":
+        evidence["canceled"] = ids[2]
+    elif change == "duplicate_uuid":
+        evidence["ids"][2] = ids[1]
+        events = [line.replace(ids[2], ids[1]) for line in events]
+    (tmp_path / "slot-stop.json").write_text(json.dumps(evidence))
+    (tmp_path / "slot-stop.d.log").write_text("\n".join(events))
+    if change == "none":
+        assert audit_current_trial(tmp_path, "slot-stop") == evidence
+    else:
+        with pytest.raises(ValueError):
+            audit_current_trial(tmp_path, "slot-stop")

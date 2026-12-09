@@ -23,6 +23,20 @@ def full_step(short):
     return f"job-{short[1:]}-{kind}"
 
 
+def dispatch_events(path):
+    events = []
+    for kind, payload in re.findall(r"\[(SEND|CANCEL|(?:LATE-)?RESULT)\] ([^\n]*)", path.read_text()):
+        if kind == "CANCEL":
+            match = re.fullmatch(r"([0-9a-f]{32}) (취소 요청)", payload)
+        elif kind == "SEND":
+            match = re.fullmatch(r"([0-9a-f]{32}) → (waypoint \S+)(?: .*)?", payload)
+        else:
+            match = re.fullmatch(r"([0-9a-f]{32}) → (\w+)", payload)
+        require(match, f"Unrecognized D {kind} event: {payload}")
+        events.append((kind.removeprefix("LATE-"), *match.groups()))
+    return events
+
+
 def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
           orders=(*INITIAL_ORDERS, EXTRA_ORDER), limit=4, require_handoff_versions=False, require_slots=False,
           expected_initial=None):
@@ -43,14 +57,11 @@ def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
     if expected_steps is not None:
         require(steps[:-1] == expected_steps, "Executed steps differ from expected route")
     ids = [g["uuid"] for g in goals]
-    log = dispatch_log.read_text()
     expected_events = []
     for g in goals:
         expected_events.extend((("SEND", g["uuid"], "waypoint " + g["waypoint"]),
                                 ("RESULT", g["uuid"], "SUCCEEDED")))
-    observed_events = [(kind.removeprefix("LATE-"), uid, value) for kind, uid, value in
-                       re.findall(r"\[(SEND|(?:LATE-)?RESULT)\] ([0-9a-f]{32}) → ((?:waypoint )?\S+)", log)]
-    require(len(set(ids)) == len(goals) and observed_events == expected_events,
+    require(len(set(ids)) == len(goals) and dispatch_events(dispatch_log) == expected_events,
             "D sends and terminal results do not match the sequential mission")
     positions = {}
     max_gap_ns = 0
@@ -176,6 +187,20 @@ def audit_multi_trial(root, name, plan, *, require_handoff_versions=False):
 
 
 def audit_current_trial(root, policy):
+    if policy == "slot-stop":
+        evidence = json.loads((root / "slot-stop.json").read_text())
+        ids = evidence["ids"]
+        require(len(ids) == len(set(ids)) == 4 and evidence["canceled"] == ids[1]
+                and evidence["home"] == "home" and evidence["handoffs"] == 2, "Incomplete bag loss recovery")
+        expected = []
+        for i, (uid, waypoint) in enumerate(zip(ids, ("S4", "G8", "G8", "HOME"))):
+            expected.append(("SEND", uid, "waypoint " + waypoint))
+            if i == 1:
+                expected.append(("CANCEL", uid, "취소 요청"))
+            expected.append(("RESULT", uid, "CANCELED" if i == 1 else "SUCCEEDED"))
+        require(dispatch_events(root / "slot-stop.d.log") == expected,
+                "Missing or out-of-order D cancellation, retry or terminal result")
+        return evidence
     snapshot = root / "cost_snapshot.json"
     if policy in ("fifo", "optimized"):
         return audit_multi_trial(root, policy, comparison(snapshot), require_handoff_versions=True)
@@ -191,8 +216,8 @@ def audit_current_trial(root, policy):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--policy", choices=("one-bag", "two-slots", "fifo", "optimized"),
-                        help="Recheck one current trial, including versions observed across handoff")
+    parser.add_argument("--policy", choices=("one-bag", "two-slots", "fifo", "optimized", "slot-stop"),
+                        help="Recheck one current trial against its recorded evidence")
     args = parser.parse_args()
     root = args.directory
     if args.policy:
