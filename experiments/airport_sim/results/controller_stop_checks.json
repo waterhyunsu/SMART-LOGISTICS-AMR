@@ -88,5 +88,31 @@
     ],
     "first_positive": "[INFO] [1796834005.570170472] [d_navigation_mock]: [lookup_goal] check=56a2c6a5 1497aa6af1ff4c24bcb33baf40d06c27 → NO_ACTIVE_GOAL, no_pending_dispatch=True (confirmed ABORTED)",
     "last_unknown": "[INFO] [1796834005.491923962] [d_navigation_mock]: [lookup_goal] check=1c2bdcf3 1497aa6af1ff4c24bcb33baf40d06c27 → UNKNOWN, no_pending_dispatch=False (error_code=0; controller stop unconfirmed)"
+  },
+  "second_world_observer": {
+    "during": {
+      "writers": [
+        "airport_pose_observer",
+        "second_pose_observer_test"
+      ],
+      "parent": "441fd456256f4beb98772736ac247be9",
+      "sends": 2,
+      "last_check": "[INFO] [1796835202.438250959] [d_navigation_mock]: [lookup_goal] check=efa71342 441fd456256f4beb98772736ac247be9 → UNKNOWN, no_pending_dispatch=False (controller stop unconfirmed)"
+    },
+    "after_removal": {
+      "parent": "441fd456256f4beb98772736ac247be9",
+      "replacement": "7510e267067f498db71d4f0e203e2ff3",
+      "children": 3,
+      "stationary": {
+        "samples": 63,
+        "duration_s": 2.232,
+        "max_gap_s": 0.036,
+        "max_drift_m": 0.0,
+        "max_yaw_drift_rad": 0.0
+      },
+      "corroborated_stationary_s": 2.232
+    },
+    "handoffs": 2,
+    "home_error_m": 0.03297809612861709
   }
 }

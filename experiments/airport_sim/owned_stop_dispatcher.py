@@ -20,6 +20,9 @@ from report_runs import planar_pose
 from stop_evidence import StopEvidence
 
 
+WORLD_ODOM = "/airport/world_odom"
+
+
 class OwnedStopDispatcher(Nav2Dispatcher):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -37,7 +40,7 @@ class OwnedStopDispatcher(Nav2Dispatcher):
                 qos_profile_action_status_default)
             for action in actions
         ]
-        self.node.create_subscription(Odometry, "/airport/world_odom", self._position, 500)
+        self.node.create_subscription(Odometry, WORLD_ODOM, self._position, 500)
         self.node.create_timer(.05, self._cancel_children)
 
     def behavior_tree_for(self, ticket):
@@ -118,7 +121,8 @@ class OwnedStopDispatcher(Nav2Dispatcher):
         pose = planar_pose(message.pose.pose)
         for gid, proof in self.proofs.items():
             if gid not in self.consumed and self.records[gid].terminal in UNCONFIRMED_STOP:
-                if self._motion_status_ready():
+                if (message.header.frame_id == "world" and message.child_frame_id == "base_footprint"
+                        and self._motion_status_ready() and self._world_observer_ready()):
                     proof.position(stamp, pose, time.monotonic())
                 else:
                     proof.samples.clear()
@@ -141,6 +145,11 @@ class OwnedStopDispatcher(Nav2Dispatcher):
             return NavigationObservation.UNKNOWN, False, "stop evidence already consumed"
         return super().inspect(gid)
 
+    def _world_observer_ready(self):
+        writers = self.node.get_publishers_info_by_topic(WORLD_ODOM)
+        return (len(writers) == 1 and writers[0].node_namespace == "/" and
+                writers[0].node_name == "airport_pose_observer")
+
     def _motion_status_ready(self):
         return all(sub.get_publisher_count() == 1 for sub in self.motion_status)
 
@@ -149,5 +158,5 @@ class OwnedStopDispatcher(Nav2Dispatcher):
             return True
         proof = self.proofs.get(gid)
         return bool(proof and self.records[gid].terminal in UNCONFIRMED_STOP and
-                    self._motion_status_ready() and
+                    self._motion_status_ready() and self._world_observer_ready() and
                     proof.confirmed(self.node.get_clock().now().nanoseconds, time.monotonic()))

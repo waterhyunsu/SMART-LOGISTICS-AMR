@@ -16,6 +16,10 @@ from owned_stop_dispatcher import OwnedStopDispatcher
 @pytest.fixture
 def dispatcher(tmp_path):
     disp = object.__new__(OwnedStopDispatcher)
+    disp.node = Mock()
+    disp.node.get_publishers_info_by_topic.return_value = [
+        SimpleNamespace(node_name="airport_pose_observer", node_namespace="/")
+    ]
     disp.directory = tmp_path
     writer = Mock()
     writer.get_publisher_count.return_value = 1
@@ -62,6 +66,8 @@ def test_stationary_xy_with_rotating_body_keeps_hold(dispatcher):
     proof.status({'child': 5})
     dispatcher.proofs['parent'] = proof
     msg = Odometry()
+    msg.header.frame_id = "world"
+    msg.child_frame_id = "base_footprint"
     for i in range(61):
         stamp = 1_000_000_000 + i * 36_000_000
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 1_000_000_000)
@@ -118,6 +124,37 @@ def test_missing_motion_status_writer_invalidates_previous_window(dispatcher):
     writer.get_publisher_count.return_value = 0
     dispatcher.motion_status = [writer]
     msg = Odometry()
+    msg.header.frame_id = "world"
+    msg.child_frame_id = "base_footprint"
     msg.header.stamp.sec, msg.header.stamp.nanosec = 3, 196000000
     dispatcher._position(msg)
     assert not proof.samples
+
+
+@pytest.mark.parametrize(("frame", "base", "writers", "expected"), [
+    ("world", "base_footprint", ["airport_pose_observer"], True),
+    ("odom", "base_footprint", ["airport_pose_observer"], False),
+    ("world", "other_robot", ["airport_pose_observer"], False),
+    ("world", "base_footprint", ["airport_pose_observer", "other_observer"], False),
+    ("world", "base_footprint", ["other_observer"], False),
+])
+def test_release_needs_world_pose_from_one_airport_observer(dispatcher, frame, base, writers, expected):
+    from nav_msgs.msg import Odometry
+    from stop_evidence import StopEvidence
+
+    dispatcher.node = Mock()
+    dispatcher.node.get_publishers_info_by_topic.return_value = [
+        SimpleNamespace(node_name=name, node_namespace="/") for name in writers
+    ]
+    dispatcher.records["parent"] = SimpleNamespace(terminal="CANCELED")
+    evidence = StopEvidence({"child"})
+    evidence.status({"child": 5})
+    dispatcher.proofs["parent"] = evidence
+    msg = Odometry()
+    msg.pose.pose.orientation.w = 1.
+    msg.header.frame_id, msg.child_frame_id = frame, base
+    for i in range(61):
+        stamp = 1_000_000_000 + i * 36_000_000
+        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 1_000_000_000)
+        dispatcher._position(msg)
+    assert evidence.confirmed(stamp, evidence.received or 0.) is expected
