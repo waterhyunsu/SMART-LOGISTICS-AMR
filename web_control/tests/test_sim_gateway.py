@@ -321,6 +321,68 @@ def test_concurrent_job_retry_cannot_change_mission(db_path, gw, first_unconfirm
     asyncio.run(asyncio.wait_for(scenario(), timeout=5))
 
 
+@pytest.mark.parametrize("fault", ["truncated", "missing_outcome", "wrong_mission", "wrong_job", "unknown_409"])
+def test_invalid_job_receipt_stays_open_until_matching_ack(db_path, gw, fault):
+    def reply(request):
+        response = gw.handle(request)
+        if request.url.path == "/v1/jobs" and len(posts(gw, "/v1/jobs")) == 1:
+            receipt = response.json()
+            if fault == "unknown_409":
+                return httpx.Response(409, json=["unknown"])
+            if fault == "truncated":
+                return httpx.Response(200, content=b'{"outcome":')
+            if fault == "missing_outcome":
+                del receipt["outcome"]
+            elif fault == "wrong_mission":
+                receipt["mission_id"] = "another-mission"
+            else:
+                receipt["job_id"] = "another-job"
+            return httpx.Response(200, json=receipt)
+        return response
+
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(reply))
+    with TestClient(create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False)) as http:
+        first = http.post("/api/job-requests", json={"pickup": "S4", "dropoff": "G8"}).json()
+        assert first["status"] == "UNCONFIRMED"
+        assert len(gw.orders) == 1
+        service = http.app.state.svc
+        assert asyncio.run(service.sync_with_a(gw.state(), min_interval=0)) == 1
+        sent = posts(gw, "/v1/jobs")
+        assert len(sent) == 2 and sent[0] == sent[1]
+        assert len(gw.orders) == 1
+        assert service.get_job_request(first["request_id"])["status"] == "ACCEPTED"
+
+
+def test_malformed_state_and_run_reply_remain_unconfirmed(db_path):
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={})))
+    with TestClient(create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False)) as http:
+        assert not http.get("/api/state").json()["a_connected"]
+        assert http.post("/api/mission/run", json={"mission_id": "M"}).status_code == 504
+
+
+def test_invalid_handoff_receipt_reconciles_with_original_event(db_path, gw):
+    def reply(request):
+        response = gw.handle(request)
+        if request.url.path == "/v1/handoffs" and len(posts(gw, "/v1/handoffs")) == 1:
+            return httpx.Response(200, json={"outcome": ["accepted"]})
+        return response
+
+    client = HttpMissionClient(transport=httpx.MockTransport(reply))
+    with TestClient(create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False)) as http:
+        order_and_run(http, gw)
+        step = gw.arrive()
+        event = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+        assert event["status"] == "UNCONFIRMED"
+        assert gw.accepted == [event["event_id"]]
+        service = http.app.state.svc
+        assert asyncio.run(service.sync_with_a(gw.state(), min_interval=0)) == 1
+        sent = posts(gw, "/v1/handoffs")
+        assert len(sent) == 2 and sent[0] == sent[1]
+        assert gw.accepted == [event["event_id"]]
+        assert service.get_handoff(event["event_id"])["status"] == "ACCEPTED"
+
+
 def test_503_unconfirmed_is_not_failure(sim, gw):
     order_and_run(sim, gw)
     step = gw.arrive()
@@ -605,43 +667,3 @@ def test_unload_pressed_during_recovery_is_sent_once_with_same_event_after_d_con
         assert gw.accepted[-1] == h["event_id"] and gw.accepted.count(h["event_id"]) == 1
         state = http.get("/api/state").json()["a_state"]
         assert asyncio.run(app.state.svc.sync_with_a(state, min_interval=0)) == 0
-
-
-@pytest.mark.parametrize("fault", ["truncated", "missing_outcome", "wrong_mission", "wrong_job", "unknown_409"])
-def test_invalid_job_receipt_stays_open_until_matching_ack(db_path, gw, fault):
-    def reply(request):
-        response = gw.handle(request)
-        if request.url.path == "/v1/jobs" and len(posts(gw, "/v1/jobs")) == 1:
-            receipt = response.json()
-            if fault == "unknown_409":
-                return httpx.Response(409, json=["unknown"])
-            if fault == "truncated":
-                return httpx.Response(200, content=b'{"outcome":')
-            if fault == "missing_outcome":
-                del receipt["outcome"]
-            elif fault == "wrong_mission":
-                receipt["mission_id"] = "another-mission"
-            else:
-                receipt["job_id"] = "another-job"
-            return httpx.Response(200, json=receipt)
-        return response
-
-    client = HttpMissionClient("http://a", transport=httpx.MockTransport(reply))
-    with TestClient(create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False)) as http:
-        first = http.post("/api/job-requests", json={"pickup": "S4", "dropoff": "G8"}).json()
-        assert first["status"] == "UNCONFIRMED"
-        assert len(gw.orders) == 1
-        service = http.app.state.svc
-        assert asyncio.run(service.sync_with_a(gw.state(), min_interval=0)) == 1
-        sent = posts(gw, "/v1/jobs")
-        assert len(sent) == 2 and sent[0] == sent[1]
-        assert len(gw.orders) == 1
-        assert service.get_job_request(first["request_id"])["status"] == "ACCEPTED"
-
-
-def test_malformed_state_and_run_reply_remain_unconfirmed(db_path):
-    client = HttpMissionClient("http://a", transport=httpx.MockTransport(
-        lambda request: httpx.Response(200, json={})))
-    with TestClient(create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False)) as http:
-        assert not http.get("/api/state").json()["a_connected"]
-        assert http.post("/api/mission/run", json={"mission_id": "M"}).status_code == 504

@@ -102,4 +102,7 @@ class HttpMissionClient:
     async def handoff(self, event_id: str, mission_id: str, step_id: str) -> str:
         res = await self._request("POST", "/v1/handoffs",
                                   {"mission_id": mission_id, "step_id": step_id, "event_id": event_id})
-        return res.get("outcome")
+        outcome = res.get("outcome")
+        if outcome not in ("accepted", "rejected", "conflict"):
+            raise MissionTimeout("A 인계 결과 미확인")
+        return outcome
