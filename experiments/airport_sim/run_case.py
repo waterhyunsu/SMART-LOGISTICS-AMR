@@ -1,11 +1,14 @@
 """Run one isolated airport trial from HOME, with machine-readable evidence."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from errno import EADDRINUSE
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -46,6 +49,25 @@ def stop(group):
     group.wait(timeout=8)
 
 
+@contextmanager
+def reserve_trial():
+    # Linux abstract sockets are released by the kernel when the runner exits.
+    # ROS and Gazebo must each be exclusive, even if the other setting differs.
+    resources = {"ROS_DOMAIN_ID": str(int(os.environ["ROS_DOMAIN_ID"])),
+                 "GZ_PARTITION": os.environ["GZ_PARTITION"]}
+    with ExitStack() as leases:
+        for setting, value in resources.items():
+            sock = leases.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+            digest = sha256(value.encode()).hexdigest()
+            try:
+                sock.bind(f"\0moveit.airport.{setting}.{digest}")
+            except OSError as error:
+                if error.errno != EADDRINUSE:
+                    raise
+                raise ValueError(f"Another airport trial is using {setting}={value}") from error
+        yield
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("policy", choices=("fifo", "optimized", "one-bag", "two-slots", "slot-stop"))
@@ -56,13 +78,18 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     root = args.results.resolve()
-    root.mkdir(parents=True, exist_ok=True)
     prefix = "opt" if args.policy == "optimized" else args.policy
     limit = {"one-bag": 1, "two-slots": 2, "slot-stop": 2}.get(args.policy)
     result_path = root / (args.policy + ".json")
     snapshot = root / "cost_snapshot.json"
     check = [sys.executable, "-u", str(HERE / "verify_airport.py")]
     with ExitStack() as stack:
+        try:
+            stack.enter_context(reserve_trial())
+        except ValueError as exc:
+            parser.error(str(exc))
+        root.mkdir(parents=True, exist_ok=True)
+
         def start(cmd, log):
             stream = stack.enter_context((root / log).open("x"))
             proc = subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)

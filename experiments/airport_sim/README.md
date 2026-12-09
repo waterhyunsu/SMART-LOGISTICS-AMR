@@ -25,6 +25,8 @@ source /opt/ros/jazzy/setup.bash
 (cd ros2_ws && rosdep check --from-paths src --ignore-src && colcon build --symlink-install)
 ```
 
+같은 Linux 환경에서 실행 중인 `run_case.py`가 ROS 도메인 또는 Gazebo 파티션을 이미 쓰고 있으면 다른 회차는 결과 폴더를 만들기 전에 종료한다. 각각 다른 값이면 병렬 실행이 가능하다. 이 검사는 이 실행기로 시작한 회차끼리 적용되므로, 수동으로 켜 둔 Nav2가 있다면 별도의 도메인을 선택한다.
+
 공항 실행기 `run_case.py`는 Nav2 준비 확인을 마친 회차마다 전용 종료 서비스를 사용한다. 미션 종료 또는 중단 시 Gazebo와 TF가 살아 있는 동안 Nav2의 lifecycle 종료 응답을 기다리고, 그 뒤 launch를 종료한다. 응답은 결과 폴더의 `*.shutdown.log`에 남는다. 준비 확인 전에 중단된 회차는 자신이 시작한 프로세스만 정리한다. 정상 미션에서도 종료 서비스 실패나 launch의 프로세스 사망 기록이 있으면 회차는 실패다.
 
 아래 준비는 새 터미널마다 저장소 루트에서 실행한다. 공항 실행기는 기본 도메인 0과 강의실 실차 도메인 3을 거절한다. 사용 중인 실차·다른 SIM의 도메인과 다른 번호를 선택한다. Jazzy에서는 LOCALHOST로 설정해도 ROS_STATIC_PEERS에 명시한 상대와 통신할 수 있다. 아래 명령은 이 터미널의 명시적 상대 목록을 비운다.
