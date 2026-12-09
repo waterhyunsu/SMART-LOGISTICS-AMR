@@ -152,10 +152,6 @@ def main():
     launch_log = root / (prefix + ".launch.log")
     if "process has died" in launch_log.read_text():
         raise RuntimeError(f"Check SIM process failure in {launch_log.name}")
-    if args.policy == "slot-stop":
-        from report_runs import audit_current_trial
-        print("PASS", audit_current_trial(root, args.policy))
-        return
     save_trip_audit(root, args.policy)
 
 
@@ -166,6 +162,9 @@ def save_trip_audit(root, policy):
     with (root / f"{policy}.audit.json").open("x") as stream:
         json.dump(evidence, stream, indent=2)
         stream.write("\n")
+    if policy == "slot-stop":
+        print("PASS", evidence)
+        return
     print(f"PASS: {evidence['goals']} goals, {evidence['accepted_handoffs']} handoffs, "
           f"peak {evidence['peak_bags']} bag(s), HOME once")
 

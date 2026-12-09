@@ -88,15 +88,16 @@ def test_fifo_fails_if_nav2_dies_after_the_mission(tmp_path, monkeypatch):
         run_case.main()
 
 
+@pytest.mark.parametrize("policy", ["fifo", "slot-stop"])
 @pytest.mark.parametrize("mission_fails, shutdown_fails", [(False, False), (False, True), (True, True)])
 def test_ready_trial_stops_its_own_nav2_before_signaling_launch(
-        tmp_path, monkeypatch, mission_fails, shutdown_fails):
+        tmp_path, monkeypatch, policy, mission_fails, shutdown_fails):
     from uuid import UUID
 
     monkeypatch.setenv("ROS_DOMAIN_ID", "113")
     monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
     monkeypatch.setenv("GZ_PARTITION", "test_lifecycle_stop")
-    monkeypatch.setattr(sys, "argv", ["run_case.py", "fifo", str(tmp_path)])
+    monkeypatch.setattr(sys, "argv", ["run_case.py", policy, str(tmp_path)])
     events = []
     audited = []
     monkeypatch.setattr(run_case, "save_trip_audit", lambda root, policy: audited.append((root, policy)))
@@ -120,7 +121,7 @@ def test_ready_trial_stops_its_own_nav2_before_signaling_launch(
         assert error.value.cmd[3] == ("mission" if mission_fails else "shutdown")
     else:
         run_case.main()
-    assert audited == ([] if mission_fails or shutdown_fails else [(tmp_path, "fifo")])
+    assert audited == ([] if mission_fails or shutdown_fails else [(tmp_path, policy)])
     launch = events[0][1]
     token = next(arg.split(":=", 1)[1] for arg in launch if arg.startswith("trial_id:="))
     assert UUID(token).hex == token

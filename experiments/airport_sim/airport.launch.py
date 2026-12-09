@@ -13,9 +13,11 @@ from launch.actions import (
     DeclareLaunchArgument,
     EmitEvent,
     ExecuteProcess,
+    GroupAction,
     IncludeLaunchDescription,
     OpaqueFunction,
     RegisterEventHandler,
+    SetEnvironmentVariable,
     TimerAction,
 )
 from launch.conditions import IfCondition, UnlessCondition
@@ -24,8 +26,21 @@ from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, SetRemap
+from rclpy.utilities import get_rmw_implementation_identifier
 
 ASSETS = Path(__file__).resolve().parent / "assets"
+
+
+def map_reply_profile(environment):
+    # Preserve operator-selected DDS profiles, including the default file in the launch directory.
+    if environment.get("FASTRTPS_DEFAULT_PROFILES_FILE") or environment.get("FASTDDS_DEFAULT_PROFILES_FILE"):
+        return None
+    if environment.get("SKIP_DEFAULT_XML") == "1" or Path("DEFAULT_FASTRTPS_PROFILES.xml").exists():
+        return None
+    middleware = environment.get("RMW_IMPLEMENTATION") or get_rmw_implementation_identifier()
+    if middleware == "rmw_fastrtps_cpp":
+        return ASSETS / "map_reply_fastdds.xml"
+    return None
 
 
 def airport_pose_tree(directory):
@@ -102,6 +117,16 @@ def setup(context):
         navigator["default_nav_to_pose_bt_xml"] = airport_pose_tree(Path(temp.name))
     params_path.write_text(yaml.safe_dump(params))
 
+    profile = map_reply_profile(context.environment)
+    nav2_actions = []
+    if profile is not None:
+        nav2_actions.append(SetEnvironmentVariable("FASTRTPS_DEFAULT_PROFILES_FILE", str(profile)))
+    nav2_actions.append(IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(str(nav2 / "launch" / "bringup_launch.py")),
+        launch_arguments={"map": str(ASSETS / "airport.yaml"), "use_sim_time": "true",
+                          "use_composition": "False", "params_file": str(params_path)}.items(),
+    ))
+
     return [
         RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(
             function=lambda _: temp.cleanup()
@@ -123,11 +148,7 @@ def setup(context):
                           (tb3 / "urdf" / "turtlebot3_waffle.urdf").read_text()}],
              output="screen"),
         *remaps,
-        TimerAction(period=7.0, actions=[IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(str(nav2 / "launch" / "bringup_launch.py")),
-            launch_arguments={"map": str(ASSETS / "airport.yaml"), "use_sim_time": "true",
-                              "use_composition": "False", "params_file": str(params_path)}.items(),
-        )]),
+        TimerAction(period=7.0, actions=[GroupAction(actions=nav2_actions)]),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(nav2 / "launch" / "rviz_launch.py")),
             condition=IfCondition(use_rviz),

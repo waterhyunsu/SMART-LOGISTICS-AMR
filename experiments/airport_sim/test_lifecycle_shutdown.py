@@ -84,3 +84,28 @@ def test_startup_state_reads_share_a_deadline(monkeypatch, replies, expected_cal
     assert [call.args[0] for call in client.remove_pending_request.call_args_list] == [
         f for f, reply in zip(futures, replies) if reply == "timeout"]
     node.destroy_client.assert_called_once_with(client)
+
+
+def test_readable_inactive_map_is_reported_if_later_reads_time_out(monkeypatch):
+    clock = [0.0]
+    reads = iter([GetState.Response(current_state=State(
+        id=State.PRIMARY_STATE_INACTIVE, label="inactive")), TimeoutError()])
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    def read(_, __, timeout):
+        reply = next(reads)
+        if isinstance(reply, TimeoutError):
+            advance(timeout)
+            raise reply
+        return reply
+
+    monkeypatch.setattr(verify_airport, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(verify_airport, "sleep", advance)
+    monkeypatch.setattr(verify_airport, "STARTUP_TIMEOUT", 2)
+    monkeypatch.setattr(verify_airport, "result", read)
+    node = Mock()
+    with pytest.raises(TimeoutError, match="map_server.*last observed: inactive"):
+        verify_airport.active(node, ("map_server", "amcl"))
+    node.create_client.assert_called_once_with(GetState, "/map_server/get_state")

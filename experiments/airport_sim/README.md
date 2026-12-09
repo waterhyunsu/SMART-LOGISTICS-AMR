@@ -29,7 +29,7 @@ source /opt/ros/jazzy/setup.bash
 
 첫 주행 목표를 보낸 직후 `acknowledge goal request for compute_path_to_pose`가 뜨면 `*.launch.log`의 bt_navigator 경고와 `*.d.log`의 같은 회차 송신·종료를 함께 확인한다. 공항 SIM의 기본 NavigateToPose 트리에서는 ComputePathToPose 액션의 수락 응답을 최대 100ms까지 기다린다. Jazzy의 이 포트는 해당 계획 액션의 취소 요청 응답에도 쓰인다. 경로 계산 완료 시간, FollowPath 제어기와 가방 이탈 후 재출발 승인은 각각 기존 설정을 따른다. Nav2 프로필에서 별도 BT XML을 명시하면 지정한 파일을 그대로 사용한다.
 
-시작 시 노드마다 45초 안에 lifecycle ACTIVE 응답을 확인한다. 읽기 전용 GetState 응답이 10초 안에 오지 않으면 해당 요청을 제거하고 남은 시간 안에서 새로 조회한다. 시간이 소진되면 목표를 보내기 전에 종료한다. `failed to send response to /map_server/change_state`가 있으면 지도 서버의 상태 전환 응답도 따로 확인한다.
+시작 시 지도 서버, AMCL 순서로 lifecycle ACTIVE를 확인한다. 노드마다 제한 시간은 45초이며, 시간 초과 로그에 마지막으로 확인한 상태를 남긴다. 읽기 전용 GetState 응답이 10초 안에 오지 않으면 해당 요청을 제거하고 남은 시간 안에서 새로 조회한다. 시간이 소진되면 목표를 보내기 전에 종료한다. `failed to send response to /map_server/change_state`가 있으면 지도 읽기 로그와 상태 전환 응답을 함께 확인한다. Jazzy Fast DDS는 요청을 받은 뒤 응답 수신자와의 연결이 제한 시간 안에 확인되지 않으면 응답을 쓰기 전에 종료할 수 있다. 공항 SIM은 Nav2의 지도 서버 상태 전환 응답에만 500ms를 허용한다(기본 100ms). 별도 DDS 프로필을 사용하거나 다른 미들웨어를 선택한 경우에는 운영자 설정을 따른다. 지도 서버가 INACTIVE에 머물면 출발을 보류하며 상태 전환 명령을 다시 보내지 않는다.
 
 공항 실행기 `run_case.py`는 Nav2 준비 확인을 마친 회차마다 전용 종료 서비스를 사용한다. 미션 종료 또는 중단 시 Gazebo와 TF가 살아 있는 동안 Nav2의 lifecycle 종료 응답을 기다리고 충돌 감시 노드 하나가 FINALIZED 상태인지 조회한 뒤 launch를 종료한다. 관리 서비스가 응답해도 충돌 감시 노드 상태가 미확인이면 실패다. 응답은 결과 폴더의 `*.shutdown.log`에 남는다. 준비 확인 전에 중단된 회차는 자신이 시작한 프로세스만 정리한다. 정상 미션에서도 종료 서비스 실패나 launch의 프로세스 사망 기록이 있으면 회차는 실패다.
 
@@ -180,6 +180,6 @@ python3 experiments/airport_sim/report_runs.py "$evidence" --policy slot-stop
 
 S4 인계 후 G8로 0.5m 이상 이동하면 가상 1번 칸의 감지가 사라진다. A의 실험용 콜백이 /airport_sim/stop_bag_goal에 해당 UUID를 보내고, D 실험 래퍼는 일치하는 활성 목표만 한 번 취소한다. 취소 요청 자체는 정지 증거가 아니다. Nav2 CANCELED, D의 NO_ACTIVE_GOAL과 지연 송신 없음, Gazebo 위치를 함께 검사한다. 2초 안정화 뒤 가방 신호를 복구하고 다음 2초 동안 최대 위치 변화가 2cm 미만이어야 한다. 이 구간에서 시간이 역행하거나 같은 시각이 반복되거나 월드 좌표 간격이 0.25초를 넘으면 정지를 확인할 수 없어 시험을 실패 처리한다. 관측 시간, 표본 수, 최대 간격과 최대 변위는 결과 JSON의 `stationary_window`에서 확인한다. 이 값은 제동 거리가 아니다.
 
-가방 미복구 또는 승인 누락 시 재시도는 금지한다. 실행기가 작업자 승인을 모의한 뒤 새 시도와 새 UUID로 G8을 다시 요청한다. S4·G8·HOME 도착 오차는 각각 0.40m 이내여야 하며, 인계 2회, D 송신 순서 S4 → G8(취소) → G8 → HOME, 추가 송신 없음을 대조한다. 재검사는 D 로그에서 첫 G8 목표의 취소 요청과 CANCELED 결과가 모두 새 G8 UUID 송신보다 앞서는지 대조한다. S4, 재출발한 G8, HOME은 각각 한 번 SUCCEEDED여야 한다. 정지 관측 구간의 Gazebo 원본 시각·좌표는 `slot-stop.stationary.csv`에 저장한다. 재검사는 그 좌표에서 표본 수·관측 시간·최대 간격·최대 변위를 다시 계산해 결과 JSON과 대조한다. 해당 CSV가 없는 기존 회차는 정지 변위를 사후 재검증할 수 없다.
+가방 미복구 또는 승인 누락 시 재시도는 금지한다. 실행기가 작업자 승인을 모의한 뒤 새 시도와 새 UUID로 G8을 다시 요청한다. S4·G8·HOME 도착 오차는 각각 0.40m 이내여야 하며, 인계 2회, D 송신 순서 S4 → G8(취소) → G8 → HOME, 추가 송신 없음을 대조한다. 재검사는 D 로그에서 첫 G8 목표의 취소 요청과 CANCELED 결과가 모두 새 G8 UUID 송신보다 앞서는지 대조한다. S4, 재출발한 G8, HOME은 각각 한 번 SUCCEEDED여야 한다. 정지 관측 구간의 Gazebo 원본 시각·좌표는 `slot-stop.stationary.csv`에 저장한다. 재검사는 그 좌표에서 표본 수·관측 시간·최대 간격·최대 변위를 다시 계산해 결과 JSON과 대조한다. 해당 CSV가 없는 기존 회차는 정지 변위를 사후 재검증할 수 없다. 새 회차는 미션과 종료 검사가 모두 성공한 뒤 독립 대조 결과를 `slot-stop.audit.json`에 저장한다.
 
 기본 D 노드와 일반 웹 실행에는 이 취소 경로를 연결하지 않는다. 취소 요청 유실, D 장애, 실물 센서와 하드웨어 비상 정지는 실차 안전 검증 대상이다.

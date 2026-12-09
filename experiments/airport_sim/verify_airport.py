@@ -69,6 +69,7 @@ def active(node, names):
         try:
             deadline = monotonic() + STARTUP_TIMEOUT
             wait(node, client.service_is_ready, STARTUP_TIMEOUT, f"{name} service absent")
+            last_state = "no response"
             while (remaining := deadline - monotonic()) > 0:
                 request = client.call_async(GetState.Request())
                 try:
@@ -77,11 +78,13 @@ def active(node, names):
                     # Only this read-only state query is repeated; discard any late reply.
                     client.remove_pending_request(request)
                     continue
+                last_state = state.label or str(state.id)
                 if state.id == State.PRIMARY_STATE_ACTIVE and monotonic() < deadline:
                     break
                 sleep(min(0.15, max(0, deadline - monotonic())))
             else:
-                raise TimeoutError(f"{name} ACTIVE not confirmed within {STARTUP_TIMEOUT}s")
+                raise TimeoutError(f"{name} ACTIVE not confirmed within {STARTUP_TIMEOUT}s "
+                                   f"(last observed: {last_state})")
         finally:
             node.destroy_client(client)
 
@@ -118,7 +121,7 @@ def initialize(node, home):
     ]
     initialpose = node.create_publisher(PoseWithCovarianceStamped, "/initialpose", 10)
     try:
-        active(node, ("amcl",))
+        active(node, ("map_server", "amcl"))
         wait(node, lambda: {"/scan", "/odom"} <= observed
              and node.get_clock().now().nanoseconds > 0
              and initialpose.get_subscription_count() > 0,
