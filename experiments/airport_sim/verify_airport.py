@@ -15,6 +15,7 @@ from compare_orders import EXTRA_ORDER, INITIAL_ORDERS
 from action_msgs.msg import GoalStatusArray
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
+from lifecycle_msgs.msg import State
 from lifecycle_msgs.srv import GetState
 from logistics_msgs.msg import TaskStep
 from mission_manager.navigation_services import NavigationServices
@@ -86,6 +87,24 @@ def active(node, names):
             wait(node, is_active, STARTUP_TIMEOUT, f"{name} not active")
         finally:
             node.destroy_client(client)
+
+
+def shutdown_navigation(node, trial_id):
+    name = shutdown_service(trial_id)
+    client = node.create_client(ManageLifecycleNodes, name)
+    wait(node, client.service_is_ready, 10, f"Missing trial service {name}")
+    request = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.SHUTDOWN)
+    if not result(node, client.call_async(request), timeout=20).success:
+        raise RuntimeError(f"Nav2 shutdown failed at {name}")
+    monitor_name = "/collision_monitor/get_state"
+    monitor = node.create_client(GetState, monitor_name)
+    wait(node, monitor.service_is_ready, 5, "Missing collision_monitor state")
+    if node.count_services(monitor_name) != 1:
+        raise RuntimeError("Ambiguous collision_monitor service in trial domain")
+    state = result(node, monitor.call_async(GetState.Request()), timeout=3).current_state
+    if state.id != State.PRIMARY_STATE_FINALIZED:
+        raise RuntimeError(f"collision_monitor did not finalize (state {state.id})")
+    print(f"Nav2 lifecycle shutdown confirmed at {name}; collision_monitor FINALIZED", flush=True)
 
 
 def initialize(node, home):
@@ -425,13 +444,7 @@ def main():
             if args.mode == "init":
                 initialize(node, waypoints["HOME"])
             elif args.mode == "shutdown":
-                name = shutdown_service(args.trial_id)
-                client = node.create_client(ManageLifecycleNodes, name)
-                wait(node, client.service_is_ready, 3, f"Missing trial service {name}")
-                request = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.SHUTDOWN)
-                if not result(node, client.call_async(request), timeout=20).success:
-                    raise RuntimeError(f"Nav2 shutdown failed at {name}")
-                print(f"Nav2 lifecycle shutdown confirmed at {name}", flush=True)
+                shutdown_navigation(node, args.trial_id)
             elif args.mode == "costs":
                 record_costs(node, waypoints, args.output)
             else:

@@ -108,7 +108,7 @@ def main():
             with (root / (prefix + ".shutdown.log")).open("x") as stream:
                 try:
                     subprocess.run(shutdown_cmd, stdout=stream, stderr=subprocess.STDOUT,
-                                   timeout=30, check=True)
+                                   timeout=45, check=True)
                 except (subprocess.SubprocessError, OSError) as error:
                     print(error, file=stream)
                     if exc_type is None:
