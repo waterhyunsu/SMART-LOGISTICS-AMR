@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -207,11 +207,23 @@ def test_fast_d_restart_holds_the_same_goal(tmp_path, monkeypatch):
         until(executor, lambda: 'ACCEPTED → A handled=True' in first_log.read_text())
         goal_id = node.state.nav_goal_id
 
+        # Finish a successful lookup with the old D before pausing A. An
+        # in-flight lookup could time out instead of exercising the new D.
+        until(executor, lambda: adapter._dispatch is not None
+              and adapter._dispatch.next_lookup_at > monotonic()
+              and adapter._dispatch.lookup is None)
+
         # Overlap discovery so the A client never sees both D services disappear.
         restarted = tmp_path / 'restarted'
         restarted.mkdir()
         _, restarted_log = run_process(stack, restarted, namespace, 'd', d_args)
-        until(executor, lambda: 'dispatch_goal 서비스 공개' in restarted_log.read_text())
+        # Wait for A's graph to see both endpoints. Leave A's executor paused
+        # during the overlap so a liveness lookup only runs after the old D exits.
+        names = (adapter.dispatch_client.srv_name, adapter.lookup_client.srv_name)
+        deadline = monotonic() + 12
+        while any(node.count_services(name) != 2 for name in names):
+            assert monotonic() < deadline, "A did not discover both D servers"
+            sleep(0.02)
         stop_d()
         assert adapter.dispatch_client.service_is_ready()
         assert adapter.lookup_client.service_is_ready()
