@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 
 from sim_environment import require_airport_sim
 
@@ -27,8 +28,21 @@ def stop(group):
     except ProcessLookupError:
         pass
     except subprocess.TimeoutExpired:
+        pass
+
+    # Gazebo can outlive the launch process during startup. The group belongs
+    # to this trial because start() uses start_new_session for each command.
+    try:
         os.killpg(group.pid, signal.SIGTERM)
-        group.wait(timeout=8)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            group.poll()
+            os.killpg(group.pid, 0)
+            time.sleep(0.05)
+        os.killpg(group.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    group.wait(timeout=8)
 
 
 def main():
@@ -121,5 +135,12 @@ def main():
               f"peak {evidence['peak_bags']} bag, HOME once")
 
 
+def terminate_trial(signum, _frame):
+    # Let the foreground verifier and the trial's ExitStack clean up their children.
+    signal.signal(signum, signal.SIG_IGN)
+    sys.exit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate_trial)
     main()
