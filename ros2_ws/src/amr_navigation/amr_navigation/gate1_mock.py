@@ -197,7 +197,7 @@ class Nav2Dispatcher:
         self.records = {}
         self.on_event = on_event or (lambda ticket, event, detail, err: None)
         self.fault_result_error = fault_result_error or (lambda: False)
-        node.create_timer(0.2, self._check_accept_timeouts)
+        node.create_timer(0.2, self._check_accept_timeouts, clock=Clock(clock_type=ClockType.STEADY_TIME))
         # Nav2 lifecycle (Gate 2): 서비스 콜백 안에서 기다릴 수 없으므로 주기 조회 후 캐시
         self.lifecycle_node = lifecycle_node or ''
         self.lifecycle_max_age = lifecycle_max_age_sec
@@ -223,7 +223,11 @@ class Nav2Dispatcher:
             self._set_lifecycle(None, 'get_state service not available')
             return
         self._lc_sent_at = time.monotonic()
-        self._lc_future = self.state_client.call_async(GetState.Request())
+        try:
+            self._lc_future = self.state_client.call_async(GetState.Request())
+        except RuntimeError as exc:
+            self._set_lifecycle(None, f"get_state send failed: {exc}")
+            return
         self._lc_future.add_done_callback(self._on_lifecycle)
 
     def _on_lifecycle(self, future):
@@ -342,10 +346,14 @@ class Nav2Dispatcher:
         rec.state = 'ACTIVE'      # 수락이 확인되었으므로 실행 중
         self.log.info(f'[ACCEPTED] {gid} (UUID 왕복 일치{", 늦은 응답" if rec.late else ""})')
         self.on_event(rec.ticket, 'ACCEPTED', 'late' if rec.late else '', 0)
-        handle.get_result_async().add_done_callback(lambda f, g=gid: self._on_result(g, f))
+        try:
+            result_future = handle.get_result_async()
+        except RuntimeError as exc:
+            self._result_unknown(gid, f'RESULT_REQUEST_ERROR: {exc}')
+            return
+        result_future.add_done_callback(lambda f, g=gid: self._on_result(g, f))
 
     def _on_result(self, gid, future):
-        rec = self.records[gid]
         try:
             if self.fault_result_error():
                 raise RuntimeError('injected result lookup failure')
@@ -354,9 +362,7 @@ class Nav2Dispatcher:
             err = int(getattr(res.result, 'error_code', 0))
         except Exception as exc:  # noqa: BLE001
             # 결과를 못 받았다 = 목표가 아직 실행 중일 수 있다 → 끝까지 UNKNOWN
-            rec.state, rec.detail = 'RESULT_UNKNOWN', f'RESULT_ERROR: {exc}'
-            self.log.error(f'[RESULT_UNKNOWN] {gid} ({rec.detail}) → 복구 조회도 UNKNOWN 유지')
-            self.on_event(rec.ticket, 'UNCERTAIN', rec.detail, 0)
+            self._result_unknown(gid, f'RESULT_ERROR: {exc}')
             return
         if status == GoalStatus.STATUS_SUCCEEDED:
             self._terminal(gid, 'SUCCEEDED', '', err)
@@ -365,9 +371,13 @@ class Nav2Dispatcher:
         elif status == GoalStatus.STATUS_CANCELED:
             self._terminal(gid, 'CANCELED', '', err)
         else:
-            rec.state, rec.detail = 'RESULT_UNKNOWN', f'unexpected status {status}'
-            self.log.error(f'[RESULT_UNKNOWN] {gid} ({rec.detail})')
-            self.on_event(rec.ticket, 'UNCERTAIN', rec.detail, err)
+            self._result_unknown(gid, f'unexpected status {status}', err)
+
+    def _result_unknown(self, gid, detail, err=0):
+        rec = self.records[gid]
+        rec.state, rec.detail = 'RESULT_UNKNOWN', detail
+        self.log.error(f'[RESULT_UNKNOWN] {gid} ({detail})')
+        self.on_event(rec.ticket, 'UNCERTAIN', detail, err)
 
     def _terminal(self, gid, terminal, detail, err=0):
         rec = self.records[gid]
@@ -459,7 +469,7 @@ class DNavigationNode(Node):
         self.inflight_at = 0.0
         self.create_service(self.LookupGoal, 'lookup_goal', self.on_lookup)
         self.report_cli = self.create_client(self.ReportGoalEvent, 'report_goal_event')
-        self.create_timer(0.5, self._flush_outbox)
+        self.create_timer(0.5, self._flush_outbox, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.get_logger().info('D 노드 시작: lookup_goal 서버, report_goal_event 클라이언트')
         if self.get_parameter('wait_for_nav2_before_dispatch').value:
             self._dispatch_startup_timer = self.create_timer(
@@ -566,11 +576,16 @@ class DNavigationNode(Node):
             if time.monotonic() - self.inflight_at < 3.0:
                 return
             self.get_logger().warn('[report_goal_event] 응답 없음 → 같은 event_seq로 재전송')
+            self.report_cli.remove_pending_request(self.inflight)
             self.inflight = None
         if not self.outbox or not self.report_cli.service_is_ready():
             return
         event, req = self.outbox[0]
-        fut = self.report_cli.call_async(req)
+        try:
+            fut = self.report_cli.call_async(req)
+        except RuntimeError as exc:
+            self.get_logger().warn(f'[report_goal_event] 송신 실패 {exc} → 같은 event_seq로 재시도')
+            return
         self.inflight, self.inflight_at = fut, time.monotonic()
         fut.add_done_callback(lambda f, e=event, r=req: self._on_report_done(f, e, r))
 
