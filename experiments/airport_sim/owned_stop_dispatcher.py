@@ -1,5 +1,6 @@
 """Airport SIM dispatcher with sender-side FollowPath ownership and Gazebo stop evidence."""
 import fcntl
+from functools import partial
 import os
 from pathlib import Path
 import re
@@ -8,7 +9,7 @@ from xml.etree import ElementTree as ET
 
 from action_msgs.msg import GoalStatusArray
 from action_msgs.srv import CancelGoal
-from amr_navigation.gate1_mock import Nav2Dispatcher, UNCONFIRMED_STOP
+from amr_navigation.gate1_mock import Nav2Dispatcher, NavigationObservation, UNCONFIRMED_STOP
 from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_action_status_default
 from rclpy.time import Time
@@ -27,8 +28,14 @@ class OwnedStopDispatcher(Nav2Dispatcher):
         self.consumed = set()
         self.cancels = {}
         self.cancel_client = self.node.create_client(CancelGoal, "/follow_path/_action/cancel_goal")
-        self.node.create_subscription(GoalStatusArray, "/follow_path/_action/status",
-                                      self._status, qos_profile_action_status_default)
+        # Airport Jazzy profile: these four behavior actions can also move the base.
+        actions = ("follow_path", "spin", "backup", "drive_on_heading", "assisted_teleop")
+        self.motion_status = [
+            self.node.create_subscription(
+                GoalStatusArray, f"/{action}/_action/status", partial(self._status, action),
+                qos_profile_action_status_default)
+            for action in actions
+        ]
         self.node.create_subscription(Odometry, "/airport/world_odom", self._position, 500)
         self.node.create_timer(.05, self._cancel_children)
 
@@ -79,8 +86,11 @@ class OwnedStopDispatcher(Nav2Dispatcher):
             self._seal(gid)
         super()._terminal(gid, terminal, detail, err)
 
-    def _status(self, message):
-        updates = {bytes(s.goal_info.goal_id.uuid).hex(): s.status for s in message.status_list}
+    def _status(self, action, message):
+        # UUIDs on another action server must never become our FollowPath cancel targets.
+        prefix = "" if action == "follow_path" else action + "/"
+        updates = {prefix + bytes(s.goal_info.goal_id.uuid).hex(): s.status
+                   for s in message.status_list}
         self.states.update(updates)
         for gid, proof in self.proofs.items():
             if gid not in self.consumed:
@@ -91,7 +101,10 @@ class OwnedStopDispatcher(Nav2Dispatcher):
         pose = planar_pose(message.pose.pose)
         for gid, proof in self.proofs.items():
             if gid not in self.consumed and self.records[gid].terminal in UNCONFIRMED_STOP:
-                proof.position(stamp, pose, time.monotonic())
+                if self._motion_status_ready():
+                    proof.position(stamp, pose, time.monotonic())
+                else:
+                    proof.samples.clear()
 
     def _cancel_children(self):
         if not self.cancel_client.service_is_ready():
@@ -104,9 +117,20 @@ class OwnedStopDispatcher(Nav2Dispatcher):
                 request.goal_info.goal_id = UUID(uuid=list(bytes.fromhex(child)))
                 self.cancels[child] = self.cancel_client.call_async(request)
 
+    def inspect(self, gid):
+        if gid in self.consumed:
+            # The replacement has already used this observation. Its predecessor
+            # must neither block subsequent goals nor authorize another restart.
+            return NavigationObservation.UNKNOWN, False, "stop evidence already consumed"
+        return super().inspect(gid)
+
+    def _motion_status_ready(self):
+        return all(sub.get_publisher_count() == 1 for sub in self.motion_status)
+
     def confirmed_stop(self, gid):
         if gid in self.consumed:
             return True
         proof = self.proofs.get(gid)
         return bool(proof and self.records[gid].terminal in UNCONFIRMED_STOP and
+                    self._motion_status_ready() and
                     proof.confirmed(self.node.get_clock().now().nanoseconds, time.monotonic()))

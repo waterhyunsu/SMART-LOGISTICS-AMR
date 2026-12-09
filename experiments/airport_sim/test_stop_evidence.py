@@ -24,7 +24,7 @@ def test_requires_every_owned_child_terminal_and_fresh_stillness():
     assert not p.confirmed(3_196_000_000, 2.196)
 
 
-@pytest.mark.parametrize('state', [1, 2, 3])
+@pytest.mark.parametrize('state', [0, 1, 2, 3])
 def test_foreign_goal_vetoes_release_without_becoming_a_cancel_target(state):
     p = StopEvidence({'owned'})
     p.status({'owned': 5})

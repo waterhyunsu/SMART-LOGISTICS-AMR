@@ -1,0 +1,92 @@
+{
+  "aborted_before_replacement": {
+    "observations": [
+      {
+        "parent": "1c80b5329254401294688502aed44876",
+        "terminal": 6,
+        "initial": "error_code=0; controller stop unconfirmed",
+        "refused": "another dispatch is active, pending or uncertain",
+        "confirmed": "confirmed ABORTED",
+        "elapsed_sim_s": 2.772,
+        "sends": 1
+      }
+    ],
+    "dispatch_log": [
+      "[INFO] [1796833831.215011497] [d_navigation_mock]: [SEND] 1c80b5329254401294688502aed44876 → waypoint S4 (6.4, -0.1, 0.0)",
+      "[INFO] [1796833831.218896526] [d_navigation_mock]: [dispatch_goal] 1c80b5329254401294688502aed44876 attempt=1c80b5329254401294688502aed44876 → ACCEPTED (received; Nav2 send started) state=SENT / 누적 Nav2 송신 1회",
+      "[INFO] [1796833832.466956156] [d_navigation_mock]: [RESULT] 1c80b5329254401294688502aed44876 → ABORTED error_code=0; controller stop unconfirmed",
+      "[INFO] [1796833832.468422443] [d_navigation_mock]: [dispatch_goal] 54a0294bddd6461d8875924c51747679 attempt=54a0294bddd6461d8875924c51747679 → NOT_READY (another dispatch is active, pending or uncertain) state=NONE / 누적 Nav2 송신 1회"
+    ],
+    "first_positive": "[INFO] [1796833835.249301397] [d_navigation_mock]: [lookup_goal] check=aafd9e79 1c80b5329254401294688502aed44876 → NO_ACTIVE_GOAL, no_pending_dispatch=True (confirmed ABORTED)",
+    "last_unknown": "[INFO] [1796833835.171452945] [d_navigation_mock]: [lookup_goal] check=1b7c0437 1c80b5329254401294688502aed44876 → UNKNOWN, no_pending_dispatch=False (error_code=0; controller stop unconfirmed)"
+  },
+  "aborted_after_home": {
+    "observations": [
+      {
+        "parent": "12c0df68e36841cab6a0b1e34952f45c",
+        "terminal": 6,
+        "initial": "error_code=0; controller stop unconfirmed",
+        "refused": "another dispatch is active, pending or uncertain",
+        "confirmed": "confirmed ABORTED",
+        "elapsed_sim_s": 2.772,
+        "sends": 2
+      }
+    ],
+    "dispatch_log": [
+      "[INFO] [1796833921.521690411] [d_navigation_mock]: [SEND] 12c0df68e36841cab6a0b1e34952f45c → waypoint S4 (6.4, -0.1, 0.0)",
+      "[INFO] [1796833921.522388825] [d_navigation_mock]: [dispatch_goal] 12c0df68e36841cab6a0b1e34952f45c attempt=12c0df68e36841cab6a0b1e34952f45c → ACCEPTED (received; Nav2 send started) state=SENT / 누적 Nav2 송신 1회",
+      "[INFO] [1796833922.754136670] [d_navigation_mock]: [RESULT] 12c0df68e36841cab6a0b1e34952f45c → ABORTED error_code=0; controller stop unconfirmed",
+      "[INFO] [1796833922.755803498] [d_navigation_mock]: [dispatch_goal] 58c62863321b4bf295fe11a46917446f attempt=58c62863321b4bf295fe11a46917446f → NOT_READY (another dispatch is active, pending or uncertain) state=NONE / 누적 Nav2 송신 1회",
+      "[INFO] [1796833925.528134173] [d_navigation_mock]: [SEND] 3c3fd60b44634db4a971ebbd458b9a07 → waypoint HOME (0.0, 0.0, 0.0)",
+      "[INFO] [1796833925.529708335] [d_navigation_mock]: [dispatch_goal] 3c3fd60b44634db4a971ebbd458b9a07 attempt=3c3fd60b44634db4a971ebbd458b9a07 → ACCEPTED (received; Nav2 send started) state=SENT / 누적 Nav2 송신 2회",
+      "[INFO] [1796833927.189303499] [d_navigation_mock]: [RESULT] 3c3fd60b44634db4a971ebbd458b9a07 → SUCCEEDED"
+    ],
+    "first_positive": "[INFO] [1796833925.524627976] [d_navigation_mock]: [lookup_goal] check=255cc6fb 12c0df68e36841cab6a0b1e34952f45c → NO_ACTIVE_GOAL, no_pending_dispatch=True (confirmed ABORTED)",
+    "last_unknown": "[INFO] [1796833927.190001663] [d_navigation_mock]: [lookup_goal] check=de7b9b19 12c0df68e36841cab6a0b1e34952f45c → UNKNOWN, no_pending_dispatch=False (stop evidence already consumed)"
+  },
+  "external_action_original": {
+    "observations": [
+      {
+        "external": "438facdb874b4174a91d7a33d5187991",
+        "external_status": 2,
+        "lookup": "confirmed ABORTED",
+        "no_pending": true
+      }
+    ],
+    "dispatch_log": [
+      "[INFO] [1796833960.199167623] [d_navigation_mock]: [SEND] bb454401af2242048c9f1b9850f0c69f → waypoint S4 (6.4, -0.1, 0.0)",
+      "[INFO] [1796833960.199464705] [d_navigation_mock]: [dispatch_goal] bb454401af2242048c9f1b9850f0c69f attempt=bb454401af2242048c9f1b9850f0c69f → ACCEPTED (received; Nav2 send started) state=SENT / 누적 Nav2 송신 1회",
+      "[INFO] [1796833961.394100809] [d_navigation_mock]: [RESULT] bb454401af2242048c9f1b9850f0c69f → ABORTED error_code=0; controller stop unconfirmed",
+      "[INFO] [1796833961.396138261] [d_navigation_mock]: [dispatch_goal] df4982a3542b41b69867c44ef66cbe49 attempt=df4982a3542b41b69867c44ef66cbe49 → NOT_READY (another dispatch is active, pending or uncertain) state=NONE / 누적 Nav2 송신 1회"
+    ],
+    "first_positive": "[INFO] [1796833965.415839142] [d_navigation_mock]: [lookup_goal] check=403c00d4 bb454401af2242048c9f1b9850f0c69f → NO_ACTIVE_GOAL, no_pending_dispatch=True (confirmed ABORTED)",
+    "last_unknown": "[INFO] [1796833961.394781182] [d_navigation_mock]: [lookup_goal] check=63e3e7b7 bb454401af2242048c9f1b9850f0c69f → UNKNOWN, no_pending_dispatch=False (error_code=0; controller stop unconfirmed)"
+  },
+  "external_action_fixed": {
+    "observations": [
+      {
+        "external": "da91620b4e04416d85d004cecc747984",
+        "external_status": 2,
+        "lookup": "error_code=0; controller stop unconfirmed",
+        "no_pending": false
+      },
+      {
+        "parent": "1497aa6af1ff4c24bcb33baf40d06c27",
+        "terminal": 6,
+        "initial": "error_code=0; controller stop unconfirmed",
+        "refused": "another dispatch is active, pending or uncertain",
+        "confirmed": "confirmed ABORTED",
+        "elapsed_sim_s": 2.16,
+        "sends": 1
+      }
+    ],
+    "dispatch_log": [
+      "[INFO] [1796833998.158989124] [d_navigation_mock]: [SEND] 1497aa6af1ff4c24bcb33baf40d06c27 → waypoint S4 (6.4, -0.1, 0.0)",
+      "[INFO] [1796833998.159265790] [d_navigation_mock]: [dispatch_goal] 1497aa6af1ff4c24bcb33baf40d06c27 attempt=1497aa6af1ff4c24bcb33baf40d06c27 → ACCEPTED (received; Nav2 send started) state=SENT / 누적 Nav2 송신 1회",
+      "[INFO] [1796833999.380671157] [d_navigation_mock]: [RESULT] 1497aa6af1ff4c24bcb33baf40d06c27 → ABORTED error_code=0; controller stop unconfirmed",
+      "[INFO] [1796833999.382831442] [d_navigation_mock]: [dispatch_goal] 0fabdd14623d4eea9670439ddb38ff3b attempt=0fabdd14623d4eea9670439ddb38ff3b → NOT_READY (another dispatch is active, pending or uncertain) state=NONE / 누적 Nav2 송신 1회"
+    ],
+    "first_positive": "[INFO] [1796834005.570170472] [d_navigation_mock]: [lookup_goal] check=56a2c6a5 1497aa6af1ff4c24bcb33baf40d06c27 → NO_ACTIVE_GOAL, no_pending_dispatch=True (confirmed ABORTED)",
+    "last_unknown": "[INFO] [1796834005.491923962] [d_navigation_mock]: [lookup_goal] check=1c2bdcf3 1497aa6af1ff4c24bcb33baf40d06c27 → UNKNOWN, no_pending_dispatch=False (error_code=0; controller stop unconfirmed)"
+  }
+}

@@ -17,7 +17,7 @@ class StopEvidence:
         # An unrelated active goal vetoes release, but is never canceled by us.
         self.quiet = bool(self.children) and all(
             self.states.get(child) in (4, 5, 6) for child in self.children
-        ) and not any(state in (1, 2, 3) for state in self.states.values())
+        ) and all(state in (4, 5, 6) for state in self.states.values())
         if not self.quiet:
             self.samples.clear()
 

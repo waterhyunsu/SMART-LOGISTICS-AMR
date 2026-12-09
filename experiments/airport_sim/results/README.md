@@ -126,3 +126,9 @@ for trial in repo01 foreign01 rotation01; do
   python3 experiments/airport_sim/report_runs.py "$evidence/$trial" --policy slot-stop
 done
 ```
+
+**Nav2 자체 실패 대조.** S4의 두 번째 FollowPath 수락 응답을 250ms 늦춘 격리 회차에서 상위 목표가 ABORTED가 됐다. 직후 복구 조회는 UNKNOWN, 별도 시도의 dispatch는 NOT_READY였으며 D 송신은 1회였다. 정지 근거를 얻은 뒤에만 NO_ACTIVE_GOAL로 바뀌었다. 이를 사용해 HOME까지 도착한 별도 회차에서 원래 S4 UUID를 다시 조회하자 UNKNOWN이었다.
+
+또 다른 회차에서 별도 클라이언트가 `assisted_teleop`을 시작하고 조작 입력 없이 4초간 유지했다. 수정 전에는 아직 실행 중인데도 D가 NO_ACTIVE_GOAL을 반환했다. 수정 후에는 UNKNOWN이고 D 송신은 1회였다. 해당 클라이언트가 스스로 취소하고 2.16초의 SIM 시간이 지난 뒤 정지 근거를 확인했다. 이 시험은 D의 서비스 경계를 직접 검사했다.
+
+원본 서비스 응답 요약과 송신 로그 발췌는 [controller_stop_checks.json](controller_stop_checks.json)에 있다.

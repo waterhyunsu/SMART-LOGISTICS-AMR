@@ -17,6 +17,9 @@ from owned_stop_dispatcher import OwnedStopDispatcher
 def dispatcher(tmp_path):
     disp = object.__new__(OwnedStopDispatcher)
     disp.directory = tmp_path
+    writer = Mock()
+    writer.get_publisher_count.return_value = 1
+    disp.motion_status = [writer]
     disp.proofs = {}
     disp.consumed = set()
     disp.states = {}
@@ -67,3 +70,54 @@ def test_stationary_xy_with_rotating_body_keeps_hold(dispatcher):
         with patch("owned_stop_dispatcher.time.monotonic", return_value=i * .036):
             dispatcher._position(msg)
     assert not proof.confirmed(stamp, 2.16)
+
+
+def test_consumed_proof_cannot_confirm_a_late_lookup(dispatcher):
+    gid = 'a' * 32
+    dispatcher.records[gid] = SimpleNamespace(state='DONE', terminal='CANCELED', detail='old cancel')
+    dispatcher.consumed.add(gid)
+    observation, no_pending, _ = dispatcher.inspect(gid)
+    assert observation.name == 'UNKNOWN' and not no_pending
+    assert not dispatcher.has_pending()
+
+
+def test_matching_uuid_on_another_action_cannot_cancel_foreign_goal(dispatcher):
+    from action_msgs.msg import GoalStatus, GoalStatusArray
+    from stop_evidence import StopEvidence
+    from unique_identifier_msgs.msg import UUID
+
+    child = 'b' * 32
+    proof = StopEvidence({child})
+    dispatcher.proofs['parent'] = proof
+    item = GoalStatus()
+    item.goal_info.goal_id = UUID(uuid=list(bytes.fromhex(child)))
+    item.status = GoalStatus.STATUS_SUCCEEDED
+    dispatcher._status("follow_path", GoalStatusArray(status_list=[item]))
+    item.status = GoalStatus.STATUS_EXECUTING
+    dispatcher._status("spin", GoalStatusArray(status_list=[item]))
+    assert not proof.quiet
+    assert proof.cancel_targets() == set()
+    item.status = GoalStatus.STATUS_CANCELED
+    dispatcher._status("spin", GoalStatusArray(status_list=[item]))
+    assert proof.quiet
+
+
+def test_missing_motion_status_writer_invalidates_previous_window(dispatcher):
+    from nav_msgs.msg import Odometry
+    from stop_evidence import StopEvidence
+
+    gid = 'parent'
+    dispatcher.records[gid] = SimpleNamespace(terminal="ABORTED")
+    proof = StopEvidence({'child'})
+    proof.status({'child': 6})
+    dispatcher.proofs[gid] = proof
+    for i in range(61):
+        proof.position(1_000_000_000 + i * 36_000_000, (0., 0., 0.), i * .036)
+    assert proof.confirmed(3_160_000_000, 2.16)
+    writer = Mock()
+    writer.get_publisher_count.return_value = 0
+    dispatcher.motion_status = [writer]
+    msg = Odometry()
+    msg.header.stamp.sec, msg.header.stamp.nanosec = 3, 196000000
+    dispatcher._position(msg)
+    assert not proof.samples
