@@ -280,9 +280,17 @@ class Nav2Dispatcher:
             return False, 'another dispatch is active, pending or uncertain'
         return True, 'ok'
 
+    def confirmed_stop(self, gid):
+        """The standard Nav2 adapter has no independent controller-stop evidence."""
+        return False
+
+    def behavior_tree_for(self, ticket):
+        """An empty path selects Nav2's configured default tree."""
+        return ''
+
     def has_pending(self, exclude=None):
         # A delayed FollowPath may execute after its parent aborts or is canceled.
-        return any(r.state in PENDING_STATES or r.terminal in UNCONFIRMED_STOP
+        return any(r.state in PENDING_STATES or (r.terminal in UNCONFIRMED_STOP and not self.confirmed_stop(k))
                    for k, r in self.records.items() if k != exclude)
 
     # ---------- sender ----------
@@ -307,6 +315,7 @@ class Nav2Dispatcher:
         ps.pose.orientation.z = math.sin(yaw / 2.0)
         ps.pose.orientation.w = math.cos(yaw / 2.0)
         goal_msg.pose = ps
+        goal_msg.behavior_tree = self.behavior_tree_for(ticket)
 
         # 전송 전에 기록 → 예외가 나도 같은 UUID 재전송 차단
         self.records[gid] = DispatchRecord(ticket, 'SENT', time.monotonic())
@@ -411,7 +420,8 @@ class Nav2Dispatcher:
             return NavigationObservation.NOT_ARRIVED, False, 'goal still executing'
         if rec.state == 'DONE' and rec.terminal == 'SUCCEEDED':
             return NavigationObservation.ARRIVED, not others, 'succeeded'
-        if rec.state == 'DONE' and rec.terminal == 'REJECTED':
+        if rec.state == 'DONE' and (rec.terminal == 'REJECTED' or (
+                rec.terminal in UNCONFIRMED_STOP and self.confirmed_stop(gid))):
             if others:
                 return (NavigationObservation.UNKNOWN, False,
                         f'{rec.terminal} but another dispatch is pending')
@@ -443,7 +453,7 @@ def load_srvs():
 
 
 class DNavigationNode(Node):
-    def __init__(self):
+    def __init__(self, *, dispatcher_type=Nav2Dispatcher):
         super().__init__('d_navigation_mock')
         self.DispatchGoal, self.ReportGoalEvent, self.LookupGoal = load_srvs()
         self.declare_parameter('accept_timeout_sec', 5.0)
@@ -455,7 +465,7 @@ class DNavigationNode(Node):
         self.waypoints = load_waypoints(wp_file) if wp_file else dict(MOCK_WAYPOINTS)
         self.get_logger().info(
             f'Waypoint {sorted(self.waypoints)} ({wp_file or "MOCK 임시값"})')
-        self.disp = Nav2Dispatcher(
+        self.disp = dispatcher_type(
             self, self.waypoints,
             accept_timeout_sec=float(self.get_parameter('accept_timeout_sec').value),
             on_event=self._on_event,
@@ -868,7 +878,21 @@ def main():
     args = sys.argv[1:]
     cmd = args[0] if args else 'demo'
     scenario = args[1] if len(args) > 1 else 'normal'
-    rclpy.init(args=sys.argv)
+    if cmd == 'd':
+        import signal
+        from rclpy.signals import SignalHandlerOptions
+
+        stopping = False
+
+        def request_exit(_signum, _frame):
+            nonlocal stopping
+            stopping = True
+
+        old_handlers = {sig: signal.signal(sig, request_exit)
+                        for sig in (signal.SIGINT, signal.SIGTERM)}
+        rclpy.init(args=sys.argv, signal_handler_options=SignalHandlerOptions.NO)
+    else:
+        rclpy.init(args=sys.argv)
     try:
         if cmd == 'server':
             node = MockNav2Server()
@@ -881,7 +905,9 @@ def main():
         elif cmd == 'd':
             node = DNavigationNode()
             try:
-                rclpy.spin(node)
+                # Finish callbacks before shutting down the context used by the wait set.
+                while not stopping and node.context.ok():
+                    rclpy.spin_once(node, timeout_sec=0.1)
             except (KeyboardInterrupt, ExternalShutdownException):
                 pass
             finally:
@@ -892,6 +918,9 @@ def main():
             run_demo(scenario)
     finally:
         rclpy.try_shutdown()
+        if cmd == 'd':
+            for sig, handler in old_handlers.items():
+                signal.signal(sig, handler)
 
 
 if __name__ == '__main__':
