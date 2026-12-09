@@ -27,7 +27,7 @@ source /opt/ros/jazzy/setup.bash
 
 같은 Linux 환경에서 실행 중인 `run_case.py`가 ROS 도메인 또는 Gazebo 파티션을 이미 쓰고 있으면 다른 회차는 결과 폴더를 만들기 전에 종료한다. 각각 다른 값이면 병렬 실행이 가능하다. 이 검사는 이 실행기로 시작한 회차끼리 적용되므로, 수동으로 켜 둔 Nav2가 있다면 별도의 도메인을 선택한다.
 
-첫 주행 목표를 보낸 직후 `acknowledge goal request for compute_path_to_pose`가 뜨면 `*.launch.log`의 bt_navigator 경고와 `*.d.log`의 같은 회차 송신·종료를 함께 확인한다. 공항 SIM의 NavigateToPose 트리에서는 ComputePathToPose 액션의 수락 응답을 최대 100ms까지 기다린다. Jazzy의 이 포트는 해당 계획 액션의 취소 요청 응답에도 쓰인다. 경로 계산 완료 시간, FollowPath 제어기와 가방 이탈 후 재출발 승인은 각각 기존 설정을 따른다.
+첫 주행 목표를 보낸 직후 `acknowledge goal request for compute_path_to_pose`가 뜨면 `*.launch.log`의 bt_navigator 경고와 `*.d.log`의 같은 회차 송신·종료를 함께 확인한다. 공항 SIM의 기본 NavigateToPose 트리에서는 ComputePathToPose 액션의 수락 응답을 최대 100ms까지 기다린다. Jazzy의 이 포트는 해당 계획 액션의 취소 요청 응답에도 쓰인다. 경로 계산 완료 시간, FollowPath 제어기와 가방 이탈 후 재출발 승인은 각각 기존 설정을 따른다. Nav2 프로필에서 별도 BT XML을 명시하면 지정한 파일을 그대로 사용한다.
 
 시작 시 노드마다 45초 안에 lifecycle ACTIVE 응답을 확인한다. 읽기 전용 GetState 응답이 10초 안에 오지 않으면 해당 요청을 제거하고 남은 시간 안에서 새로 조회한다. 시간이 소진되면 목표를 보내기 전에 종료한다. `failed to send response to /map_server/change_state`가 있으면 지도 서버의 상태 전환 응답도 따로 확인한다.
 
