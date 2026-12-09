@@ -153,6 +153,13 @@ public:
 };
 }  // namespace
 
+// The runner checks this before launching Nav2. Version 1 registers the three
+// airport motion nodes and writes action-qualified Spin and BackUp goal keys.
+extern "C" int moveit_airport_motion_abi()
+{
+  return 1;
+}
+
 BT_REGISTER_NODES(factory)
 {
   factory.registerNodeType<OwnedMotion<FollowBinding>>("MoveitOwnedFollow");

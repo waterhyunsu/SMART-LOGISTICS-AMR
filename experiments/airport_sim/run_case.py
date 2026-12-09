@@ -1,6 +1,7 @@
 """Run one isolated airport trial from HOME, with machine-readable evidence."""
 
 import argparse
+import ctypes
 from contextlib import ExitStack, contextmanager
 from errno import EADDRINUSE
 import fcntl
@@ -133,6 +134,19 @@ def main():
         plugin = args.owned_follow_plugin.resolve()
         if args.policy != "slot-stop" or plugin.name != "libmoveit_sim_identity.so" or not plugin.is_file():
             parser.error("Pass the built libmoveit_sim_identity.so for slot-stop only")
+        try:
+            library = ctypes.CDLL(str(plugin))
+            version = library.moveit_airport_motion_abi()
+        except (AttributeError, OSError) as error:
+            parser.error(f"Cannot use {plugin}: {error}; rebuild the airport SIM motion plugin")
+        if version != 1:
+            parser.error(f"Unsupported airport motion ABI {version}; rebuild the airport SIM motion plugin")
+        try:
+            from amr_navigation.gate1_mock import Nav2Dispatcher
+        except ImportError as error:
+            parser.error(f"Missing airport dispatcher dependency: {error}; source the combined ROS workspace")
+        if not callable(getattr(Nav2Dispatcher, "behavior_tree_for", None)):
+            parser.error("Source the ROS workspace with the SIM behavior-tree dispatch hook from #35")
         child_env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
             str(plugin.parent), child_env.get("LD_LIBRARY_PATH"))))
     trace_args = []
