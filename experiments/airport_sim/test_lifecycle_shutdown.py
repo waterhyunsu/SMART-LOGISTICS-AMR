@@ -47,3 +47,40 @@ def test_manager_refusal_fails_without_another_shutdown_request(monkeypatch):
         verify_airport.shutdown_navigation(node, uuid4().hex)
     manager.call_async.assert_called_once()
     node.create_client.assert_called_once()
+
+
+@pytest.mark.parametrize("replies, expected_calls, ready", [
+    (["timeout", "active"], [10, 10], True),
+    (["timeout", "timeout", "timeout"], [10, 10, 1], False),
+    (["late_active"], [10], False),
+])
+def test_startup_state_reads_share_a_deadline(monkeypatch, replies, expected_calls, ready):
+    clock = [0.0]
+    node = Mock()
+    client = node.create_client.return_value
+    futures = [Mock() for _ in replies]
+    client.call_async.side_effect = futures
+    timeouts = []
+
+    def answer(_, future, timeout=10):
+        reply = replies[len(timeouts)]
+        timeouts.append(timeout)
+        if reply == "timeout":
+            clock[0] += timeout
+            raise TimeoutError("ROS request timed out")
+        if reply == "late_active":
+            clock[0] = 21.01
+        return GetState.Response(current_state=State(id=State.PRIMARY_STATE_ACTIVE))
+
+    monkeypatch.setattr(verify_airport, "STARTUP_TIMEOUT", 21)
+    monkeypatch.setattr(verify_airport, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(verify_airport, "result", answer)
+    if ready:
+        verify_airport.active(node, ("amcl",))
+    else:
+        with pytest.raises(TimeoutError, match="amcl"):
+            verify_airport.active(node, ("amcl",))
+    assert timeouts == expected_calls
+    assert [call.args[0] for call in client.remove_pending_request.call_args_list] == [
+        f for f, reply in zip(futures, replies) if reply == "timeout"]
+    node.destroy_client.assert_called_once_with(client)

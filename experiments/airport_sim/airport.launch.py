@@ -83,6 +83,20 @@ def setup(context):
         "sigma_hit": 0.15,
     })
     params["controller_server"]["ros__parameters"]["general_goal_checker"]["xy_goal_tolerance"] = 0.15
+    # Extend only the path-planning action's acknowledgement window for this SIM.
+    # Keep the controller, recovery nodes and the installed Jazzy defaults intact.
+    trees = Path(get_package_share_directory("nav2_bt_navigator")) / "behavior_trees"
+    navigator = params["bt_navigator"]["ros__parameters"]
+    source_tree = (navigator.get("default_nav_to_pose_bt_xml")
+                   or trees / "navigate_to_pose_w_replanning_and_recovery.xml")
+    tree = ET.parse(source_tree)
+    plan_action = tree.find(".//ComputePathToPose")
+    if plan_action is None:
+        raise ValueError(f"No ComputePathToPose action in airport navigation tree: {source_tree}")
+    plan_action.set("server_timeout", "100")  # milliseconds
+    airport_tree = Path(temp.name) / "navigate_to_pose.xml"
+    tree.write(airport_tree, encoding="utf-8")
+    navigator["default_nav_to_pose_bt_xml"] = str(airport_tree)
     params_path.write_text(yaml.safe_dump(params))
 
     return [

@@ -67,14 +67,21 @@ def active(node, names):
     for name in names:
         client = node.create_client(GetState, f"/{name}/get_state")
         try:
+            deadline = monotonic() + STARTUP_TIMEOUT
             wait(node, client.service_is_ready, STARTUP_TIMEOUT, f"{name} service absent")
-            def is_active():
-                if result(node, client.call_async(GetState.Request())).current_state.id == 3:
-                    return True
-                sleep(0.15)
-                return False
-
-            wait(node, is_active, STARTUP_TIMEOUT, f"{name} not active")
+            while (remaining := deadline - monotonic()) > 0:
+                request = client.call_async(GetState.Request())
+                try:
+                    state = result(node, request, timeout=min(10, remaining)).current_state
+                except TimeoutError:
+                    # Only this read-only state query is repeated; discard any late reply.
+                    client.remove_pending_request(request)
+                    continue
+                if state.id == State.PRIMARY_STATE_ACTIVE and monotonic() < deadline:
+                    break
+                sleep(min(0.15, max(0, deadline - monotonic())))
+            else:
+                raise TimeoutError(f"{name} ACTIVE not confirmed within {STARTUP_TIMEOUT}s")
         finally:
             node.destroy_client(client)
 
