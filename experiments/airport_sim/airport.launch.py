@@ -1,6 +1,7 @@
 """Launch the airport world with Jazzy's packaged TurtleBot3 and Nav2."""
 
 from pathlib import Path
+from shutil import copyfile
 from runpy import run_path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
@@ -116,6 +117,10 @@ def setup(context):
     navigator = params["bt_navigator"]["ros__parameters"]
     if not navigator.get("default_nav_to_pose_bt_xml"):
         navigator["default_nav_to_pose_bt_xml"] = airport_pose_tree(Path(temp.name))
+    ledger = context.environment.get("MOVEIT_SIM_LEDGER")
+    if ledger:
+        navigator.setdefault("plugin_lib_names", []).append("moveit_sim_identity")
+        copyfile(navigator["default_nav_to_pose_bt_xml"], Path(ledger) / "base.xml")
     params_path.write_text(yaml.safe_dump(params))
 
     profile = lifecycle_reply_profile(context.environment)

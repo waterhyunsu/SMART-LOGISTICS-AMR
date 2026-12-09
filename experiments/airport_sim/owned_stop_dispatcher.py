@@ -1,0 +1,111 @@
+"""Airport SIM dispatcher with sender-side FollowPath ownership and Gazebo stop evidence."""
+import fcntl
+import os
+from pathlib import Path
+import re
+import time
+from xml.etree import ElementTree as ET
+
+from action_msgs.msg import GoalStatusArray
+from action_msgs.srv import CancelGoal
+from amr_navigation.gate1_mock import Nav2Dispatcher, UNCONFIRMED_STOP
+from nav_msgs.msg import Odometry
+from rclpy.qos import qos_profile_action_status_default
+from rclpy.time import Time
+from unique_identifier_msgs.msg import UUID
+
+from stop_evidence import StopEvidence
+
+
+class OwnedStopDispatcher(Nav2Dispatcher):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.directory = Path(os.environ["MOVEIT_SIM_LEDGER"])
+        self.states = {}
+        self.proofs = {}
+        self.consumed = set()
+        self.cancels = {}
+        self.cancel_client = self.node.create_client(CancelGoal, "/follow_path/_action/cancel_goal")
+        self.node.create_subscription(GoalStatusArray, "/follow_path/_action/status",
+                                      self._status, qos_profile_action_status_default)
+        self.node.create_subscription(Odometry, "/airport/world_odom", self._position, 500)
+        self.node.create_timer(.05, self._cancel_children)
+
+    def behavior_tree_for(self, ticket):
+        pending = {gid for gid, rec in self.records.items()
+                   if rec.terminal in UNCONFIRMED_STOP and gid not in self.consumed}
+        directory = self.directory / ticket.nav_goal_id
+        tree = ET.parse(self.directory / "base.xml")
+        follows = list(tree.iter("FollowPath"))
+        if len(follows) != 1:
+            raise ValueError("Owned stop requires a single FollowPath node")
+        follows[0].tag = "MoveitOwnedFollow"
+        follows[0].set("parent_uuid", ticket.nav_goal_id)
+        directory.mkdir()
+        (directory / "lock").touch(exist_ok=False)
+        destination = directory / "tree.xml"
+        tree.write(destination, encoding="utf-8")
+        if not all(self.confirmed_stop(gid) for gid in pending):
+            raise ValueError("Controller stop evidence expired before dispatch")
+        self.consumed.update(pending)
+        return str(destination)
+
+    def _seal(self, gid):
+        if gid in self.proofs:
+            return
+        directory = self.directory / gid
+        try:
+            with (directory / "lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                (directory / "closed").touch()
+                children = {p.name for p in directory.iterdir()
+                            if re.fullmatch("[0-9a-f]{32}", p.name)}
+        except OSError as error:
+            # Still cancel the known parent; an unverifiable ledger cannot release the hold.
+            self.log.error(f"Could not seal SIM FollowPath goals for {gid}: {error}")
+            return
+        self.proofs[gid] = StopEvidence(children)
+        self.proofs[gid].status(self.states)
+
+    def cancel(self, gid):
+        record = self.records.get(gid)
+        if record and record.state == "ACTIVE":
+            self._seal(gid)
+        return super().cancel(gid)
+
+    def _terminal(self, gid, terminal, detail, err=0):
+        if terminal in UNCONFIRMED_STOP:
+            self._seal(gid)
+        super()._terminal(gid, terminal, detail, err)
+
+    def _status(self, message):
+        updates = {bytes(s.goal_info.goal_id.uuid).hex(): s.status for s in message.status_list}
+        self.states.update(updates)
+        for gid, proof in self.proofs.items():
+            if gid not in self.consumed:
+                proof.status(updates)
+
+    def _position(self, message):
+        stamp = Time.from_msg(message.header.stamp).nanoseconds
+        pos = message.pose.pose.position
+        for gid, proof in self.proofs.items():
+            if gid not in self.consumed and self.records[gid].terminal in UNCONFIRMED_STOP:
+                proof.position(stamp, (pos.x, pos.y), time.monotonic())
+
+    def _cancel_children(self):
+        if not self.cancel_client.service_is_ready():
+            return
+        for gid, proof in self.proofs.items():
+            if gid in self.consumed:
+                continue
+            for child in proof.cancel_targets() - self.cancels.keys():
+                request = CancelGoal.Request()
+                request.goal_info.goal_id = UUID(uuid=list(bytes.fromhex(child)))
+                self.cancels[child] = self.cancel_client.call_async(request)
+
+    def confirmed_stop(self, gid):
+        if gid in self.consumed:
+            return True
+        proof = self.proofs.get(gid)
+        return bool(proof and self.records[gid].terminal in UNCONFIRMED_STOP and
+                    proof.confirmed(self.node.get_clock().now().nanoseconds, time.monotonic()))

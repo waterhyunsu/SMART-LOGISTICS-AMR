@@ -2,6 +2,8 @@
 import csv
 import json
 import math
+import os
+import time
 from pathlib import Path
 import sys
 
@@ -115,6 +117,13 @@ def trial(node, snapshot, output):
     lookup = bridge.lookup()
     wait(node, lambda: bridge.last_report is not None, 8, 'Lookup missing')
     report = bridge.last_report
+    deadline = time.monotonic() + 15
+    while report.observation == NavigationObservation.UNKNOWN and time.monotonic() < deadline:
+        stamp = poses[-1][0]
+        wait(node, lambda: poses[-1][0] >= stamp + 300_000_000, 4, 'No settling odometry')
+        lookup = bridge.lookup()
+        wait(node, lambda: bridge.last_report is not None, 5, 'Stop evidence lookup missing')
+        report = bridge.last_report
     check(report.observation == NavigationObservation.NO_ACTIVE_GOAL and report.no_pending_dispatch
           and report.lookup == lookup, 'D did not confirm absence')
     check(bridge.approve_retry(lookup, explicitly_approved=True) is None, 'Missing bag bypass')
@@ -155,7 +164,11 @@ if __name__ == '__main__':
     require_airport_sim()
     d_mode = sys.argv[1] == 'd'
     rclpy.init(args=sys.argv[2:] if d_mode else [])
-    node = DNavigationNode() if d_mode else MissionManager(parameter_overrides=[
+    options = {}
+    if d_mode and os.environ.get("MOVEIT_SIM_LEDGER"):
+        from owned_stop_dispatcher import OwnedStopDispatcher
+        options["dispatcher_type"] = OwnedStopDispatcher
+    node = DNavigationNode(**options) if d_mode else MissionManager(parameter_overrides=[
         Parameter('use_sim_time', value=True), Parameter('monitor_bag_slots', value=True),
         Parameter('max_payload_bags', value=2), Parameter('bag_slot_topic', value='bag_slots')])
     try:

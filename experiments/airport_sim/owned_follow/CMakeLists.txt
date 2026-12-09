@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(moveit_sim_identity LANGUAGES CXX)
+find_package(ament_cmake REQUIRED)
+find_package(nav2_behavior_tree REQUIRED)
+find_package(rclcpp_action REQUIRED)
+add_library(moveit_sim_identity SHARED identity.cpp)
+target_compile_definitions(moveit_sim_identity PRIVATE BT_PLUGIN_EXPORT)
+ament_target_dependencies(moveit_sim_identity nav2_behavior_tree rclcpp_action)

@@ -176,9 +176,15 @@ export ROS_DOMAIN_ID=106 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 export GZ_PARTITION=moveit_slot_stop_106
 evidence="$(mktemp -d)"
 unzip -p experiments/airport_sim/results/measurement_inputs.zip cost_snapshot.json > "$evidence/cost_snapshot.json"
-python3 experiments/airport_sim/run_case.py slot-stop "$evidence"
+plugin_build="$(mktemp -d)"
+cmake -S experiments/airport_sim/owned_follow -B "$plugin_build"
+cmake --build "$plugin_build"
+python3 experiments/airport_sim/run_case.py slot-stop "$evidence" \
+    --owned-follow-plugin "$plugin_build/libmoveit_sim_identity.so"
 python3 experiments/airport_sim/report_runs.py "$evidence" --policy slot-stop
 ```
+
+이 정지·재출발 시험에는 #35의 D 디스패처와 #36의 공항 SIM 실행기가 함께 필요하다. 일반 D는 상위 목표의 CANCELED나 ABORTED 응답만 받으면 UNKNOWN을 유지한다. 위 옵션은 해당 실행이 띄우는 Gazebo 환경에서만 실제 FollowPath 발행 전에 하위 UUID를 상위 UUID별로 기록한다. 취소 시 같은 잠금으로 해당 상위 목표의 추가 발행을 닫고 그 목표에 속하는 하위 요청만 취소한다. 하위 상태를 확인할 수 없거나 다른 활성 목표가 있으면 재출발을 보류한다. 하위 종료 뒤 월드 위치가 2초 이상 안정적이고, 마지막 표본과 수신이 모두 0.25초 이내여야 정지를 인정한다. 정지 증거는 조회와 다음 송신 시점에 다시 검사한다. 실행마다 새 결과 디렉터리를 사용하며 부모별 기록과 적용한 트리는 그 안의 `follow-ownership/`에 남는다.
 
 S4 인계 후 G8로 0.5m 이상 이동하면 가상 1번 칸의 감지가 사라진다. A의 실험용 콜백이 /airport_sim/stop_bag_goal에 해당 UUID를 보내고, D 실험 래퍼는 일치하는 활성 목표만 한 번 취소한다. 취소 요청 자체는 정지 증거가 아니다. Nav2 CANCELED, D의 NO_ACTIVE_GOAL과 지연 송신 없음, Gazebo 위치를 함께 검사한다. 2초 안정화 뒤 가방 신호를 복구하고 다음 2초 동안 최대 위치 변화가 2cm 미만이어야 한다. 이 구간에서 시간이 역행하거나 같은 시각이 반복되거나 월드 좌표 간격이 0.25초를 넘으면 정지를 확인할 수 없어 시험을 실패 처리한다. 관측 시간, 표본 수, 최대 간격과 최대 변위는 결과 JSON의 `stationary_window`에서 확인한다. 이 값은 제동 거리가 아니다.
 

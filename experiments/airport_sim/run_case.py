@@ -124,7 +124,17 @@ def main():
                          help="trace Nav2 planner goal handshakes with the optional SIM probe")
     capture.add_argument("--trace-follow-acks", type=Path, metavar="PROBE_SO",
                          help="trace FollowPath goal handshakes from bt_navigator to controller_server")
+    parser.add_argument("--owned-follow-plugin", type=Path, metavar="PLUGIN_SO",
+                        help="slot-stop only: verify owned controller goals and physical stop")
     args = parser.parse_args()
+    child_env = os.environ.copy()
+    child_env.pop("MOVEIT_SIM_LEDGER", None)
+    if args.owned_follow_plugin:
+        plugin = args.owned_follow_plugin.resolve()
+        if args.policy != "slot-stop" or plugin.name != "libmoveit_sim_identity.so" or not plugin.is_file():
+            parser.error("Pass the built libmoveit_sim_identity.so for slot-stop only")
+        child_env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
+            str(plugin.parent), child_env.get("LD_LIBRARY_PATH"))))
     trace_args = []
     probe = args.trace_planner_acks or args.trace_follow_acks
     follow = args.trace_follow_acks is not None
@@ -154,9 +164,14 @@ def main():
             parser.error(str(exc))
         root.mkdir(parents=True, exist_ok=True)
 
+        if args.owned_follow_plugin:
+            ledger = root / "follow-ownership"
+            ledger.mkdir(mode=0o700)
+            child_env["MOVEIT_SIM_LEDGER"] = str(ledger)
+
         def start(owner, cmd, log):
             stream = owner.enter_context((root / log).open("x"))
-            proc = subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+            proc = subprocess.Popen(cmd, env=child_env, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
             owner.callback(stop, proc)
             return proc
 
