@@ -5,13 +5,13 @@ E 가이드([E_WEB_DASHBOARD.md](../docs/TEAM_GUIDES/E_WEB_DASHBOARD.md)) 1·2�
 - **Job 요청과 인계 요청을 분리**해 각각 E가 ID(`request_id`, `event_id`)를 발급하고 **전송 전에 SQLite에 기록**한다.
 - A의 결과를 `ACCEPTED` / `REJECTED` / `CONFLICT` / `UNCONFIRMED`(응답 미확인) / `RECOVERY_PENDING`(A 복구 확인 대기)로 구분해 기록한다.
 - A 상태와 E 기록이 어긋나면 같은 ID로 다시 보내 A의 결과로 맞춘다 (자동 동기화).
-- 재전송은 **같은 ID**를 사용한다. 서버 재시작 시 `PENDING_SEND`·`UNCONFIRMED`·`RECOVERY_PENDING` 기록을 같은 ID로 다시 보낸다.
+- 재전송은 **같은 ID**를 사용한다. 서버 재시작 시 `PENDING_SEND`·`UNCONFIRMED` 기록을 복구한다. `RECOVERY_PENDING`은 같은 미션의 A 상태에 `recovery_required: false`가 확인돼야 기존 ID로 재전송한다.
 - A가 재시작 후 복구 확인 중(`RecoveryPending`)이면 새 인계는 처리되지 않으므로 `RECOVERY_PENDING`으로 두고, 복구 후 같은 ID로 재전송한다 ([mission_manager README](../ros2_ws/src/mission_manager/README.md) "D·E 복구 연동 경계" 3번).
 - 화면의 미션·Job·TaskStep 상태는 **A가 준 값만** 표시한다. E의 기록으로 상태를 확정하지 않는다 (INTERFACES §5.3, §11.4).
 
 관제 화면은 주문 등록 시 `intent_id`를 한 번 생성한다. 응답이 끊기면 같은 탭에서 새로고침해도 **같은 요청 확인**으로 기존 기록을 조회한다. 동일 ID의 지점 변경은 409로 거절한다. 같은 구간에 다른 가방을 보내려면 **같은 구간 새 주문 작성**을 누른 뒤 등록한다. API에서 ID를 생략하면 호출마다 새 주문을 만든다.
 
-복구 대기 주문은 같은 미션의 복구가 끝난 뒤 기존 ID로 자동 재전송된다. 운행은 별도 승인이 필요하다. 잘못된 인계 응답도 결과 미확인으로 기록하고 같은 이벤트 ID로 확인한다.
+자동 복구는 주문과 인계를 접수 시각 순서로 재전송한다. 저장 시각이 같으면 주문을 먼저 전송한다. 예를 들어 G8에서 추가 주문을 먼저 접수하고 마지막 하역을 확인했다면, SIM에서 추가 주문 결과가 미확인인 동안 같은 미션의 뒤쪽 재전송을 보류한다. 그래야 마지막 하역이 먼저 처리되어 추가 주문이 거절되는 일을 막을 수 있다. 운행은 별도 승인이 필요하다. 잘못된 인계 응답도 결과 미확인으로 기록하고 같은 이벤트 ID로 확인한다.
 
 ### 브라우저에서 주문 접수 응답 유실 재현
 
@@ -332,7 +332,7 @@ python3 -m pytest -q tests      # lark 오류가 나면: pip install lark
 | POST | `/api/mission/run` `{mission_id}` | 미션 실행 요청 (INTERFACES §11.1). A가 허용 여부 결정 (SIM: A `POST /v1/run`) |
 | POST | `/api/handoffs` `{mission_id, step_id}` | 인계 요청 (새 event_id). 같은 단계에 결과 미확인·수락 기록이 있으면 409 |
 | POST | `/api/handoffs/{event_id}/retry` | 같은 event_id 재전송 (최종 결과가 있으면 재전송하지 않음) |
-| GET | `/api/recovery` | 시작 시 복구한 건수 |
+| GET | `/api/recovery` | 시작 시 실제 재전송을 시도한 주문·인계 건수 (보류 건 제외) |
 | POST | `/api/mock/faults` | MOCK 전용 결함 주입 (`drop_next_ack`, `timeout_next`, `not_ready`) |
 
 ## 구조

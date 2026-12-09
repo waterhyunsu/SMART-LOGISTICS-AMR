@@ -197,6 +197,148 @@ def test_sim_rejects_gate_as_pickup_before_calling_a(sim, gw):
 
 
 # ----------------------------------------------------------------- 완료 기준 (WEB_SIM.md)
+@pytest.mark.parametrize("observation", ["recovering", "another_mission", "offline", "missing_flag", "null_flag"])
+def test_restart_preserves_held_order_and_handoff_until_same_mission_is_clear(db_path, gw, observation):
+    def open_web(handler):
+        client = HttpMissionClient("http://a", transport=httpx.MockTransport(handler))
+        return TestClient(create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False))
+
+    with open_web(gw.handle) as http:
+        order_and_run(http, gw)
+        job = next(iter(gw.orders))
+        gw.arrive()
+        gw.restart_a()
+        pending_job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
+        pending_handoff = http.post("/api/handoffs", json={
+            "mission_id": gw.mission_id, "step_id": job + "-PICKUP",
+        }).json()
+        assert pending_job["status"] == pending_handoff["status"] == "RECOVERY_PENDING"
+
+    def observe(request):
+        if request.url.path == "/v1/state":
+            if observation == "offline":
+                raise httpx.ConnectError("offline", request=request)
+            state = gw.state()
+            if observation == "another_mission":
+                state.update(mission_id="other", recovery_required=False)
+            elif observation == "missing_flag":
+                del state["recovery_required"]
+            elif observation == "null_flag":
+                state["recovery_required"] = None
+            return httpx.Response(200, json=state)
+        return gw.handle(request)
+
+    job_posts, handoff_posts = list(posts(gw, "/v1/jobs")), list(posts(gw, "/v1/handoffs"))
+    with open_web(observe) as http:
+        assert http.get("/api/recovery").json() == {"job_requests": 0, "handoffs": 0}
+        svc = http.app.state.svc
+        state = http.get("/api/state").json()
+        if state["a_connected"]:
+            assert asyncio.run(svc.sync_with_a(state["a_state"], min_interval=0)) == 0
+        assert svc.get_job_request(pending_job["request_id"])["status"] == "RECOVERY_PENDING"
+        assert svc.get_handoff(pending_handoff["event_id"])["status"] == "RECOVERY_PENDING"
+        assert posts(gw, "/v1/jobs") == job_posts and posts(gw, "/v1/handoffs") == handoff_posts
+        gw.d_confirms()
+        assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=0)) == 2
+        assert posts(gw, "/v1/jobs")[-1] == job_posts[-1]
+        assert posts(gw, "/v1/handoffs")[-1] == handoff_posts[-1]
+        assert svc.get_job_request(pending_job["request_id"])["status"] == "ACCEPTED"
+        assert svc.get_handoff(pending_handoff["event_id"])["status"] == "ACCEPTED"
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("older", ["job", "handoff", "tie"])
+def test_replay_uses_recorded_order_across_orders_and_handoffs(db_path, gw, restart, older):
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(gw.handle))
+    with TestClient(create_app(db_path, client, "SIM", False)) as http:
+        order_and_run(http, gw)
+        sid = gw.arrive()
+        gw.restart_a()
+        job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
+        event = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": sid}).json()
+        db = http.app.state.db
+        db.execute("UPDATE job_requests SET created_at=? WHERE request_id=?",
+                   ("02" if older == "handoff" else "01", job["request_id"]))
+        db.execute("UPDATE handoff_events SET created_at=? WHERE event_id=?",
+                   ("02" if older == "job" else "01", event["event_id"]))
+        gw.d_confirms()
+        begin = len(gw.requests)
+        if restart:
+            asyncio.run(http.app.state.svc.recover())
+        else:
+            asyncio.run(http.app.state.svc.sync_with_a(gw.state()))
+        sent = [path for method, path, _ in gw.requests[begin:] if method == "POST"]
+        assert sent == (["/v1/handoffs", "/v1/jobs"] if older == "handoff" else ["/v1/jobs", "/v1/handoffs"])
+
+
+def test_unconfirmed_older_order_holds_later_handoff_until_next_sync(db_path, gw):
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(gw.handle))
+    with TestClient(create_app(db_path, client, "SIM", False)) as http:
+        order_and_run(http, gw)
+        sid = gw.arrive()
+        gw.restart_a()
+        job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
+        event = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": sid}).json()
+        gw.d_confirms()
+        svc = http.app.state.svc
+        gw.fail_next = True  # A returns 503 before applying the oldest request.
+        assert asyncio.run(svc.sync_with_a(gw.state())) == 1
+        assert svc.get_job_request(job["request_id"])["status"] == "UNCONFIRMED"
+        assert svc.get_handoff(event["event_id"])["attempts"] == 1
+        assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=60)) == 0
+        assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=0)) == 2
+        assert svc.get_handoff(event["event_id"])["status"] == "ACCEPTED"
+
+
+def test_order_awaiting_mission_identity_precedes_held_handoff(db_path, gw):
+    state_offline = False
+
+    def handle(request):
+        if state_offline and request.url.path == "/v1/state":
+            raise httpx.ConnectError("state unavailable", request=request)
+        return gw.handle(request)
+
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(handle))
+    with TestClient(create_app(db_path, client, "SIM", False)) as http:
+        order_and_run(http, gw)
+        sid = gw.arrive()
+        gw.restart_a()
+        state_offline = True
+        job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
+        assert job["mission_id"] is None and job["status"] == "UNCONFIRMED"
+        event = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": sid}).json()
+        assert event["status"] == "RECOVERY_PENDING"
+        gw.d_confirms()
+        svc = http.app.state.svc
+        assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=0)) == 1
+        assert svc.get_handoff(event["event_id"])["attempts"] == 1
+        state_offline = False
+        assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=0)) == 2
+        assert svc.get_job_request(job["request_id"])["mission_id"] == gw.mission_id
+        assert svc.get_handoff(event["event_id"])["status"] == "ACCEPTED"
+
+
+def test_interrupted_handoff_remains_retryable_after_older_order_times_out(db_path, gw):
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(gw.handle))
+    with TestClient(create_app(db_path, client, "SIM", False)) as http:
+        order_and_run(http, gw)
+        sid = gw.arrive()
+        gw.restart_a()
+        job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
+        event = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": sid}).json()
+        # Recreate E's on-disk state when killed between insertion and the first POST.
+        http.app.state.db.execute("UPDATE handoff_events SET status='PENDING_SEND', attempts=0 WHERE event_id=?",
+                                  (event["event_id"],))
+        gw.d_confirms()
+        gw.fail_next = True
+        svc = http.app.state.svc
+        assert asyncio.run(svc.recover()) == {"job_requests": 1, "handoffs": 0}
+        assert svc.get_handoff(event["event_id"])["attempts"] == 0
+        assert asyncio.run(svc.sync_with_a(gw.state())) == 2
+        assert svc.get_job_request(job["request_id"])["status"] == "ACCEPTED"
+        assert svc.get_handoff(event["event_id"])["status"] == "ACCEPTED"
+
+
 def test_one_order_s4_to_g8_load_unload_and_home(sim, gw):
     order_and_run(sim, gw)
     job_body = posts(gw, "/v1/jobs")[0]
