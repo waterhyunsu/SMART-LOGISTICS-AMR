@@ -1,4 +1,4 @@
-"""Reconcile both five-order SIM runs with the planner snapshot and Gazebo traces."""
+"""Reconcile airport mission evidence against D events, planner costs and Gazebo traces."""
 
 import argparse
 import csv
@@ -186,21 +186,44 @@ def audit_multi_trial(root, name, plan, *, require_handoff_versions=False):
                  require_handoff_versions=require_handoff_versions)
 
 
+def stationary_window(points):
+    require(len(points) >= 10, 'Missing stationary odometry')
+    duration_ns = points[-1][0] - points[0][0]
+    gaps = [b[0] - a[0] for a, b in zip(points, points[1:])]
+    require(duration_ns >= 2_000_000_000 and min(gaps) > 0 and max(gaps) <= 250_000_000,
+            'Stationary odometry is incomplete or out of order')
+    offsets = [math.dist(p, points[0][1]) for _, p in points]
+    require(all(d < .02 for d in offsets), 'Robot moved or odometry is invalid')
+    return dict(samples=len(points), duration_s=duration_ns / 1e9, max_gap_s=max(gaps) / 1e9,
+                max_drift_m=max(offsets))
+
+
+def audit_bag_loss(root):
+    evidence = json.loads((root / "slot-stop.json").read_text())
+    ids = evidence["ids"]
+    require(len(ids) == len(set(ids)) == 4 and evidence["canceled"] == ids[1]
+            and evidence["home"] == "home" and evidence["handoffs"] == 2, "Incomplete bag loss recovery")
+    expected = []
+    for i, (uid, waypoint) in enumerate(zip(ids, ("S4", "G8", "G8", "HOME"))):
+        expected.append(("SEND", uid, "waypoint " + waypoint))
+        if i == 1:
+            expected.append(("CANCEL", uid, "취소 요청"))
+        expected.append(("RESULT", uid, "CANCELED" if i == 1 else "SUCCEEDED"))
+    require(dispatch_events(root / "slot-stop.d.log") == expected,
+            "Missing or out-of-order D cancellation, retry or terminal result")
+    trace = root / "slot-stop.stationary.csv"
+    require(trace.is_file(), "Missing stationary odometry CSV")
+    with trace.open() as stream:
+        points = [(int(row["stamp_ns"]), (float(row["x_m"]), float(row["y_m"]))) for row in csv.DictReader(stream)]
+    window = stationary_window(points)
+    require(window == evidence["stationary_window"] and window["max_drift_m"] == evidence["max_drift_m"],
+            "Stationary window summary differs from Gazebo odometry")
+    return evidence
+
+
 def audit_current_trial(root, policy):
     if policy == "slot-stop":
-        evidence = json.loads((root / "slot-stop.json").read_text())
-        ids = evidence["ids"]
-        require(len(ids) == len(set(ids)) == 4 and evidence["canceled"] == ids[1]
-                and evidence["home"] == "home" and evidence["handoffs"] == 2, "Incomplete bag loss recovery")
-        expected = []
-        for i, (uid, waypoint) in enumerate(zip(ids, ("S4", "G8", "G8", "HOME"))):
-            expected.append(("SEND", uid, "waypoint " + waypoint))
-            if i == 1:
-                expected.append(("CANCEL", uid, "취소 요청"))
-            expected.append(("RESULT", uid, "CANCELED" if i == 1 else "SUCCEEDED"))
-        require(dispatch_events(root / "slot-stop.d.log") == expected,
-                "Missing or out-of-order D cancellation, retry or terminal result")
-        return evidence
+        return audit_bag_loss(root)
     snapshot = root / "cost_snapshot.json"
     if policy in ("fifo", "optimized"):
         return audit_multi_trial(root, policy, comparison(snapshot), require_handoff_versions=True)

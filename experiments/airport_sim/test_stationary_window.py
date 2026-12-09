@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from verify_slot_stop import stationary_window
+from report_runs import stationary_window
 
 
 def stationary():
@@ -28,5 +28,5 @@ def test_stationary_window_rejects_inconclusive_evidence(problem):
         points[4] = (points[4][0], (1.04, 2.0))
     else:
         points[4] = (points[4][0], (math.nan, 2.0))
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ValueError):
         stationary_window(points)

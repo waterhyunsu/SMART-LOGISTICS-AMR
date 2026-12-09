@@ -147,7 +147,8 @@ def test_single_policy_replay_requires_current_evidence(files, monkeypatch, caps
 
 
 @pytest.mark.parametrize("change", ["none", "lost_result", "wrong_result", "early_retry", "refused_cancel",
-                                    "wrong_canceled_id", "duplicate_uuid"])
+                                    "wrong_canceled_id", "duplicate_uuid", "false_drift", "missing_samples",
+                                    "stale_summary", "intermediate_motion"])
 def test_bag_loss_audit_requires_cancel_completion_before_retry(tmp_path, change):
     from report_runs import audit_current_trial
 
@@ -160,6 +161,17 @@ def test_bag_loss_audit_requires_cancel_completion_before_retry(tmp_path, change
             events.append(f"[CANCEL] {ids[i]} 취소 요청")
         result = "CANCELED" if i == 1 else "SUCCEEDED"
         events.append(f"[RESULT] {ids[i]} → {result}")
+    poses = [[i * 100_000_000, 1.0, 2.0] for i in range(21)]
+    evidence.update(max_drift_m=0, stationary_window=dict(samples=21, duration_s=2, max_gap_s=.1, max_drift_m=0))
+    if change == "false_drift":
+        evidence["max_drift_m"] = 0.01
+    elif change == "stale_summary":
+        evidence["stationary_window"]["samples"] += 1
+    elif change == "intermediate_motion":
+        poses[3][2] += 0.03
+    if change != "missing_samples":
+        with (tmp_path / "slot-stop.stationary.csv").open("w", newline="") as stream:
+            csv.writer(stream).writerows([("stamp_ns", "x_m", "y_m"), *poses])
     if change == "lost_result":
         events.pop(4)
     elif change == "wrong_result":

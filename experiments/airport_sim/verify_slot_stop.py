@@ -1,4 +1,5 @@
 """Airport SIM only. Inject a missing bag during G8 navigation and audit recovery."""
+import csv
 import json
 import math
 from pathlib import Path
@@ -17,6 +18,7 @@ from rclpy.qos import qos_profile_action_status_default
 from rclpy.time import Time
 from route_optimizer.cost_snapshot import load_snapshot
 from unique_identifier_msgs.msg import UUID
+from report_runs import stationary_window
 from sim_environment import require_airport_sim
 from verify_airport import steps, wait
 
@@ -26,18 +28,6 @@ CANCEL = '/airport_sim/stop_bag_goal'
 def check(condition, reason):
     if not condition:
         raise RuntimeError(reason)
-
-
-def stationary_window(points):
-    check(len(points) >= 10, 'Missing stationary odometry')
-    duration_ns = points[-1][0] - points[0][0]
-    gaps = [b[0] - a[0] for a, b in zip(points, points[1:])]
-    check(duration_ns >= 2_000_000_000 and min(gaps) > 0 and max(gaps) <= 250_000_000,
-          'Stationary odometry is incomplete or out of order')
-    offsets = [math.dist(p, points[0][1]) for _, p in points]
-    check(all(d < .02 for d in offsets), 'Robot moved or odometry is invalid')
-    return dict(samples=len(points), duration_s=duration_ns / 1e9, max_gap_s=max(gaps) / 1e9,
-                max_drift_m=max(offsets))
 
 
 def run_d(node):
@@ -131,7 +121,12 @@ def trial(node, snapshot, output):
     beams[0] = True
     wait(node, lambda: node.payload_ready() and poses[-1][0] >= poses[index][0] + 2_000_000_000,
          10, 'No stationary window')
-    window = stationary_window(poses[index:])
+    stationary = poses[index:]
+    with output.with_suffix(".stationary.csv").open("x", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("stamp_ns", "x_m", "y_m"))
+        writer.writerows((stamp, x, y) for stamp, (x, y) in stationary)
+    window = stationary_window(stationary)
     check(set(statuses) == set(ids) and node.claim_next_goal() is None
           and bridge.approve_retry(lookup) is None, 'Resumed without approval')
     retry = bridge.approve_retry(lookup, explicitly_approved=True)
