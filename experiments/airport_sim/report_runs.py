@@ -26,6 +26,9 @@ def full_step(short):
 def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
           orders=(*INITIAL_ORDERS, EXTRA_ORDER), limit=4):
     revision, _, costs = load_snapshot(snapshot)
+    cost_document = json.loads(snapshot.read_text())
+    require(cost_document["cost_revision"] == revision, "Cost snapshot changed during audit")
+    waypoints = cost_document["metadata"]["waypoints"]
     run = json.loads(summary.read_text())
     goals = run["goals"]
     require(run["mission_status"] == "completed" and revision == run["cost_revision"],
@@ -40,19 +43,25 @@ def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
         require(steps[:-1] == expected_steps, "Executed steps differ from expected route")
     ids = [g["uuid"] for g in goals]
     log = dispatch_log.read_text()
-    require(len(set(ids)) == len(goals) and Counter(ids) == Counter(re.findall(r"\[SEND\] ([0-9a-f]{32})", log)),
-            "Sent UUIDs differ from mission")
-    successes = re.findall(r"\[RESULT\] ([0-9a-f]{32}) → SUCCEEDED", log)
-    require(Counter(ids) == Counter(successes), "Missing D success")
+    sent = re.findall(r"\[SEND\] ([0-9a-f]{32}) → waypoint (\S+)", log)
+    require(len(set(ids)) == len(goals) and sent == [(g["uuid"], g["waypoint"]) for g in goals],
+            "D dispatch order, UUID or waypoint differs from mission")
+    successes = re.findall(r"\[(?:LATE-)?RESULT\] ([0-9a-f]{32}) → (\w+)", log)
+    require(successes == [(uid, "SUCCEEDED") for uid in ids], "D terminal results differ from mission")
     positions = {}
+    max_gap_ns = 0
     with trace.open() as stream:
         for row in csv.DictReader(stream):
             stamp = int(row["stamp_ns"])
             if positions:
-                require(0 < stamp - previous_stamp <= 250_000_000, "World trace gap")
+                gap_ns = stamp - previous_stamp
+                require(0 < gap_ns <= 250_000_000, "World trace gap")
+                max_gap_ns = max(max_gap_ns, gap_ns)
             previous_stamp = stamp
             positions[stamp] = (float(row["x_m"]), float(row["y_m"]))
     require(len(positions) == run["world_samples"], "World sample count mismatch")
+    max_gap_s = max_gap_ns / 1e9
+    require(math.isclose(run["max_sample_gap_s"], max_gap_s, abs_tol=1e-9), "World sample interval mismatch")
     stamps = list(positions)
     by_stamp = {stamp: index for index, stamp in enumerate(stamps)}
     previous, onboard = "HOME", set()
@@ -63,13 +72,26 @@ def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
     g = goals[first_delivery]
     require(injection["candidate_after_handoff"] == steps[first_delivery + 1:-1],
             "Executed suffix differs from the candidate pending at first delivery")
-    require(g["start_ns"] < injection["sim_stamp_ns"] < g["end_ns"]
-            and g["uuid"] == injection["uuid"] and injection["displacement_m"] >= 0.5,
-            "Order was not injected during first delivery")
+    stamp = injection["sim_stamp_ns"]
+    require(stamp in positions and g["start_ns"] in positions and g["start_ns"] < stamp < g["end_ns"]
+            and (injection["uuid"], injection["step"], injection["waypoint"]) ==
+                (g["uuid"], g["step"], g["waypoint"]), "Injection leg or timestamp differs from trace")
+    displacement = math.dist(positions[g["start_ns"]], positions[stamp])
+    require(displacement >= 0.50 and math.dist(injection["at_xy"], positions[stamp]) <= 1e-8
+            and math.isclose(displacement, injection["displacement_m"], abs_tol=1e-8),
+            "Order injection position or displacement differs from trace")
     for i, g in enumerate(goals):
         step = g["step"]
         require(g["plan_version_at_dispatch"] == (1 if i <= first_delivery else 2), "Version changed early")
-        require(g["nav2"] == "SUCCEEDED" and g["world_error_m"] <= 0.40, "Goal outside criteria")
+        require(g["start_ns"] in positions and g["end_ns"] in positions and g["end_ns"] >= g["start_ns"],
+                "Goal interval missing or out of order in trace")
+        endpoint = positions[g["end_ns"]]
+        target = waypoints[g["waypoint"]]
+        error = math.dist(endpoint, (target["x"], target["y"]))
+        require(g["nav2"] == "SUCCEEDED" and error <= 0.40
+                and math.dist(endpoint, g["world_xy"]) <= 1e-8
+                and math.isclose(error, g["world_error_m"], abs_tol=1e-8),
+                "Arrival position or error differs from Gazebo trace and cost snapshot")
         require(set(g["bags_at_departure"]) == onboard and previous == g["from"], "Leg start mismatch")
         if i:
             require(g["start_ns"] == goals[i-1]["end_ns"], "Non-contiguous trace")
@@ -101,7 +123,7 @@ def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
         require(math.isclose(run[key], value, abs_tol=1e-8), f"Total mismatch in {key}")
     require(peak == run["max_simultaneous_virtual_bags"], "Peak load mismatch")
     return {**values, "peak_bags": peak, "goals": len(goals), "accepted_handoffs": len(goals)-1,
-            "world_samples": len(stamps), "max_pose_gap_s": run["max_sample_gap_s"],
+            "world_samples": len(stamps), "max_pose_gap_s": max_gap_s,
             "home_error_m": goals[-1]["world_error_m"], "injected_on": injection["waypoint"],
             "visited": ["HOME"] + [g["waypoint"] for g in goals]}
 
