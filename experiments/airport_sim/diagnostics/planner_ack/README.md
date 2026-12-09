@@ -42,3 +42,16 @@ python3 experiments/airport_sim/plan_ack_trace.py "$run_dir/one-bag.launch.log" 
 - `request_write_ms`는 클라이언트의 송신 함수 호출 자체에 걸린 시간이다. 기존 83ms 발췌에는 이 함수의 반환 지점이 없어 빈 칸으로 남는다. `request_to_server_ms`는 요청 송신 호출 시작부터 서버가 요청을 읽기까지, `server_processing_ms`는 거기서 수락 응답 송신 호출 시작까지다. 실제 경로 계산 완료 시각은 포함하지 않는다.
 - `reply_write_ms`는 서버 측 응답 송신 호출에 소요된 시간이다. `reply_rc=0`이면 그 함수가 성공했다. `reply_to_client_ms`는 응답 송신 호출 시작부터 클라이언트가 읽기까지이며, `reply_write_ms`와 일부 겹칠 수 있다. `round_trip_ms`는 두 프로세스에서 기록한 호스트 단조 시계 기준 왕복이다.
 - 빈 칸은 해당 경계에서 기록을 확보하지 못했다는 뜻이다. 해당 회차의 Nav2 경고와 D 목표 로그를 함께 확인한다.
+
+### FollowPath 제어 요청의 송신자를 대조하는 방법
+
+같은 라이브러리로 실행할 때 `--trace-follow-acks "$probe_build/libplan_ack_probe.so"`를 선택하면 bt_navigator와 controller_server의 FollowPath 수락만 기록한다. 회차가 중단돼도 아래 명령으로 클라이언트가 실제로 보낸 목표와 수신 여부를 확인할 수 있다.
+
+```bash
+python3 experiments/airport_sim/plan_ack_trace.py "$run_dir/one-bag.launch.log" --follow
+python3 experiments/airport_sim/plan_ack_trace.py experiments/airport_sim/diagnostics/planner_ack/follow_shared_client_sample.txt --follow
+```
+
+2026-12-10 공항 SIM에서 S1 주행 중 별도 클라이언트가 같은 전역 계획 토픽의 459개 자세로 FollowPath를 요청했다. 제어기는 두 요청을 모두 받았다. [원본 발췌](follow_shared_client_sample.txt)에서 시퀀스 번호는 모두 1이다. BT가 보낸 목표는 `5f446763…` 한 건이고 왕복은 1.772ms였다. 별도 클라이언트가 수락받은 `2996403f…`는 서버 기록에만 있어 CSV에서 제외된다. 이 회차에서 D가 S1에 보낸 주행 목표 한 건은 ABORTED였다.
+
+또 다른 회차에서는 S1 주행 중 같은 bt_navigator가 하위 목표를 두 번 보냈고 각 UUID는 달랐다. 두 번째 응답을 250ms 지연시키자 제어기의 응답 송신 함수가 반환됐지만 BT의 응답 수신 기록이 없었고 상위 목표가 실패했다. 이 도구는 송신·수신 경계를 관측한다. 상위 미션 UUID를 하위 요청에 담지 않으므로 같은 프로세스가 처리하는 여러 미션의 소유 관계나 차체 정지는 별도로 확인해야 한다.

@@ -132,20 +132,26 @@ def test_ready_trial_stops_its_own_nav2_before_signaling_launch(
     assert events.index(("shutdown", shutdown_cmd)) < events.index(("signal", signals[0]))
 
 
-def test_requested_probe_is_scoped_to_nav2_and_must_record_a_handshake(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("option", "server", "action", "message"), [
+    ("--trace-planner-acks", "planner_server", "compute_path_to_pose", "planner handshake"),
+    ("--trace-follow-acks", "controller_server", "follow_path", "FollowPath handshake"),
+])
+def test_requested_probe_is_scoped_to_nav2_and_must_record_a_handshake(
+        tmp_path, monkeypatch, option, server, action, message):
     monkeypatch.setenv("ROS_DOMAIN_ID", "113")
     monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
     monkeypatch.setenv("GZ_PARTITION", "test_missing_probe")
     probe = tmp_path / "probe.so"
     probe.touch()
     monkeypatch.setattr(sys, "argv", ["run_case.py", "one-bag", str(tmp_path),
-                                     "--trace-planner-acks", str(probe)])
+                                     option, str(probe)])
     starts = []
     monkeypatch.setattr(run_case.subprocess, "Popen", lambda cmd, **kw: starts.append(cmd))
     monkeypatch.setattr(run_case.subprocess, "run", lambda *args, **kwargs: None)
     monkeypatch.setattr(run_case, "stop", lambda proc: None)
     monkeypatch.setattr(run_case, "save_trip_audit", lambda *args: pytest.fail("missing capture"))
-    with pytest.raises(RuntimeError, match="planner handshake"):
+    with pytest.raises(RuntimeError, match=message):
         run_case.main()
-    assert starts[0][starts[0].index("--launch-prefix-filter") + 1] == "^(bt_navigator|planner_server)$"
+    assert starts[0][starts[0].index("--launch-prefix-filter") + 1] == f"^(bt_navigator|{server})$"
+    assert f"MOVEIT_SIM_ACK_ACTION={action} " in starts[0][starts[0].index("--launch-prefix") + 1]
     assert all("--launch-prefix" not in cmd for cmd in starts[1:])

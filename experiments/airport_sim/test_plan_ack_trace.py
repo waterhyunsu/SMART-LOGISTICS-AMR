@@ -34,3 +34,20 @@ def test_ambiguous_request_and_missing_capture_are_not_assumed_complete():
     with pytest.raises(ValueError, match="Ambiguous"):
         summarize(["PLAN_ACK request_take server1 2 1000 0 same",
                    "PLAN_ACK request_take server2 2 1100 0 same"])
+
+
+def test_follow_trace_uses_its_own_events_and_excludes_foreign_client():
+    records = [
+        "PLAN_ACK request_send planner 1 10000 0 plan",
+        "FOLLOW_ACK request_take external 1 16000 0 other",
+        "FOLLOW_ACK request_send bt 1 11000 0 path",
+        "FOLLOW_ACK request_take controller 1 18000 0 path",
+        "FOLLOW_ACK reply_send controller 1 20000 0 -",
+        "FOLLOW_ACK reply_return controller 1 21000 0 -",
+    ]
+    row, = summarize(records, follow=True)
+    assert row["goal"] == "path"
+    assert row["request_to_server_ms"] == .007
+    assert row["reply_rc"] == 0
+    assert row["round_trip_ms"] is None
+    assert [item["goal"] for item in summarize(records)] == ["plan"]

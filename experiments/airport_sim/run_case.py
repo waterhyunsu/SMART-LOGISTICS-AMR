@@ -119,17 +119,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("policy", choices=("fifo", "optimized", "one-bag", "two-slots", "slot-stop"))
     parser.add_argument("results", type=Path)
-    parser.add_argument("--trace-planner-acks", type=Path, metavar="PROBE_SO",
-                        help="trace Nav2 planner goal handshakes with the optional SIM probe")
+    capture = parser.add_mutually_exclusive_group()
+    capture.add_argument("--trace-planner-acks", type=Path, metavar="PROBE_SO",
+                         help="trace Nav2 planner goal handshakes with the optional SIM probe")
+    capture.add_argument("--trace-follow-acks", type=Path, metavar="PROBE_SO",
+                         help="trace FollowPath goal handshakes from bt_navigator to controller_server")
     args = parser.parse_args()
     trace_args = []
-    if args.trace_planner_acks:
-        library = args.trace_planner_acks.resolve()
+    probe = args.trace_planner_acks or args.trace_follow_acks
+    follow = args.trace_follow_acks is not None
+    if probe:
+        library = probe.resolve()
         if not library.is_file() or any(c.isspace() or c == ":" for c in str(library)):
-            parser.error("Use a planner probe file with no whitespace or colon in its path")
+            parser.error("Use an action probe file with no whitespace or colon in its path")
         preload = os.pathsep.join(filter(None, (str(library), os.environ.get("LD_PRELOAD"))))
-        trace_args = ["--launch-prefix", f"env LD_PRELOAD={shlex.quote(preload)}",
-                      "--launch-prefix-filter", "^(bt_navigator|planner_server)$"]
+        action = "follow_path" if follow else "compute_path_to_pose"
+        server = "controller_server" if follow else "planner_server"
+        trace_args = ["--launch-prefix", f"env MOVEIT_SIM_ACK_ACTION={action} LD_PRELOAD={shlex.quote(preload)}",
+                      "--launch-prefix-filter", f"^(bt_navigator|{server})$"]
     try:
         require_airport_sim()
     except ValueError as exc:
@@ -203,13 +210,14 @@ def main():
     launch_log = root / (prefix + ".launch.log")
     if "process has died" in launch_log.read_text():
         raise RuntimeError(f"Check SIM process failure in {launch_log.name}")
-    if args.trace_planner_acks:
+    if probe:
         from plan_ack_trace import summarize
 
         with launch_log.open() as stream:
-            rows = summarize(stream)
+            rows = summarize(stream, follow=follow)
         if not any(row["reply_rc"] == 0 and row["round_trip_ms"] is not None for row in rows):
-            raise RuntimeError(f"No complete planner handshake recorded in {launch_log.name}")
+            kind = "FollowPath" if follow else "planner"
+            raise RuntimeError(f"No complete {kind} handshake recorded in {launch_log.name}")
     save_trip_audit(root, args.policy)
 
 

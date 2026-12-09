@@ -1,4 +1,4 @@
-"""Report ComputePathToPose acceptance timings for one instrumented airport launch."""
+"""Report ComputePathToPose or FollowPath acceptance timings for one instrumented airport launch."""
 import argparse
 import csv
 from pathlib import Path
@@ -11,12 +11,12 @@ def elapsed(start, end):
     return (end[0] - start[0]) / 1e6
 
 
-def summarize(lines):
+def summarize(lines, *, follow=False):
     sends = []
     servers = {}
     events = {}
     for line in lines:
-        _, marker, payload = line.partition("PLAN_ACK ")
+        _, marker, payload = line.partition("FOLLOW_ACK " if follow else "PLAN_ACK ")
         if not marker:
             continue
         event, gid, seq, stamp, rc, goal = payload.split()
@@ -55,11 +55,12 @@ def summarize(lines):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
+    parser.add_argument("--follow", action="store_true", help="read the FollowPath capture")
     args = parser.parse_args()
     with args.log.open() as stream:
-        rows = summarize(stream)
+        rows = summarize(stream, follow=args.follow)
     if not rows:
-        parser.exit(1, "No traced planner requests from bt_navigator in this launch log\n")
+        parser.exit(1, "No traced action requests from bt_navigator in this launch log\n")
     writer = csv.DictWriter(sys.stdout, fieldnames=rows[0])
     writer.writeheader()
     writer.writerows(rows)
