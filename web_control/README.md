@@ -13,6 +13,17 @@ E 가이드([E_WEB_DASHBOARD.md](../docs/TEAM_GUIDES/E_WEB_DASHBOARD.md)) 1·2�
 
 복구 대기 주문은 같은 미션의 복구가 끝난 뒤 기존 ID로 자동 재전송된다. 운행은 별도 승인이 필요하다. 잘못된 인계 응답도 결과 미확인으로 기록하고 같은 이벤트 ID로 확인한다.
 
+### 브라우저에서 주문 접수 응답 유실 재현
+
+[공항 SIM 실행 안내](../ros2_ws/src/mission_manager/WEB_SIM.md)에 따라 격리된 로컬 Gazebo에서 HOME 초기화 후 A·C·D와 E를 띄운다. A·E에는 빈 DB를 쓰고, A와 C의 적재 상한은 1개로 설정한다. 적외선 센서 없는 단일 주문 시나리오다. Playwright를 설치한 별도 Python 환경에서 저장소 루트 기준으로 실행한다.
+
+```bash
+python -m playwright install chromium
+python experiments/airport_sim/verify_browser_order.py --port 8000
+```
+
+실행기는 S4→G8 주문이 접수된 직후 브라우저 응답을 끊고 새로고침한 뒤 같은 요청을 다시 확인한다. A와 E에 각각 주문 1건이 기록되면 운행을 승인하고 S4에서 적재, G8에서 하역을 한 번씩 확인한다. 인계 2건이 수락되고 미션이 완료되면 통과한다. D 로그에서는 `[SEND]`의 지점이 S4, G8, HOME 순서이고 세 UUID 각각에 `[RESULT] ... SUCCEEDED`가 한 번씩 있는지 확인할 수 있다.
+
 ## SIM 연결 (A HTTP/JSON 게이트웨이, 공항 다중 주문)
 
 계약: [WEB_SIM.md](../ros2_ws/src/mission_manager/WEB_SIM.md) (PR #25 "A↔E 연결 계약"). 주문을 한 건씩 여러 번 등록할 수 있다. 첫 주문 출발 후에도 **작업 요청**으로 새 주문을 추가한다. 자세한 순서와 통과 기준은 위 문서의 공항 웹 다중 주문 재현 절을 따른다.
