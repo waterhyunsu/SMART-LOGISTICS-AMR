@@ -222,8 +222,12 @@ def test_fast_d_restart_holds_the_same_goal(tmp_path, monkeypatch):
             assert monotonic() < deadline, "A did not discover both D servers"
             sleep(0.02)
         stop_d()
-        assert adapter.dispatch_client.service_is_ready()
-        assert adapter.lookup_client.service_is_ready()
+        # Graph discovery can precede DDS matching. Resume A only once its
+        # clients can actually call the replacement, to exercise UNKNOWN.
+        deadline = monotonic() + 12
+        while not (adapter.dispatch_client.service_is_ready() and adapter.lookup_client.service_is_ready()):
+            assert monotonic() < deadline, "A clients did not match the replacement D"
+            sleep(0.02)
         until(executor, lambda: node.state.recovery_required, timeout=8)
         assert any('[lookup_goal]' in line and goal_id in line and '→ UNKNOWN' in line
                    for line in restarted_log.read_text().splitlines())
