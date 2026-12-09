@@ -114,5 +114,26 @@
     },
     "handoffs": 2,
     "home_error_m": 0.03297809612861709
+  },
+  "busy_follow_writer": {
+    "parent": "f39b85b725054c5cac2097a657ceec2e",
+    "parent_cancel_logged_while_locked": true,
+    "held_after_cancel_s": 2.5,
+    "sends_while_locked": 2,
+    "after_unlock": {
+      "parent": "f39b85b725054c5cac2097a657ceec2e",
+      "replacement": "30a42cc1a0904c9897ce8802c591c494",
+      "children": 1,
+      "stationary": {
+        "samples": 63,
+        "duration_s": 2.232,
+        "max_gap_s": 0.036,
+        "max_drift_m": 0.0,
+        "max_yaw_drift_rad": 0.0
+      },
+      "corroborated_stationary_s": 2.232
+    },
+    "handoffs": 2,
+    "home_error_m": 0.03505194961988738
   }
 }

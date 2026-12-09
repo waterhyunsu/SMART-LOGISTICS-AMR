@@ -25,6 +25,7 @@ def dispatcher(tmp_path):
     writer.get_publisher_count.return_value = 1
     disp.motion_status = [writer]
     disp.proofs = {}
+    disp.pending_seals = set()
     disp.consumed = set()
     disp.states = {}
     disp.records = {}
@@ -158,3 +159,39 @@ def test_release_needs_world_pose_from_one_airport_observer(dispatcher, frame, b
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 1_000_000_000)
         dispatcher._position(msg)
     assert evidence.confirmed(stamp, evidence.received or 0.) is expected
+
+
+def test_busy_follow_sender_does_not_delay_parent_cancel(dispatcher):
+    import fcntl
+    import threading
+
+    parent = "a" * 32
+    child = "b" * 32
+    tree = Path(dispatcher.behavior_tree_for(SimpleNamespace(nav_goal_id=parent)))
+    handle = Mock()
+    dispatcher.records[parent] = SimpleNamespace(state="ACTIVE", goal_handle=handle, terminal=None)
+    dispatcher.cancel_client = Mock()
+    dispatcher.cancel_client.service_is_ready.return_value = False
+    entered, release = threading.Event(), threading.Event()
+
+    def sender():
+        with (tree.parent / "lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            entered.set()
+            release.wait(timeout=2)
+            (tree.parent / child).touch()
+
+    worker = threading.Thread(target=sender)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        assert dispatcher.cancel(parent)
+        handle.cancel_goal_async.assert_called_once()
+        assert worker.is_alive(), "parent cancellation waited for the FollowPath writer"
+        assert (tree.parent / "closed").exists()
+        assert parent not in dispatcher.proofs
+    finally:
+        release.set()
+        worker.join(timeout=3)
+    dispatcher._cancel_children()
+    assert dispatcher.proofs[parent].children == {child}

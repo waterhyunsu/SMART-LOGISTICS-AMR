@@ -31,6 +31,7 @@ class OwnedStopDispatcher(Nav2Dispatcher):
         self.proofs = {}
         self.consumed = set()
         self.cancels = {}
+        self.pending_seals = set()
         self.cancel_client = self.node.create_client(CancelGoal, "/follow_path/_action/cancel_goal")
         # Airport Jazzy profile: these four behavior actions can also move the base.
         actions = ("follow_path", "spin", "backup", "drive_on_heading", "assisted_teleop")
@@ -84,14 +85,22 @@ class OwnedStopDispatcher(Nav2Dispatcher):
         directory = self.directory / gid
         try:
             with (directory / "lock").open() as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+                # Prevent the next sender immediately. A sender already inside
+                # the critical section must finish before its UUIDs can be read.
                 (directory / "closed").touch()
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.pending_seals.add(gid)
+                    return
                 children = {p.name for p in directory.iterdir()
                             if re.fullmatch("[0-9a-f]{32}", p.name)}
         except OSError as error:
+            self.pending_seals.discard(gid)
             # Still cancel the known parent; an unverifiable ledger cannot release the hold.
             self.log.error(f"Could not seal SIM FollowPath goals for {gid}: {error}")
             return
+        self.pending_seals.discard(gid)
         self.proofs[gid] = StopEvidence(children)
         self.proofs[gid].status(self.states)
 
@@ -128,6 +137,8 @@ class OwnedStopDispatcher(Nav2Dispatcher):
                     proof.samples.clear()
 
     def _cancel_children(self):
+        for gid in tuple(self.pending_seals):
+            self._seal(gid)
         if not self.cancel_client.service_is_ready():
             return
         for gid, proof in self.proofs.items():
