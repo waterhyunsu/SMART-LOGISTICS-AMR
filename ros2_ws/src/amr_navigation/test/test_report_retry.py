@@ -112,8 +112,8 @@ def test_result_request_send_error_keeps_accepted_goal_unknown(d_node):
     assert disp.has_pending() and 'result request unavailable' in detail
 
 
-@pytest.mark.parametrize('error', [0, 9000])
-def test_abort_report_retains_goal_and_blocks_new_dispatch(d_node, monkeypatch, error):
+@pytest.mark.parametrize(('terminal', 'error'), [('ABORTED', 0), ('ABORTED', 9000), ('CANCELED', 0)])
+def test_unconfirmed_stop_retains_goal_and_blocks_new_dispatch(d_node, monkeypatch, terminal, error):
     from action_msgs.msg import GoalStatus
     from nav2_msgs.action import NavigateToPose
 
@@ -125,10 +125,10 @@ def test_abort_report_retains_goal_and_blocks_new_dispatch(d_node, monkeypatch, 
     disp.on_event = report
     reply = Future()
     reply.set_result(NavigateToPose.Impl.GetResultService.Response(
-        status=GoalStatus.STATUS_ABORTED, result=NavigateToPose.Result(error_code=error)))
+        status=getattr(GoalStatus, 'STATUS_' + terminal), result=NavigateToPose.Result(error_code=error)))
     disp._on_result(gid, reply)
     observation, no_pending, detail = disp.inspect(gid)
-    report.assert_called_once_with(ticket, 'ABORTED', detail, error)
+    report.assert_called_once_with(ticket, terminal, detail, error)
     assert observation.name == 'UNKNOWN' and not no_pending
     monkeypatch.setattr(disp, 'nav2_ready', lambda: (True, 'ok'))
     assert not disp.ready_for(Mock(waypoint_id='HOME'))[0]

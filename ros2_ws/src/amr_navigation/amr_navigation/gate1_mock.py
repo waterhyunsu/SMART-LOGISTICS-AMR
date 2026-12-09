@@ -11,7 +11,8 @@
 
 복구 규칙:
   - 결과 조회 실패(RESULT_ERROR)·상태 불명은 몇 번 조회해도 UNKNOWN 유지
-  - NO_ACTIVE_GOAL 은 (1) 해당 UUID 가 종결 상태로 확인되고
+  - 상위 주행 CANCELED·ABORTED만 관측하면 하위 제어 상태가 불명이라 UNKNOWN 유지
+  - NO_ACTIVE_GOAL 은 (1) Nav2가 해당 UUID의 수락을 명시적으로 거절하고
                      (2) 다른 실행·지연 송신이 하나도 없을 때만 반환 (no_pending_dispatch=True)
 
 Nav2 준비 (Gate 2):
@@ -117,7 +118,7 @@ def load_waypoints(path, frame_id='map'):
 
 
 PENDING_STATES = ('SENT', 'ACTIVE', 'UNCERTAIN', 'RESULT_UNKNOWN')
-CONFIRMED_NOT_ACTIVE = ('CANCELED', 'REJECTED')
+UNCONFIRMED_STOP = ('CANCELED', 'ABORTED')
 
 
 def uuid_hex(msg_uuid):
@@ -280,8 +281,8 @@ class Nav2Dispatcher:
         return True, 'ok'
 
     def has_pending(self, exclude=None):
-        # NavigateToPose may abort while its delayed FollowPath still executes.
-        return any(r.state in PENDING_STATES or r.terminal == 'ABORTED'
+        # A delayed FollowPath may execute after its parent aborts or is canceled.
+        return any(r.state in PENDING_STATES or r.terminal in UNCONFIRMED_STOP
                    for k, r in self.records.items() if k != exclude)
 
     # ---------- sender ----------
@@ -370,7 +371,7 @@ class Nav2Dispatcher:
         elif status == GoalStatus.STATUS_ABORTED:
             self._terminal(gid, 'ABORTED', f'error_code={err}; controller stop unconfirmed', err)
         elif status == GoalStatus.STATUS_CANCELED:
-            self._terminal(gid, 'CANCELED', '', err)
+            self._terminal(gid, 'CANCELED', 'controller stop unconfirmed', err)
         else:
             self._result_unknown(gid, f'unexpected status {status}', err)
 
@@ -410,7 +411,7 @@ class Nav2Dispatcher:
             return NavigationObservation.NOT_ARRIVED, False, 'goal still executing'
         if rec.state == 'DONE' and rec.terminal == 'SUCCEEDED':
             return NavigationObservation.ARRIVED, not others, 'succeeded'
-        if rec.state == 'DONE' and rec.terminal in CONFIRMED_NOT_ACTIVE:
+        if rec.state == 'DONE' and rec.terminal == 'REJECTED':
             if others:
                 return (NavigationObservation.UNKNOWN, False,
                         f'{rec.terminal} but another dispatch is pending')
