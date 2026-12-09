@@ -113,3 +113,17 @@ def test_readable_inactive_map_is_reported_if_later_reads_time_out(monkeypatch):
     with pytest.raises(TimeoutError, match="map_server.*last observed: inactive"):
         verify_airport.active(node, ("map_server", "amcl"))
     node.create_client.assert_called_once_with(GetState, "/map_server/get_state")
+
+
+def test_unanswered_shutdown_reports_component_states_without_resending(monkeypatch):
+    node = Mock()
+    manager = Mock()
+    node.create_client.side_effect = [manager, Mock(), Mock()]
+    node.count_services.return_value = 1
+    monkeypatch.setattr(verify_airport, "result", Mock(side_effect=[
+        TimeoutError("ROS request timed out"), TimeoutError("ROS request timed out"),
+        GetState.Response(current_state=State(id=State.PRIMARY_STATE_FINALIZED, label="finalized")),
+    ]))
+    with pytest.raises(TimeoutError, match="collision_monitor=unconfirmed.*controller_server=finalized"):
+        verify_airport.shutdown_navigation(node, uuid4().hex)
+    manager.call_async.assert_called_once()

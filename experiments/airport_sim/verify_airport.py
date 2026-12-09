@@ -99,25 +99,50 @@ def active(node, names):
             node.destroy_client(client)
 
 
+def shutdown_component_state(node, component, discovery_timeout, reply_timeout):
+    service = f"/{component}/get_state"
+    reader = node.create_client(GetState, service)
+    try:
+        wait(node, reader.service_is_ready, discovery_timeout, f"Missing {component} state")
+        if node.count_services(service) != 1:
+            raise RuntimeError(f"Ambiguous {component} service in trial domain")
+        return result(node, reader.call_async(GetState.Request()),
+                      timeout=reply_timeout).current_state
+    finally:
+        node.destroy_client(reader)
+
+
 def shutdown_navigation(node, trial_id):
     name = shutdown_service(trial_id)
     client = node.create_client(ManageLifecycleNodes, name)
-    wait(node, client.service_is_ready, 10, f"Missing trial service {name}")
-    request = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.SHUTDOWN)
-    if not result(node, client.call_async(request), timeout=20).success:
-        raise RuntimeError(f"Nav2 shutdown failed at {name}")
-    for component in ("collision_monitor", "controller_server"):
-        service = f"/{component}/get_state"
-        reader = node.create_client(GetState, service)
+    components = ("collision_monitor", "controller_server")
+    try:
+        wait(node, client.service_is_ready, 10, f"Missing trial service {name}")
+        request = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.SHUTDOWN)
+        future = client.call_async(request)
         try:
-            wait(node, reader.service_is_ready, 5, f"Missing {component} state")
-            if node.count_services(service) != 1:
-                raise RuntimeError(f"Ambiguous {component} service in trial domain")
-            state = result(node, reader.call_async(GetState.Request()), timeout=3).current_state
-            if state.id != State.PRIMARY_STATE_FINALIZED:
-                raise RuntimeError(f"{component} did not finalize (state {state.id})")
-        finally:
-            node.destroy_client(reader)
+            response = result(node, future, timeout=20)
+        except TimeoutError as exc:
+            client.remove_pending_request(future)
+            # A lost reply cannot distinguish an unreceived command from a completed one.
+            observations = []
+            for component in components:
+                try:
+                    state = shutdown_component_state(node, component, 1, 2)
+                    observed = state.label or str(state.id)
+                except (TimeoutError, RuntimeError) as error:
+                    observed = f"unconfirmed ({error})"
+                observations.append(f"{component}={observed}")
+            raise TimeoutError(f"Shutdown acknowledgement missing at {name}; "
+                               + ", ".join(observations)) from exc
+        if not response.success:
+            raise RuntimeError(f"Nav2 shutdown failed at {name}")
+    finally:
+        node.destroy_client(client)
+    for component in components:
+        state = shutdown_component_state(node, component, 5, 3)
+        if state.id != State.PRIMARY_STATE_FINALIZED:
+            raise RuntimeError(f"{component} did not finalize (state {state.id})")
     print(f"Nav2 lifecycle shutdown confirmed at {name}; collision_monitor and controller_server FINALIZED",
           flush=True)
 
