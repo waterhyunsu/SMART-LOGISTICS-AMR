@@ -27,13 +27,13 @@ source /opt/ros/jazzy/setup.bash
 
 같은 Linux 환경에서 실행 중인 `run_case.py`가 ROS 도메인 또는 Gazebo 파티션을 이미 쓰고 있으면 다른 회차는 결과 폴더를 만들기 전에 종료한다. 각각 다른 값이면 병렬 실행이 가능하다. 이 검사는 이 실행기로 시작한 회차끼리 적용되므로, 수동으로 켜 둔 Nav2가 있다면 별도의 도메인을 선택한다.
 
-첫 목표 송신 직후 또는 주행 중에 `acknowledge goal request for compute_path_to_pose`가 뜨면 `*.launch.log`의 bt_navigator 경고와 `*.d.log`의 같은 회차 송신·종료를 함께 확인한다. 첫 FollowPath가 시작된 뒤에도 같은 주행 UUID의 다음 경로 계산 요청에서 이 경고가 발생할 수 있다. 공항 SIM의 기본 NavigateToPose 트리에서는 ComputePathToPose 액션의 수락 응답을 최대 100ms까지 기다린다. Jazzy의 이 포트는 해당 계획 액션의 취소 요청 응답에도 쓰인다. 경로 계산 완료 시간, FollowPath 제어기와 가방 이탈 후 재출발 승인은 각각 기존 설정을 따른다. Nav2 프로필에서 별도 BT XML을 명시하면 지정한 파일을 그대로 사용한다.
+첫 목표 송신 직후 또는 주행 중에 `acknowledge goal request for compute_path_to_pose`가 뜨면 `*.launch.log`의 bt_navigator 경고와 `*.d.log`의 같은 회차 송신·종료를 함께 확인한다. 첫 FollowPath가 시작된 뒤에도 같은 주행 UUID의 다음 경로 계산 요청에서 이 경고가 발생할 수 있다. 공항 SIM의 기본 NavigateToPose 트리에서는 ComputePathToPose와 FollowPath의 목표 수락 응답을 각각 최대 100ms 기다린다. Jazzy는 같은 포트를 해당 액션의 취소 요청 응답 대기에도 사용한다. 경로 계산·주행 완료 마감과 재출발 승인 규칙은 기존 설정을 따른다. G1·S2의 제어기 수락 경고와 S1의 통제 실험 결과는 [FollowPath 지연 및 실패 후 이동 관측](results/README.md#followpath-수락-지연과-실패-후-이동)에 있다. Nav2 프로필에서 별도 BT XML을 명시하면 지정한 파일을 그대로 사용한다.
 
 S1로 움직이기 시작한 뒤 발생한 경우에는 경고 문구만으로 서버와 클라이언트 중 지연된 쪽을 특정할 수 없다. Jazzy의 `BtActionNode`는 ROS 시각으로 계산한 남은 시간이 이미 소진되면 해당 tick에서 응답을 읽기 전에 실패할 수 있다. 기본 SIM 동작 그대로 두 프로세스의 수락 응답을 계측하는 방법과 실제 대조 결과는 [S1 경로 요청 진단](diagnostics/planner_ack/README.md)에 있다.
 
 시작 시 지도 서버, AMCL 순서로 lifecycle ACTIVE를 확인한다. 노드마다 제한 시간은 45초이며, 시간 초과 로그에 마지막으로 확인한 상태를 남긴다. 읽기 전용 GetState 응답이 10초 안에 오지 않으면 해당 요청을 제거하고 남은 시간 안에서 새로 조회한다. 시간이 소진되면 목표를 보내기 전에 종료한다. `failed to send response to /map_server/change_state`가 있으면 지도 읽기 로그와 상태 전환 응답을 함께 확인한다. Jazzy Fast DDS는 요청을 받은 뒤 응답 수신자와의 연결이 제한 시간 안에 확인되지 않으면 응답을 쓰기 전에 종료할 수 있다. 공항 SIM은 응답 유실을 재현한 map_server·waypoint_follower·velocity_smoother의 change_state 응답 writer에 500ms를 허용한다(기본 100ms). 별도 DDS 프로필을 사용하거나 다른 미들웨어를 선택한 경우에는 운영자 설정을 따른다. 지도 서버가 INACTIVE에 머물면 출발을 보류하며 상태 전환 명령을 다시 보내지 않는다.
 
-공항 실행기 `run_case.py`는 Nav2 준비 확인을 마친 회차마다 전용 종료 서비스를 사용한다. 미션 종료 또는 중단 시 Gazebo와 TF가 살아 있는 동안 Nav2의 lifecycle 종료 응답을 기다리고 충돌 감시 노드 하나가 FINALIZED 상태인지 조회한 뒤 launch를 종료한다. 관리 서비스가 응답해도 충돌 감시 노드 상태가 미확인이면 실패다. 응답은 결과 폴더의 `*.shutdown.log`에 남는다. 준비 확인 전에 중단된 회차는 자신이 시작한 프로세스만 정리한다. 정상 미션에서도 종료 서비스 실패나 launch의 프로세스 사망 기록이 있으면 회차는 실패다.
+공항 실행기 `run_case.py`는 Nav2 준비 확인을 마친 회차마다 전용 종료 서비스를 사용한다. 미션 종료 또는 중단 시 Gazebo·TF·D·C가 살아 있는 동안 Nav2의 lifecycle 종료 응답을 기다린다. 충돌 감시 노드와 주행 제어기에서 각각 유일한 상태 서비스를 조회해 둘 다 FINALIZED인지 확인한 뒤 프로세스를 정리한다. 미확인이면 회차를 실패 처리한다. 두 노드의 종료 응답으로 로봇의 물리적 정지를 판정할 수는 없다. 응답은 결과 폴더의 `*.shutdown.log`에 남는다. 준비 확인 전에 중단된 회차는 자신이 시작한 프로세스만 정리한다. 정상 미션에서도 종료 서비스 실패나 launch의 프로세스 사망 기록이 있으면 회차는 실패다.
 
 아래 준비는 새 터미널마다 저장소 루트에서 실행한다. 공항 실행기는 기본 도메인 0과 강의실 실차 도메인 3을 거절한다. 사용 중인 실차·다른 SIM의 도메인과 다른 번호를 선택한다. Jazzy에서는 LOCALHOST로 설정해도 ROS_STATIC_PEERS에 명시한 상대와 통신할 수 있다. 아래 명령은 이 터미널의 명시적 상대 목록을 비운다.
 

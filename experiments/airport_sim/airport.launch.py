@@ -44,14 +44,15 @@ def lifecycle_reply_profile(environment):
 
 
 def airport_pose_tree(directory):
-    # Extend only the path-planning action's acknowledgement window for this SIM.
+    # Limit the SIM acknowledgement override to the two path actions.
     trees = Path(get_package_share_directory("nav2_bt_navigator")) / "behavior_trees"
     source = trees / "navigate_to_pose_w_replanning_and_recovery.xml"
     tree = ET.parse(source)
-    plan_action = tree.find(".//ComputePathToPose")
-    if plan_action is None:
-        raise ValueError(f"No ComputePathToPose action in {source}")
-    plan_action.set("server_timeout", "100")  # milliseconds
+    for name in ("ComputePathToPose", "FollowPath"):
+        action = tree.find(f".//{name}")
+        if action is None:
+            raise ValueError(f"No {name} action in {source}")
+        action.set("server_timeout", "100")  # milliseconds
     destination = directory / "navigate_to_pose.xml"
     tree.write(destination, encoding="utf-8")
     return str(destination)

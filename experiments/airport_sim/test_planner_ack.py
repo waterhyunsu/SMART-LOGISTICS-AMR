@@ -1,4 +1,4 @@
-"""Only airport SIM path planning gets a larger action acknowledgement window."""
+"""Only the airport SIM planner and controller get a larger action acknowledgement window."""
 from pathlib import Path
 from runpy import run_path
 from unittest.mock import Mock
@@ -42,7 +42,7 @@ def stock_profile():
     return yaml.safe_load(params.read_text())
 
 
-def test_airport_launch_changes_only_the_planner_action_timeout(launch_profile, stock_profile):
+def test_airport_launch_changes_only_the_two_path_action_timeouts(launch_profile, stock_profile):
     stock_settings = stock_profile["bt_navigator"]["ros__parameters"]
     stock_settings.pop("default_nav_to_pose_bt_xml", None)
     settings = launch_profile(stock_profile)
@@ -50,9 +50,10 @@ def test_airport_launch_changes_only_the_planner_action_timeout(launch_profile, 
     assert settings == stock_settings
     stock_bt = Path(get_package_share_directory("nav2_bt_navigator")) / "behavior_trees"
     original = ET.parse(stock_bt / "navigate_to_pose_w_replanning_and_recovery.xml")
-    actions = list(tree.iter("ComputePathToPose"))
-    assert len(actions) == 1
-    assert actions[0].attrib.pop("server_timeout") == "100"
+    for action in ("ComputePathToPose", "FollowPath"):
+        nodes = list(tree.iter(action))
+        assert len(nodes) == 1
+        assert nodes[0].attrib.pop("server_timeout", None) == "100"
     assert ET.tostring(tree.getroot()) == ET.tostring(original.getroot())
 
 

@@ -106,15 +106,20 @@ def shutdown_navigation(node, trial_id):
     request = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.SHUTDOWN)
     if not result(node, client.call_async(request), timeout=20).success:
         raise RuntimeError(f"Nav2 shutdown failed at {name}")
-    monitor_name = "/collision_monitor/get_state"
-    monitor = node.create_client(GetState, monitor_name)
-    wait(node, monitor.service_is_ready, 5, "Missing collision_monitor state")
-    if node.count_services(monitor_name) != 1:
-        raise RuntimeError("Ambiguous collision_monitor service in trial domain")
-    state = result(node, monitor.call_async(GetState.Request()), timeout=3).current_state
-    if state.id != State.PRIMARY_STATE_FINALIZED:
-        raise RuntimeError(f"collision_monitor did not finalize (state {state.id})")
-    print(f"Nav2 lifecycle shutdown confirmed at {name}; collision_monitor FINALIZED", flush=True)
+    for component in ("collision_monitor", "controller_server"):
+        service = f"/{component}/get_state"
+        reader = node.create_client(GetState, service)
+        try:
+            wait(node, reader.service_is_ready, 5, f"Missing {component} state")
+            if node.count_services(service) != 1:
+                raise RuntimeError(f"Ambiguous {component} service in trial domain")
+            state = result(node, reader.call_async(GetState.Request()), timeout=3).current_state
+            if state.id != State.PRIMARY_STATE_FINALIZED:
+                raise RuntimeError(f"{component} did not finalize (state {state.id})")
+        finally:
+            node.destroy_client(reader)
+    print(f"Nav2 lifecycle shutdown confirmed at {name}; collision_monitor and controller_server FINALIZED",
+          flush=True)
 
 
 def initialize(node, home):

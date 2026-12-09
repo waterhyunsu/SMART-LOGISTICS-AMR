@@ -8,23 +8,27 @@ from nav2_msgs.srv import ManageLifecycleNodes
 import verify_airport
 
 
-@pytest.mark.parametrize("state_id", [State.PRIMARY_STATE_ACTIVE, State.PRIMARY_STATE_FINALIZED])
-def test_lifecycle_shutdown_checks_monitor_even_after_manager_success(monkeypatch, state_id):
+@pytest.mark.parametrize("active_node", ["collision_monitor", "controller_server", None])
+def test_lifecycle_shutdown_checks_both_nodes_after_manager_success(monkeypatch, active_node):
     trial = uuid4().hex
     node = Mock()
-    manager, monitor = Mock(), Mock()
-    node.create_client.side_effect = [manager, monitor]
+    manager = Mock()
+    node.create_client.side_effect = [manager, Mock(), Mock()]
     node.count_services.return_value = 1
+    names = ("collision_monitor", "controller_server")
+    replies = [GetState.Response(current_state=State(
+        id=State.PRIMARY_STATE_ACTIVE if name == active_node else State.PRIMARY_STATE_FINALIZED))
+        for name in names]
     monkeypatch.setattr(verify_airport, "result", Mock(side_effect=[
-        ManageLifecycleNodes.Response(success=True),
-        GetState.Response(current_state=State(id=state_id))]))
-    if state_id == State.PRIMARY_STATE_FINALIZED:
-        verify_airport.shutdown_navigation(node, trial)
-    else:
-        with pytest.raises(RuntimeError, match="collision_monitor"):
+        ManageLifecycleNodes.Response(success=True), *replies]))
+    if active_node:
+        with pytest.raises(RuntimeError, match=active_node):
             verify_airport.shutdown_navigation(node, trial)
-    assert node.create_client.call_args_list[0].args == (ManageLifecycleNodes, verify_airport.shutdown_service(trial))
-    assert node.create_client.call_args_list[1].args == (GetState, "/collision_monitor/get_state")
+    else:
+        verify_airport.shutdown_navigation(node, trial)
+        assert [call.args for call in node.create_client.call_args_list] == [
+            (ManageLifecycleNodes, verify_airport.shutdown_service(trial)),
+            *((GetState, f"/{name}/get_state") for name in names)]
     assert manager.call_async.call_args.args[0].command == ManageLifecycleNodes.Request.SHUTDOWN
 
 

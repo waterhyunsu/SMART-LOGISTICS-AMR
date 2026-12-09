@@ -127,7 +127,9 @@ def test_ready_trial_stops_its_own_nav2_before_signaling_launch(
     assert UUID(token).hex == token
     shutdown_cmd, = [cmd for event, cmd in events if event == "shutdown"]
     assert shutdown_cmd[-1] == token
-    assert events[-2:] == [("shutdown", shutdown_cmd), ("signal", launch)]
+    signals = [cmd for event, cmd in events if event == "signal"]
+    assert len(signals) == 3 and signals[-1] == launch
+    assert events.index(("shutdown", shutdown_cmd)) < events.index(("signal", signals[0]))
 
 
 def test_requested_probe_is_scoped_to_nav2_and_must_record_a_handshake(tmp_path, monkeypatch):

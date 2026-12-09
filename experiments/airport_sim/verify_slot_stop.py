@@ -82,10 +82,11 @@ def trial(node, snapshot, output):
         return goal
 
     def arrive(target):
-        wait(node, lambda: state.recovery_required or (
+        wait(node, lambda: state.recovery_required or statuses.get(ids[-1]) == GoalStatus.STATUS_ABORTED or (
             statuses.get(ids[-1]) == GoalStatus.STATUS_SUCCEEDED
             and (state.waiting or node.mission_status == 'completed')), 200, 'Arrival timeout')
-        check(not state.recovery_required, 'Unexpected recovery')
+        if state.recovery_required or statuses.get(ids[-1]) == GoalStatus.STATUS_ABORTED:
+            raise RuntimeError('Navigation failed or entered recovery at ' + target)
         settled = node.get_clock().now().nanoseconds + 250_000_000
         wait(node, lambda: poses[-1][0] >= settled, 5, 'Stale pose at arrival')
         pos = points[target]

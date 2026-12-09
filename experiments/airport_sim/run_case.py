@@ -147,17 +147,17 @@ def main():
             parser.error(str(exc))
         root.mkdir(parents=True, exist_ok=True)
 
-        def start(cmd, log):
-            stream = stack.enter_context((root / log).open("x"))
+        def start(owner, cmd, log):
+            stream = owner.enter_context((root / log).open("x"))
             proc = subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
-            stack.callback(stop, proc)
+            owner.callback(stop, proc)
             return proc
 
         with reserve_costs(snapshot):
             if snapshot.exists():
                 validate_cached_costs(snapshot)
             trial_id = uuid4().hex
-            start(["ros2", "launch", *trace_args, str(HERE / "airport.launch.py"),
+            start(stack, ["ros2", "launch", *trace_args, str(HERE / "airport.launch.py"),
                    f"trial_id:={trial_id}"], prefix + ".launch.log")
             with (root / (prefix + ".init.log")).open("x") as stream:
                 subprocess.run([*check, "init"], stdout=stream, stderr=subprocess.STDOUT, check=True)
@@ -175,6 +175,9 @@ def main():
                         if exc_type is None:
                             raise
 
+            # Stop this trial's Nav2 while its D and C processes are still alive.
+            # A controller goal can outlive a failed outer NavigateToPose goal.
+            services = stack.enter_context(ExitStack())
             stack.push(stop_navigation)
             if not snapshot.exists():
                 subprocess.run([*check, "costs", str(snapshot)], check=True)
@@ -185,12 +188,12 @@ def main():
                       "-p", f"cost_snapshot_path:={snapshot}"]
             if limit:
                 server.extend(("-p", f"max_payload_bags:={limit}"))
-        start(server, prefix + ".c.log")
+        start(services, server, prefix + ".c.log")
         d_cmd = ["-m", "amr_navigation.gate1_mock", "d"]
         if args.policy == "slot-stop":
             check = [sys.executable, "-u", str(HERE / "verify_slot_stop.py")]
             d_cmd = [check[-1], "d"]
-        start([sys.executable, *d_cmd, "--ros-args",
+        start(services, [sys.executable, *d_cmd, "--ros-args",
                "-p", "use_sim_time:=true", "-p", "wait_for_nav2_before_dispatch:=true",
                "-p", f"waypoints_file:={HERE / 'assets' / 'waypoints.yaml'}"], prefix + ".d.log")
         scenario = args.policy if limit else "multi"

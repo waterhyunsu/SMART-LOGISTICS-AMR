@@ -59,3 +59,39 @@ diff -u "$evidence/slot-stop.audit.json" "$evidence/replayed.json"
 ```
 
 이 회차의 가상 이탈 입력 직전 표본부터 정지 관측 시작까지 이동 거리는 0.1743m(2.016초), 이후 2.016초 동안 시작점 대비 최대 변위는 0.000m였다. 모의 작업자 승인 뒤 G8 하역과 HOME 복귀를 완료했고 HOME 오차는 0.0339m였다.
+
+## FollowPath 수락 지연과 실패 후 이동
+
+2026-12-09, Ubuntu 24.04 ARM64 UTM·Jazzy Nav2 1.3.14. G1·S2로 각각 주행하던 기존 실패에서는 경로 계획 수락 후 별도 액션인 FollowPath의 수락 경고가 나왔다. 당시 하위 액션 양 끝의 시각은 기록하지 않아 자연 지연의 위치는 미확인이다.
+
+공항 SIM에서 S1 주행 중 두 번째 FollowPath의 **서버 수락 응답 송신 직전**에만 지연을 주고 클라이언트 송신·서버 수신·서버 응답·클라이언트 수신을 기록했다. 20ms 설정에서 50ms 지연을 주면 서버가 응답을 썼지만 클라이언트 수신 없이 상위 주행이 실패했다. 공항 기본 트리의 FollowPath를 100ms로 조정한 뒤 같은 지연에서 왕복 50.83ms로 수락했고 가방 1개 상한으로 7목표·6인계·HOME 1회를 완료했다. 250ms 지연에서는 여전히 상위 목표 1회 송신 후 실패했다. 이 실패를 성공 집계에서 제외한다.
+
+[원본 발췌](follow_ack_inputs.zip)의 각 폴더에 두 번째 요청의 단조 시계(나노초), 프로세스 ID, 시퀀스 번호, 사건명을 보관했다. `new250`은 하위 목표 자동 취소가 없는 실행기, `release250`은 다른 제어 클라이언트가 없는 격리 시험에서 상태로 관측한 하위 UUID에 취소를 보낸 **실험용 대조**다. 후자는 배포 구성에 포함하지 않았다. 독립 클라이언트도 같은 상태 토픽에 목표를 남길 수 있다. 운영 환경에서 자동 취소하려면 상위 주행과 하위 UUID의 소유 관계부터 증명해야 한다.
+
+| 250ms 지연 후 측정 | 실패 로그 뒤 첫 표본부터 마지막 표본까지 최대 변위 | 표본 수 | 관측 길이(SIM 시각) | 마지막 2.088초의 최대 변위 |
+|---|---:|---:|---:|---:|
+| 기본 실행기 | 0.496m | 193 | 6.912초 | 0.163m |
+| 하위 UUID 지정 취소 대조 | 0.037m | 285 | 10.224초 | 0.000m |
+
+수치는 별도 관측기가 받은 Gazebo 월드 좌표로 계산했다. 최대 변위는 관측 구간의 첫 점에서 가장 먼 점까지의 직선거리다. 실패 시각은 Nav2 로그의 호스트 시각과 비교했고, 첫 표본은 각각 약 27ms 뒤에 받았다. 두 창의 길이가 달라 제동 성능의 개선율을 산출할 수 없다. 저장된 CSV로 재계산하려면 저장소 루트에서 다음을 실행한다.
+
+```bash
+python3 - <<'PY'
+import csv, io, math, re
+from decimal import Decimal
+from zipfile import ZipFile
+
+with ZipFile("experiments/airport_sim/results/follow_ack_inputs.zip") as z:
+    for name in ("new250", "release250"):
+        log = z.read(name + "/nav2.txt").decode()
+        stamp = re.search(r"\[([0-9.]+)\].*\[bt_navigator\]: Goal failed", log)[1]
+        failed_ns = int(Decimal(stamp) * 10**9)
+        rows = csv.DictReader(io.StringIO(z.read(name + "/motion.csv").decode()))
+        points = [(int(r["sim_ns"]), (float(r["x"]), float(r["y"])))
+                  for r in rows if int(r["wall_ns"]) >= failed_ns]
+        tail = [p for p in points if points[-1][0] - p[0] <= 2_100_000_000]
+        def drift(window):
+            return max(math.dist(point, window[0][1]) for _, point in window)
+        print(name, len(points), f"{drift(points):.3f} m", f"{drift(tail):.3f} m")
+PY
+```
