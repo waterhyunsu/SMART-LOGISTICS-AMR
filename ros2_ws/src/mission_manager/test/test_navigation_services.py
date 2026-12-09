@@ -208,7 +208,9 @@ def test_fast_d_restart_holds_the_same_goal(tmp_path, monkeypatch):
         restarted = tmp_path / 'restarted'
         restarted.mkdir()
         _, restarted_log = run_process(stack, restarted, namespace, 'd', d_args)
-        until(executor, lambda: 'dispatch_goal 서비스 공개' in restarted_log.read_text())
+        # D can advertise locally before A discovers its replacement servers.
+        until(executor, lambda: node.count_services('dispatch_goal') == 2
+              and node.count_services('lookup_goal') == 2)
         stop_d()
         assert adapter.dispatch_client.service_is_ready()
         assert adapter.lookup_client.service_is_ready()

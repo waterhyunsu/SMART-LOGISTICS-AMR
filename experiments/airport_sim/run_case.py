@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 from errno import EADDRINUSE
+import fcntl
 from hashlib import sha256
 import json
 import os
@@ -68,6 +69,51 @@ def reserve_trial():
         yield
 
 
+@contextmanager
+def reserve_costs(snapshot):
+    # Lock the directory: the cost file may not exist yet. Readers of a saved
+    # snapshot can share it; generating its recordings and table needs one writer.
+    fd = os.open(snapshot.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        mode = fcntl.LOCK_SH if snapshot.exists() else fcntl.LOCK_EX
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(f"Another trial is preparing the cost snapshot in {snapshot.parent}") from error
+        yield
+    finally:
+        os.close(fd)
+
+
+def validate_cached_costs(snapshot):
+    from ament_index_python.packages import get_package_share_directory
+    from verify_airport import ASSETS, digest
+    from route_optimizer.cost_snapshot import load_snapshot
+    import yaml
+
+    _, waypoint_ids, costs = load_snapshot(snapshot)
+    if len(costs) != len(waypoint_ids) ** 2:
+        raise ValueError("Airport cost snapshot contains unreachable directed pairs")
+    meta = json.loads(snapshot.read_text())["metadata"]
+    waypoints = yaml.safe_load((ASSETS / "waypoints.yaml").read_text())["waypoints"]
+    stock_params = Path(get_package_share_directory("nav2_bringup")) / "params" / "nav2_params.yaml"
+    params = yaml.safe_load(stock_params.read_text())
+    planner = params["planner_server"]["ros__parameters"]["GridBased"]
+    expected_planner = {"id": "GridBased", **{key: planner[key] for key in
+                        ("plugin", "use_astar", "tolerance", "allow_unknown")}}
+    if meta["planner"] != expected_planner:
+        raise ValueError("Cached airport planner settings differ from GridBased")
+    expected_costmap = {"params_sha256": digest(stock_params),
+                        **params["global_costmap"]["global_costmap"]["ros__parameters"]}
+    if meta["global_costmap"] != expected_costmap:
+        raise ValueError("Cached airport costmap differs from the Nav2 profile")
+    assets = {"yaml_sha256": "airport.yaml", "pgm_sha256": "airport.pgm",
+              "world_xacro_sha256": "airport.sdf.xacro"}
+    if (meta["waypoints"] != waypoints
+            or any(meta["map"][key] != digest(ASSETS / name) for key, name in assets.items())):
+        raise ValueError("Costs do not match the airport map, waypoints or Nav2 profile")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("policy", choices=("fifo", "optimized", "one-bag", "two-slots", "slot-stop"))
@@ -96,40 +142,30 @@ def main():
             stack.callback(stop, proc)
             return proc
 
-        trial_id = uuid4().hex
-        start(["ros2", "launch", str(HERE / "airport.launch.py"), f"trial_id:={trial_id}"], prefix + ".launch.log")
-        with (root / (prefix + ".init.log")).open("x") as stream:
-            subprocess.run([*check, "init"], stdout=stream, stderr=subprocess.STDOUT, check=True)
+        with reserve_costs(snapshot):
+            if snapshot.exists():
+                validate_cached_costs(snapshot)
+            trial_id = uuid4().hex
+            start(["ros2", "launch", str(HERE / "airport.launch.py"), f"trial_id:={trial_id}"], prefix + ".launch.log")
+            with (root / (prefix + ".init.log")).open("x") as stream:
+                subprocess.run([*check, "init"], stdout=stream, stderr=subprocess.STDOUT, check=True)
 
-        shutdown_cmd = [*check, "shutdown", trial_id]
+            shutdown_cmd = [*check, "shutdown", trial_id]
 
-        def stop_navigation(exc_type, _exc, _tb):
-            # Keep Gazebo and TF alive until the navigation manager finishes teardown.
-            with (root / (prefix + ".shutdown.log")).open("x") as stream:
-                try:
-                    subprocess.run(shutdown_cmd, stdout=stream, stderr=subprocess.STDOUT,
-                                   timeout=45, check=True)
-                except (subprocess.SubprocessError, OSError) as error:
-                    print(error, file=stream)
-                    if exc_type is None:
-                        raise
+            def stop_navigation(exc_type, _exc, _tb):
+                # Keep Gazebo and TF alive until the navigation manager finishes teardown.
+                with (root / (prefix + ".shutdown.log")).open("x") as stream:
+                    try:
+                        subprocess.run(shutdown_cmd, stdout=stream, stderr=subprocess.STDOUT,
+                                       timeout=45, check=True)
+                    except (subprocess.SubprocessError, OSError) as error:
+                        print(error, file=stream)
+                        if exc_type is None:
+                            raise
 
-        stack.push(stop_navigation)
-        if not snapshot.exists():
-            subprocess.run([*check, "costs", str(snapshot)], check=True)
-        else:
-            from ament_index_python.packages import get_package_share_directory
-            from verify_airport import ASSETS, digest
-            import yaml
-            meta = json.loads(snapshot.read_text())["metadata"]
-            waypoints = yaml.safe_load((ASSETS / "waypoints.yaml").read_text())["waypoints"]
-            stock_params = Path(get_package_share_directory("nav2_bringup")) / "params" / "nav2_params.yaml"
-            assets = {"yaml_sha256": "airport.yaml", "pgm_sha256": "airport.pgm",
-                      "world_xacro_sha256": "airport.sdf.xacro"}
-            if (meta["waypoints"] != waypoints
-                    or meta["global_costmap"]["params_sha256"] != digest(stock_params)
-                    or any(meta["map"][key] != digest(ASSETS / name) for key, name in assets.items())):
-                raise ValueError("Costs do not match the airport map, waypoints or Nav2 profile")
+            stack.push(stop_navigation)
+            if not snapshot.exists():
+                subprocess.run([*check, "costs", str(snapshot)], check=True)
         if args.policy == "fifo":
             server = [sys.executable, str(HERE / "fifo_reference.py"), str(snapshot)]
         else:
@@ -158,7 +194,7 @@ def main():
 def save_trip_audit(root, policy):
     from report_runs import audit_current_trial
 
-    evidence = audit_current_trial(root, policy)
+    evidence = audit_current_trial(root, policy, require_bag_loss_trace=True)
     with (root / f"{policy}.audit.json").open("x") as stream:
         json.dump(evidence, stream, indent=2)
         stream.write("\n")

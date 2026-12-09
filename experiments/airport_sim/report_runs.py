@@ -202,8 +202,53 @@ def stationary_window(points):
                 max_drift_m=max(offsets))
 
 
-def audit_bag_loss(root):
+def world_samples(path):
+    with path.open() as stream:
+        return [(int(row["stamp_ns"]), (float(row["x_m"]), float(row["y_m"])))
+                for row in csv.DictReader(stream)]
+
+
+def bag_loss_motion(root, evidence, stationary, trace):
+    require(trace.is_file(), "Missing bag loss trajectory")
+    snapshot = root / "cost_snapshot.json"
+    revision, _, _ = load_snapshot(snapshot)
+    require(evidence.get("cost_revision") == revision, "Bag loss cost revision mismatch")
+    waypoints = json.loads(snapshot.read_text())["metadata"]["waypoints"]
+    samples = world_samples(trace)
+    require(samples and all(math.isfinite(coord) for _, xy in samples for coord in xy),
+            "Invalid bag loss trajectory coordinates")
+    require(all(0 < b[0] - a[0] <= 250_000_000 for a, b in zip(samples, samples[1:])),
+            "Bag loss trajectory gap or timestamps out of order")
+
+    arrivals = evidence.get("arrival_stamps_ns", {})
+    require(isinstance(arrivals, dict) and set(arrivals) == {"S4", "G8", "HOME"},
+            "Missing arrival timestamps")
+    loss = evidence.get("loss_stamp_ns")
+    positions = dict(samples)
+    require(all(type(s) is int and s in positions for s in (*arrivals.values(), loss)),
+            "Missing bag loss or arrival sample")
+    begin, end = stationary[0][0], stationary[-1][0]
+    require(samples[0][0] == arrivals["S4"] < loss and begin - loss >= 2_000_000_000
+            and end < arrivals["G8"] < arrivals["HOME"] == samples[-1][0],
+            "Bag loss and arrival timestamps out of sequence")
+    require([point for point in samples if begin <= point[0] <= end] == stationary,
+            "Stationary samples differ from full trajectory")
+    for target, stamp in arrivals.items():
+        wp = waypoints[target]
+        error = math.dist(positions[stamp], (wp["x"], wp["y"]))
+        require(error <= .40 and math.isclose(error, evidence["world_errors_m"][target], abs_tol=1e-8),
+                f"Bag loss arrival differs from world trajectory at {target}")
+    approach = [xy for stamp, xy in samples if loss <= stamp <= begin]
+    return {"arrival_check": "world_trajectory", "loss_to_window_start_s": (begin - loss) / 1e9,
+            "loss_to_window_start_m": sum(math.dist(a, b) for a, b in zip(approach, approach[1:]))}
+
+
+def audit_bag_loss(root, require_trace):
     evidence = json.loads((root / "slot-stop.json").read_text())
+    errors = evidence.get("world_errors_m")
+    require(isinstance(errors, dict) and set(errors) == {"S4", "G8", "HOME"}
+            and all(type(value) in (int, float) and 0 <= value <= .40 for value in errors.values()),
+            "Missing or invalid bag loss arrival error")
     ids = evidence["ids"]
     require(len(ids) == len(set(ids)) == 4 and evidence["canceled"] == ids[1]
             and evidence["home"] == "home" and evidence["handoffs"] == 2, "Incomplete bag loss recovery")
@@ -217,17 +262,20 @@ def audit_bag_loss(root):
             "Missing or out-of-order D cancellation, retry or terminal result")
     trace = root / "slot-stop.stationary.csv"
     require(trace.is_file(), "Missing stationary odometry CSV")
-    with trace.open() as stream:
-        points = [(int(row["stamp_ns"]), (float(row["x_m"]), float(row["y_m"]))) for row in csv.DictReader(stream)]
+    points = world_samples(trace)
     window = stationary_window(points)
     require(window == evidence["stationary_window"] and window["max_drift_m"] == evidence["max_drift_m"],
             "Stationary window summary differs from Gazebo odometry")
-    return evidence
+    trace = root / "slot-stop.trajectory.csv"
+    markers = ("arrival_stamps_ns", "loss_stamp_ns", "cost_revision")
+    if require_trace or trace.exists() or any(key in evidence for key in markers):
+        return {**evidence, **bag_loss_motion(root, evidence, points, trace)}
+    return {**evidence, "arrival_check": "summary_only"}
 
 
-def audit_current_trial(root, policy):
+def audit_current_trial(root, policy, *, require_bag_loss_trace=False):
     if policy == "slot-stop":
-        return audit_bag_loss(root)
+        return audit_bag_loss(root, require_bag_loss_trace)
     snapshot = root / "cost_snapshot.json"
     if policy in ("fifo", "optimized"):
         return audit_multi_trial(root, policy, comparison(snapshot), require_handoff_versions=True)

@@ -148,12 +148,17 @@ def test_single_policy_replay_requires_current_evidence(files, monkeypatch, caps
 
 @pytest.mark.parametrize("change", ["none", "lost_result", "wrong_result", "early_retry", "refused_cancel",
                                     "wrong_canceled_id", "duplicate_uuid", "false_drift", "missing_samples",
-                                    "stale_summary", "intermediate_motion"])
+                                    "stale_summary", "intermediate_motion", "invalid_home_error", "missing_arrival"])
 def test_bag_loss_audit_requires_cancel_completion_before_retry(tmp_path, change):
     from report_runs import audit_current_trial
 
     ids = [f"{n:032x}" for n in range(4)]
     evidence = {"ids": ids.copy(), "canceled": ids[1], "home": "home", "handoffs": 2}
+    evidence["world_errors_m"] = {"S4": .1, "G8": .1, "HOME": .03}
+    if change == "invalid_home_error":
+        evidence["world_errors_m"]["HOME"] = 9.0
+    if change == "missing_arrival":
+        del evidence["world_errors_m"]["G8"]
     events = []
     for i, waypoint in enumerate(("S4", "G8", "G8", "HOME")):
         events.append(f"[SEND] {ids[i]} → waypoint {waypoint} (0, 0, 0)")
@@ -188,7 +193,9 @@ def test_bag_loss_audit_requires_cancel_completion_before_retry(tmp_path, change
     (tmp_path / "slot-stop.json").write_text(json.dumps(evidence))
     (tmp_path / "slot-stop.d.log").write_text("\n".join(events))
     if change == "none":
-        assert audit_current_trial(tmp_path, "slot-stop") == evidence
+        assert audit_current_trial(tmp_path, "slot-stop") == {**evidence, "arrival_check": "summary_only"}
+        with pytest.raises(ValueError):
+            audit_current_trial(tmp_path, "slot-stop", require_bag_loss_trace=True)
     else:
         with pytest.raises(ValueError):
             audit_current_trial(tmp_path, "slot-stop")
@@ -214,3 +221,47 @@ def test_first_leg_cannot_omit_motion_after_leaving_home(files):
     summary.write_text(json.dumps(doc))
     with pytest.raises(ValueError, match="HOME"):
         audit(*files)
+
+
+@pytest.mark.parametrize("change", [
+    "none", "wrong_home_error", "later_loss", "missing_pose", "other_window", "other_revision",
+])
+def test_bag_loss_motion_replays_the_observed_trip(files, tmp_path, change):
+    from report_runs import bag_loss_motion
+
+    _, _, snapshot, _ = files
+    document = json.loads(snapshot.read_text())
+    waypoints = document["metadata"]["waypoints"]
+    samples = [(i * 100_000_000, (6.4, -.1)) for i in range(61)]
+    # Motion following loss at index 5 ends before the stationary window at 25.
+    for i in range(6, 50):
+        samples[i] = (samples[i][0], (6.5, -.1))
+    for i, name in [(0, "S4"), (50, "G8"), (60, "HOME")]:
+        wp = waypoints[name]
+        samples[i] = (samples[i][0], (wp["x"], wp["y"]))
+    stationary = samples[25:46]
+    summary = dict(arrival_stamps_ns={n: samples[i][0] for i, n in [(0, "S4"), (50, "G8"), (60, "HOME")]},
+                   loss_stamp_ns=samples[5][0], cost_revision=document["cost_revision"],
+                   world_errors_m={"S4": 0., "G8": 0., "HOME": 0.})
+    if change == "wrong_home_error":
+        summary["world_errors_m"]["HOME"] = .01
+    elif change == "later_loss":
+        summary["loss_stamp_ns"] = samples[30][0]
+    elif change == "missing_pose":
+        del samples[8:11]
+    elif change == "other_window":
+        stationary[1] = (stationary[1][0], (6.51, -.1))
+    elif change == "other_revision":
+        summary["cost_revision"] = "other"
+    trace = tmp_path / "slot-stop.trajectory.csv"
+    with trace.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("stamp_ns", "x_m", "y_m"))
+        writer.writerows((stamp, *xy) for stamp, xy in samples)
+    if change == "none":
+        result = bag_loss_motion(tmp_path, summary, stationary, trace)
+        assert result["loss_to_window_start_m"] == pytest.approx(.1)
+        assert result["loss_to_window_start_s"] == 2
+    else:
+        with pytest.raises(ValueError):
+            bag_loss_motion(tmp_path, summary, stationary, trace)

@@ -70,7 +70,7 @@ def trial(node, snapshot, output):
     check(not statuses and math.dist(poses[-1][1], (0, 0)) <= .25, 'Not a fresh SIM')
     revision, _, _ = load_snapshot(snapshot)
     points = json.loads(snapshot.read_text())['metadata']['waypoints']
-    errors = {}
+    errors, arrival_stamps = {}, {}
     node.register_jobs(steps(1, 'S4', 'G8'), 'HOME', revision)
     wait(node, lambda: state.active_version == 1, 20, 'Missing initial plan')
 
@@ -89,6 +89,7 @@ def trial(node, snapshot, output):
         settled = node.get_clock().now().nanoseconds + 250_000_000
         wait(node, lambda: poses[-1][0] >= settled, 5, 'Stale pose at arrival')
         pos = points[target]
+        arrival_stamps[target] = poses[-1][0]
         errors[target] = math.dist(poses[-1][1], (pos['x'], pos['y']))
         check(errors[target] <= .40, f'World position mismatch at {target}')
 
@@ -138,7 +139,13 @@ def trial(node, snapshot, output):
     arrive('HOME')
     check(len(set(ids)) == 4 and set(statuses) == set(ids) and node.mission_status == 'completed'
           and not any(state.slot_jobs) and len(state.completed) == 2, 'Incomplete mission')
-    output.write_text(json.dumps(dict(ids=ids, canceled=ids[1], max_drift_m=window["max_drift_m"],
+    with output.with_suffix(".trajectory.csv").open("x", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("stamp_ns", "x_m", "y_m"))
+        writer.writerows((stamp, x, y) for stamp, (x, y) in poses
+                         if arrival_stamps["S4"] <= stamp <= arrival_stamps["HOME"])
+    output.write_text(json.dumps(dict(cost_revision=revision, arrival_stamps_ns=arrival_stamps,
+                                      loss_stamp_ns=loss[0], ids=ids, canceled=ids[1], max_drift_m=window["max_drift_m"],
                                       stationary_window=window,
                                       world_errors_m=errors, handoffs=2, home=state.home_status), indent=2) + '\n')
 
