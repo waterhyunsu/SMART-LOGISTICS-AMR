@@ -6,6 +6,15 @@ from playwright.sync_api import expect, sync_playwright
 
 def verify(page, port):
     url = f'http://127.0.0.1:{port}'
+    # A fresh dashboard may load just as E restarts. It must recover without a reload.
+    page.route('**/api/config', lambda route: route.fulfill(status=503), times=1)
+    streams = []
+
+    def forward_stream(socket):
+        streams.append(socket)
+        socket.connect_to_server()
+
+    page.route_web_socket('**/ws', forward_stream)
     page.goto(url)
     page.wait_for_function(
         "S.snap?.run_mode === 'SIM' && S.snap.a_connected && "
@@ -39,7 +48,12 @@ def verify(page, port):
     assert len(snapshot['job_requests']) == len(snapshot['a_state']['jobs']) == 1
     assert snapshot['job_requests'][0]['job_id'] == snapshot['a_state']['jobs'][0]['job_id']
 
-    page.locator('#run-btn').click()
+    run = page.locator('#run-btn')
+    expect(run).to_be_enabled()
+    streams[-1].close()
+    expect(run).to_be_disabled()
+    expect(run).to_be_enabled(timeout=15000)
+    run.click()
     for waypoint, kind, label in [('S4', 'PICKUP', '적재 확인'), ('G8', 'DROPOFF', '하역 확인')]:
         confirm = page.locator('[data-handoff]').filter(has_text=label)
         confirm.wait_for(timeout=240000)

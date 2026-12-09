@@ -14,7 +14,7 @@ const KO = {
 const badge = (s) => `<span class="st st-${esc(s)}">${esc(KO[s] || s)}</span>`;
 const hms = (iso) => (iso ? new Date(iso).toLocaleTimeString('ko-KR', { hour12: false }) : '');
 
-let S = { config: null, wps: {}, snap: null, lastA: null, lastAt: null };   // lastA: A가 마지막으로 응답한 상태
+let S = { config: null, wps: {}, snap: null, live: false, lastA: null, lastAt: null };   // lastA: A가 마지막으로 응답한 상태
 
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
@@ -31,25 +31,43 @@ function msg(text, ok, keepFault) {
 function connect() {
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
   ws.onopen = () => { $('#ws-badge').className = 'badge on'; $('#ws-badge').textContent = '웹 실시간'; };
-  ws.onclose = () => { $('#ws-badge').className = 'badge off'; $('#ws-badge').textContent = '웹 연결 끊김'; setTimeout(connect, 2000); };
-  ws.onmessage = (e) => { S.snap = JSON.parse(e.data); render(); };
+  ws.onclose = () => {
+    S.live = false;
+    $('#ws-badge').className = 'badge off';
+    $('#ws-badge').textContent = '웹 연결 끊김';
+    render();
+    setTimeout(connect, 2000);
+  };
+  ws.onmessage = (e) => {
+    S.snap = JSON.parse(e.data);
+    S.live = true;
+    if (S.snap.a_connected) {
+      S.lastA = S.snap.a_state;
+      S.lastAt = new Date();
+    }
+    render();
+  };
 }
 
 function render() {
   const s = S.snap; if (!s) return;
-  // A가 응답하지 않으면 마지막으로 받은 상태를 흐리게 보여 준다 (화면이 갑자기 비지 않게)
-  if (s.a_connected) { S.lastA = s.a_state || {}; S.lastAt = new Date(); }
-  const stale = !s.a_connected && !!S.lastA;
-  const a = s.a_connected ? (s.a_state || {}) : (S.lastA || {});
-  $('#a-badge').className = `badge ${s.a_connected ? 'on' : 'off'}`;
-  $('#a-badge').textContent = s.a_connected ? `A 연결됨${a.source ? ` (${a.source})` : ''}` : 'A 응답 없음';
+  const current = S.live && s.a_connected;
+  const stale = !current && !!S.lastA;
+  const a = current ? s.a_state : (S.lastA || {});
+  $('#a-badge').className = `badge ${current ? 'on' : 'off'}`;
+  const disconnectedLabel = S.live ? 'A 응답 없음' : 'A 연결 미확인';
+  $('#a-badge').textContent = current ? `A 연결됨${a.source ? ` (${a.source})` : ''}` : disconnectedLabel;
   $('#where').textContent = `${location.host}${a.mission_id ? ` · 미션 ${String(a.mission_id).slice(0, 8)}` : ''}`;
   $('#grid').classList.toggle('stale', stale);
   const sb = $('#stale-banner');
-  sb.hidden = s.a_connected;
-  sb.textContent = stale
-    ? `A(Mission Manager)가 응답하지 않습니다. 아래는 ${S.lastAt.toLocaleTimeString('ko-KR', { hour12: false })}에 마지막으로 받은 상태입니다. 실제 진행과 다를 수 있습니다.`
-    : 'A(Mission Manager)가 응답하지 않습니다. A 게이트웨이가 켜져 있는지 확인하세요.';
+  sb.hidden = current;
+  if (!S.live) {
+    sb.textContent = '웹 연결이 끊겼습니다. 다시 연결될 때까지 마지막 수신 상태를 표시합니다.';
+  } else {
+    sb.textContent = stale
+      ? `A(Mission Manager)가 응답하지 않습니다. 아래는 ${S.lastAt.toLocaleTimeString('ko-KR', { hour12: false })}에 마지막으로 받은 상태입니다. 실제 진행과 다를 수 있습니다.`
+      : 'A(Mission Manager)가 응답하지 않습니다. A 게이트웨이가 켜져 있는지 확인하세요.';
+  }
   renderRecovery(a);
   const rb = $('#recovery-toggle'); if (rb) { rb.classList.toggle('armed', !!a.recovery_required); rb.textContent = a.recovery_required ? 'A 복구 완료 처리' : 'A 재시작(복구 대기)'; }
   renderMission(a, s.handoffs, stale);
@@ -96,7 +114,7 @@ function renderMission(a, handoffs, stale) {
         : a.run_authorized ? badge('run_on') : badge('run_off')}</dd>
       <dt>현재 목표</dt><dd>${esc(a.current_goal ? (a.current_goal.step_id || 'HOME 복귀') : '-')}</dd>
     </dl>` : '<span class="muted">미션 없음</span>';
-  const canRun = (a.steps || []).length > 0 && !a.run_authorized
+  const canRun = S.live && S.snap.a_connected && (a.steps || []).length > 0 && !a.run_authorized
     && !a.recovery_required && a.mission_status !== 'completed';
   $('#run-btn').disabled = !canRun;
   $('#run-btn').textContent = a.run_authorized ? '미션 실행 중' : '미션 실행 요청';
@@ -118,7 +136,7 @@ function renderMission(a, handoffs, stale) {
       <p><b>${esc(step.waypoint_id)}</b> 도착 · <b>${esc(step.step_id)}</b> ${badge('waiting_confirmation')}</p>
       ${(() => { const r = jobRoute(step.job_id); return r ? `<p class="small">주문 구간: <b>${esc(r.pickup)}</b> 수거 → <b>${esc(r.dropoff)}</b> 전달 (지금: ${step.kind === 'PICKUP' ? '수거 지점 적재' : '전달 지점 하역'})</p>` : ''; })()}
       <p class="small">${what} <b>${action}</b>을 눌러주세요. A가 수락해야 다음 목표로 출발합니다.</p>
-      ${stale ? `<p class="small err">A 응답 없음: 눌러 두면 요청을 기록해 두었다가, A가 다시 응답할 때 같은 요청으로 자동 재전송합니다. A가 이미 다음 단계로 넘어갔다면 거부됩니다.</p>` : ''}
+      ${S.live && stale ? `<p class="small err">A 응답 없음: 눌러 두면 요청을 기록해 두었다가, A가 다시 응답할 때 같은 요청으로 자동 재전송합니다. A가 이미 다음 단계로 넘어갔다면 거부됩니다.</p>` : ''}
       ${open
         ? `<p class="small err">${last.status === 'RECOVERY_PENDING'
               ? `A가 복구 확인 중이라 요청 ${esc(last.event_id)} 을(를) 아직 처리하지 않았습니다. 복구가 끝나면 같은 요청으로 다시 보냅니다.`
@@ -477,7 +495,18 @@ $('#recovery-toggle').onclick = async () => {
 };
 
 (async () => {
-  S.config = await api('/api/config');
+  while (!S.config) {
+    try {
+      const config = await api('/api/config', { signal: AbortSignal.timeout(5000) });
+      if (!Array.isArray(config.waypoints) || !Array.isArray(config.pickups) || !Array.isArray(config.dropoffs)) {
+        throw new Error('지점 설정을 읽을 수 없습니다');
+      }
+      S.config = config;
+    } catch {
+      $('#ws-badge').textContent = '웹 설정 다시 연결 중';
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+  }
   S.config.waypoints.forEach((w) => { S.wps[w.id] = w; });
   $('#mode-badge').textContent = S.config.run_mode; $('#mode-badge').className = 'badge mode';
   $('#mock-tools').hidden = S.config.run_mode !== 'MOCK';
