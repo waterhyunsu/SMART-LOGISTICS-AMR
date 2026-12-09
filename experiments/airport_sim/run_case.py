@@ -105,6 +105,9 @@ def main():
         with (root / (args.policy + ".log")).open("x") as stream:
             subprocess.run([*check, "mission", scenario, str(snapshot), str(result_path)],
                            stdout=stream, stderr=subprocess.STDOUT, check=True)
+    launch_log = root / (prefix + ".launch.log")
+    if "process has died" in launch_log.read_text():
+        raise RuntimeError(f"Check SIM process failure in {launch_log.name}")
     if args.policy == "slot-stop":
         import re
         evidence = json.loads(result_path.read_text())
@@ -113,8 +116,6 @@ def main():
                 != list(zip(evidence["ids"], ["S4", "G8", "G8", "HOME"]))
                 or re.findall(r"\[CANCEL\] (\w+)", log) != [evidence["ids"][1]]):
             raise RuntimeError("Unexpected D sends or cancellations")
-        if "process has died" in (root / "slot-stop.launch.log").read_text():
-            raise RuntimeError("Check SIM process failure in slot-stop.launch.log")
         print("PASS", evidence)
         return
     if limit:

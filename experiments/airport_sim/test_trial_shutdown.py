@@ -7,6 +7,8 @@ import subprocess
 import sys
 import time
 
+import pytest
+
 import run_case
 
 
@@ -67,3 +69,20 @@ def test_terminating_runner_reaps_owned_launch_and_verifier(tmp_path):
                         os.kill(pid, signal.SIGKILL)
                 except (FileNotFoundError, ProcessLookupError):
                     pass
+
+
+def test_fifo_fails_if_nav2_dies_after_the_mission(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROS_DOMAIN_ID", "113")
+    monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
+    monkeypatch.setenv("GZ_PARTITION", "test_launch_failure")
+    monkeypatch.setattr(sys, "argv", ["run_case.py", "fifo", str(tmp_path)])
+
+    def start(cmd, *, stdout, **kwargs):
+        if cmd[:2] == ["ros2", "launch"]:
+            stdout.write("[ERROR] [collision_monitor]: process has died [exit code -11]\n")
+
+    monkeypatch.setattr(run_case.subprocess, "Popen", start)
+    monkeypatch.setattr(run_case.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(run_case, "stop", lambda process: None)
+    with pytest.raises(RuntimeError, match="fifo.launch.log"):
+        run_case.main()
