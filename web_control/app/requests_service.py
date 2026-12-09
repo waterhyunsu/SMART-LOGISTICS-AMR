@@ -146,25 +146,27 @@ class RequestService:
     # ------------------------------------------------------------------ 인계 요청
     async def request_handoff(self, mission_id: str, step_id: str) -> dict:
         """작업자가 '인계 완료'를 누름 → 새 event_id 발급."""
-        existing = self.db.one(
-            "SELECT * FROM handoff_events WHERE mission_id=? AND step_id=? "
-            "AND status IN ('PENDING_SEND','UNCONFIRMED','RECOVERY_PENDING','ACCEPTED') "
-            "ORDER BY created_at DESC LIMIT 1",
-            (mission_id, step_id),
+        blocking_event = (
+            "SELECT event_id, status FROM handoff_events WHERE mission_id=? AND step_id=? "
+            "AND status IN ('PENDING_SEND','UNCONFIRMED','RECOVERY_PENDING','ACCEPTED')"
         )
-        if existing:
+        eid = f"evt-{uuid.uuid4().hex[:12]}"
+        t = now()
+        # SQLite serializes the check and insert in one write, even across E processes.
+        inserted = self.db.execute(
+            "INSERT INTO handoff_events(event_id, mission_id, step_id, status, created_at, updated_at) "
+            f"SELECT ?, ?, ?, 'PENDING_SEND', ?, ? WHERE NOT EXISTS ({blocking_event})",
+            (eid, mission_id, step_id, t, t, mission_id, step_id),
+        )
+        if not inserted:
+            existing = self.db.one(blocking_event + " LIMIT 1", (mission_id, step_id))
+            if existing is None:
+                raise RequestRejected(f"{step_id} 인계 기록이 갱신되었습니다. 최근 결과를 확인하세요")
             if existing["status"] == "ACCEPTED":
                 raise RequestRejected(f"{step_id} 인계는 이미 A가 수락했습니다 ({existing['event_id']})")
             raise RequestRejected(
                 f"{step_id} 인계 요청({existing['event_id']})의 결과를 아직 모릅니다. 새로 누르지 말고 재전송하세요"
             )
-        eid = f"evt-{uuid.uuid4().hex[:12]}"
-        t = now()
-        self.db.execute(
-            "INSERT INTO handoff_events(event_id, mission_id, step_id, status, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?)",
-            (eid, mission_id, step_id, "PENDING_SEND", t, t),
-        )
         return await self._send_handoff(eid)
 
     async def retry_handoff(self, event_id: str) -> dict:

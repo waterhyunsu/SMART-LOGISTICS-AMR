@@ -5,6 +5,8 @@
 2. 같은 DB로 MOCK 서버를 재시작해도 새 미션·단계 ID가 이전 기록과 겹치지 않아, 새 인계가 409로 막히지 않는다.
 """
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
@@ -12,7 +14,7 @@ from app.db import Database
 from app.main import load_waypoints
 from app.mission_client import MissionTimeout
 from app.mock_mission import MockMissionManager
-from app.requests_service import RequestService
+from app.requests_service import RequestRejected, RequestService
 
 from conftest import waiting_step
 
@@ -148,3 +150,38 @@ def test_restart_in_same_second_with_same_uuid_prefix_is_not_blocked(make_client
     assert mid1 != mid2
     assert a2.run_id == a2_run_id_source.hex.upper() and len(a2.run_id) == 32   # 전체 UUID 사용
     assert a1.run_id[:2] == a2.run_id[:2] == "AB"                              # 앞 두 자리는 실제로 겹침
+
+
+def test_two_e_writers_cannot_issue_two_events_for_one_handoff(db_path):
+    writers = Barrier(2)
+    sent = []
+
+    class SynchronizedDatabase(Database):
+        def execute(self, sql, params=()):
+            if sql.startswith('INSERT INTO handoff_events'):
+                writers.wait(timeout=5)
+            return super().execute(sql, params)
+
+    class Client:
+        async def handoff(self, event_id, mission_id, step_id):
+            sent.append(event_id)
+            return 'accepted'
+
+    def confirm(db):
+        try:
+            row = asyncio.run(RequestService(db, Client()).request_handoff('mission', 'drop'))
+        except RequestRejected:
+            return 'blocked'
+        return row['status']
+
+    first = SynchronizedDatabase(db_path)
+    second = SynchronizedDatabase(db_path)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(confirm, (first, second)))
+        assert sorted(results) == ['ACCEPTED', 'blocked']
+        rows = first.all('SELECT event_id, attempts FROM handoff_events')
+        assert len(sent) == 1 and rows == [{'event_id': sent[0], 'attempts': 1}]
+    finally:
+        first.close()
+        second.close()
