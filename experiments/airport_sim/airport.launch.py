@@ -1,7 +1,7 @@
 """Launch the airport world with Jazzy's packaged TurtleBot3 and Nav2."""
 
-import os
 from pathlib import Path
+from runpy import run_path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
 
@@ -29,10 +29,8 @@ ASSETS = Path(__file__).resolve().parent / "assets"
 
 
 def setup(context):
-    if not os.environ.get("ROS_DOMAIN_ID", "").isdigit() or (
-            os.environ.get("ROS_AUTOMATIC_DISCOVERY_RANGE") != "LOCALHOST"
-            or not os.environ.get("GZ_PARTITION")):
-        raise RuntimeError("Set a dedicated SIM ROS_DOMAIN_ID, LOCALHOST discovery and GZ_PARTITION")
+    # ros2 launch loads this file by path without adding its directory to sys.path.
+    run_path(str(ASSETS.parent / "sim_environment.py"))["require_airport_sim"]()
 
     nav2 = Path(get_package_share_directory("nav2_bringup"))
     tb3 = Path(get_package_share_directory("nav2_minimal_tb3_sim"))

@@ -25,7 +25,7 @@ source /opt/ros/jazzy/setup.bash
 (cd ros2_ws && rosdep check --from-paths src --ignore-src && colcon build --symlink-install)
 ```
 
-아래 준비는 새 터미널마다 저장소 루트에서 실행한다. 사용 중인 실차·다른 SIM의 도메인과 다른 번호를 선택한다.
+아래 준비는 새 터미널마다 저장소 루트에서 실행한다. 공항 실행기는 기본 도메인 0과 강의실 실차 도메인 3을 거절한다. 사용 중인 실차·다른 SIM의 도메인과 다른 번호를 선택한다.
 
 ```bash
 source /opt/ros/jazzy/setup.bash

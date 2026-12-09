@@ -1,7 +1,6 @@
 """Airport SIM only. Inject a missing bag during G8 navigation and audit recovery."""
 import json
 import math
-import os
 from pathlib import Path
 import sys
 
@@ -18,6 +17,7 @@ from rclpy.qos import qos_profile_action_status_default
 from rclpy.time import Time
 from route_optimizer.cost_snapshot import load_snapshot
 from unique_identifier_msgs.msg import UUID
+from sim_environment import require_airport_sim
 from verify_airport import steps, wait
 
 CANCEL = '/airport_sim/stop_bag_goal'
@@ -137,9 +137,7 @@ def trial(node, snapshot, output):
 
 
 if __name__ == '__main__':
-    check(os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') == 'LOCALHOST'
-          and os.environ.get('GZ_PARTITION') and os.environ.get('ROS_DOMAIN_ID') not in (None, '3'),
-          'Dedicated local SIM only')
+    require_airport_sim()
     d_mode = sys.argv[1] == 'd'
     rclpy.init(args=sys.argv[2:] if d_mode else [])
     node = DNavigationNode() if d_mode else MissionManager(parameter_overrides=[

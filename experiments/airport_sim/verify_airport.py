@@ -4,7 +4,6 @@ import argparse
 import csv
 import json
 import math
-import os
 from hashlib import sha256
 from itertools import permutations
 from pathlib import Path
@@ -31,6 +30,9 @@ from route_optimizer.cost_snapshot import build_snapshot, load_snapshot
 from route_optimizer.planner import segment_cost
 from sensor_msgs.msg import LaserScan
 from tf2_ros import Buffer, TransformListener
+
+from sim_environment import require_airport_sim
+
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 STARTUP_TIMEOUT = 45
@@ -397,9 +399,10 @@ def main():
     mission.add_argument("result", type=Path)
     mission.add_argument("--goal-timeout", type=float, default=240)
     args = parser.parse_args()
-    if not os.environ.get("ROS_DOMAIN_ID", "").isdigit() or (
-            os.environ.get("ROS_AUTOMATIC_DISCOVERY_RANGE") != "LOCALHOST"):
-        parser.error("Use a dedicated SIM ROS_DOMAIN_ID and LOCALHOST discovery")
+    try:
+        require_airport_sim()
+    except ValueError as exc:
+        parser.error(str(exc))
     waypoints = yaml.safe_load((ASSETS / "waypoints.yaml").read_text())["waypoints"]
     rclpy.init(args=[])
     try:

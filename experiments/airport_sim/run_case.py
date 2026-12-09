@@ -9,6 +9,9 @@ import signal
 import subprocess
 import sys
 
+from sim_environment import require_airport_sim
+
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -33,12 +36,10 @@ def main():
     parser.add_argument("policy", choices=("fifo", "optimized", "one-bag", "two-slots", "slot-stop"))
     parser.add_argument("results", type=Path)
     args = parser.parse_args()
-    if (not os.getenv("GZ_PARTITION")
-            or os.getenv("ROS_AUTOMATIC_DISCOVERY_RANGE") != "LOCALHOST"
-            or not os.getenv("ROS_DOMAIN_ID", "").isdigit()):
-        parser.error("Choose an isolated ROS domain and Gazebo partition with LOCALHOST discovery.")
-    if args.policy == "slot-stop" and int(os.environ["ROS_DOMAIN_ID"]) in (0, 3):
-        parser.error("Use a dedicated slot-stop SIM domain")
+    try:
+        require_airport_sim()
+    except ValueError as exc:
+        parser.error(str(exc))
     root = args.results.resolve()
     root.mkdir(parents=True, exist_ok=True)
     prefix = "opt" if args.policy == "optimized" else args.policy

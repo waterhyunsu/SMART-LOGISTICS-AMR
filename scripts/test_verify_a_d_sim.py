@@ -129,7 +129,7 @@ class ConfigureTests(unittest.TestCase):
 
     def test_rejects_nonfinite_pose_invalid_domain_and_missing_map(self):
         for patch in ({'initial_pose': [0, 0, float('nan')]},
-                      {'ros_domain_id': 0}, {'map_yaml': 'missing.yaml'},
+                      {'ros_domain_id': 0}, {'ros_domain_id': 3}, {'map_yaml': 'missing.yaml'},
                       {'initial_pose': list(POSE)}):
             with self.subTest(patch=patch), self.assertRaises(ValueError):
                 original = self.config

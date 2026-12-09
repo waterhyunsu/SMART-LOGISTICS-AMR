@@ -82,6 +82,8 @@ def load_config(path):
     domain = settings['ros_domain_id']
     if type(domain) is not int or not 1 <= domain <= 101:
         raise ValueError('ros_domain_id must be an integer from 1 to 101')
+    if domain == 3:
+        raise ValueError('ros_domain_id 3 is reserved for the classroom robot')
     map_yaml = (path.parent / Path(settings['map_yaml']).expanduser()).resolve()
     if not map_yaml.is_file():
         raise ValueError(f'map YAML not found: {map_yaml}')
