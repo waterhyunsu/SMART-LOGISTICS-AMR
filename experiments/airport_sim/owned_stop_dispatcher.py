@@ -1,10 +1,9 @@
-"""Airport SIM dispatcher with sender-side FollowPath ownership and Gazebo stop evidence."""
+"""Airport SIM dispatcher with sender-side motion goal ownership and Gazebo stop evidence."""
 import fcntl
 import json
 from functools import partial
 import os
 from pathlib import Path
-import re
 import time
 from xml.etree import ElementTree as ET
 
@@ -16,6 +15,7 @@ from rclpy.qos import qos_profile_action_status_default
 from rclpy.time import Time
 from unique_identifier_msgs.msg import UUID
 
+from motion_ownership import reserved_motion, split_motion_key
 from report_runs import planar_pose
 from stop_evidence import StopEvidence
 
@@ -33,7 +33,10 @@ class OwnedStopDispatcher(Nav2Dispatcher):
         self.consumed = set()
         self.cancels = {}
         self.pending_seals = set()
-        self.cancel_client = self.node.create_client(CancelGoal, "/follow_path/_action/cancel_goal")
+        self.cancel_clients = {
+            action: self.node.create_client(CancelGoal, f"/{action}/_action/cancel_goal")
+            for action in ("follow_path", "spin", "backup")
+        }
         # Airport Jazzy profile: these four behavior actions can also move the base.
         actions = ("follow_path", "spin", "backup", "drive_on_heading", "assisted_teleop")
         self.motion_status = [
@@ -55,6 +58,10 @@ class OwnedStopDispatcher(Nav2Dispatcher):
             raise ValueError("Owned stop requires a single FollowPath node")
         follows[0].tag = "MoveitOwnedFollow"
         follows[0].set("parent_uuid", ticket.nav_goal_id)
+        for tag in ("Spin", "BackUp"):
+            for behavior in tree.iter(tag):
+                behavior.tag = "MoveitOwned" + tag
+                behavior.set("parent_uuid", ticket.nav_goal_id)
         directory.mkdir()
         (directory / "lock").touch(exist_ok=False)
         destination = directory / "tree.xml"
@@ -94,8 +101,7 @@ class OwnedStopDispatcher(Nav2Dispatcher):
                 except BlockingIOError:
                     self.pending_seals.add(gid)
                     return
-                children = {p.name for p in directory.iterdir()
-                            if re.fullmatch("[0-9a-f]{32}", p.name)}
+                children = reserved_motion(directory)
         except OSError as error:
             self.pending_seals.discard(gid)
             # Still cancel the known parent; an unverifiable ledger cannot release the hold.
@@ -117,8 +123,8 @@ class OwnedStopDispatcher(Nav2Dispatcher):
         super()._terminal(gid, terminal, detail, err)
 
     def _status(self, action, message):
-        # UUIDs on another action server must never become our FollowPath cancel targets.
-        prefix = "" if action == "follow_path" else action + "/"
+        # Scope UUIDs by action so cancellation always goes to the original server.
+        prefix = "" if action == "follow_path" else action + "."
         updates = {prefix + bytes(s.goal_info.goal_id.uuid).hex(): s.status
                    for s in message.status_list}
         self.states.update(updates)
@@ -147,17 +153,20 @@ class OwnedStopDispatcher(Nav2Dispatcher):
             if child in targets and now < deadline:
                 continue
             if future is not None and not future.done():
-                self.cancel_client.remove_pending_request(future)
+                action, _ = split_motion_key(child)
+                self.cancel_clients[action].remove_pending_request(future)
             del self.cancels[child]
-        if not self.cancel_client.service_is_ready():
-            return
         # Only the action status can retire a stop request. If the child is
         # still ACCEPTED/EXECUTING, retry the same UUID at most once per second.
         for child in targets - self.cancels.keys():
+            action, uuid = split_motion_key(child)
+            client = self.cancel_clients[action]
+            if not client.service_is_ready():
+                continue
             request = CancelGoal.Request()
-            request.goal_info.goal_id = UUID(uuid=list(bytes.fromhex(child)))
+            request.goal_info.goal_id = UUID(uuid=list(bytes.fromhex(uuid)))
             try:
-                future = self.cancel_client.call_async(request)
+                future = client.call_async(request)
             except RuntimeError as error:
                 self.log.warn(f"SIM controller cancel pending for {child}: {error}")
                 future = None

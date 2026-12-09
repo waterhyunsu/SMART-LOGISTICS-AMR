@@ -268,6 +268,8 @@ def bag_loss_motion(root, evidence, stationary, trace):
 
 
 def audit_owned_stop(root, evidence, trajectory):
+    from motion_ownership import MOTION_KEY, reserved_motion, split_motion_key
+
     parent, replacement = evidence["ids"][1:3]
     ledger = root / "follow-ownership"
     directory = ledger / parent
@@ -276,9 +278,9 @@ def audit_owned_stop(root, evidence, trajectory):
     require(record["replacement"] == replacement and set(record["parents"]) == {parent},
             "Stop release belongs to another attempt")
     proof = record["parents"][parent]
-    reserved = {p.name for p in directory.iterdir() if re.fullmatch("[0-9a-f]{32}", p.name)}
+    reserved = reserved_motion(directory)
     launch = (root / "slot-stop.launch.log").read_text()
-    issued = re.findall(rf"MOVEIT_BT_SEND {parent} ([0-9a-f]{{32}})\b", launch)
+    issued = re.findall(rf"MOVEIT_BT_SEND {parent} ({MOTION_KEY})\b", launch)
     require(reserved and set(issued) == reserved == set(proof["children"])
             and len(issued) == len(reserved), "Controller goal ownership differs from sender")
     checked = record["checked_steady"]
@@ -296,7 +298,7 @@ def audit_owned_stop(root, evidence, trajectory):
                 last_change_sim_ns = max(last_change_sim_ns, int(row["observed_sim_ns"]))
     require(seen.get(("navigate_to_pose", parent)) == 5 and replacement_seen is not None and
             checked < replacement_seen, "Parent cancellation and replacement do not bracket release")
-    require(all(seen.get(("follow_path", child)) == state for child, state in proof["children"].items())
+    require(all(seen.get(split_motion_key(child)) == state for child, state in proof["children"].items())
             and all(state in (4, 5, 6) for state in seen.values()),
             "Controller terminal state not corroborated by observer")
     points = [(stamp, tuple(pose)) for stamp, pose in proof["positions"]]

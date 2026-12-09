@@ -9,13 +9,30 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include <behaviortree_cpp/bt_factory.h>
+#include <nav2_behavior_tree/plugins/action/back_up_action.hpp>
 #include <nav2_behavior_tree/plugins/action/follow_path_action.hpp>
+#include <nav2_behavior_tree/plugins/action/spin_action.hpp>
 
 namespace
 {
-using Follow = nav2_msgs::action::FollowPath;
+struct FollowBinding {
+  using Action = nav2_msgs::action::FollowPath;
+  using Node = nav2_behavior_tree::FollowPathAction;
+  static constexpr const char * name = "follow_path";
+};
+struct SpinBinding {
+  using Action = nav2_msgs::action::Spin;
+  using Node = nav2_behavior_tree::SpinAction;
+  static constexpr const char * name = "spin";
+};
+struct BackupBinding {
+  using Action = nav2_msgs::action::BackUp;
+  using Node = nav2_behavior_tree::BackUpAction;
+  static constexpr const char * name = "backup";
+};
 struct ClosedParent {};
 
 class ParentLock
@@ -41,9 +58,12 @@ private:
   int fd_;
 };
 
-class TrackedClient : public rclcpp_action::Client<Follow>
+template<typename Binding>
+class TrackedClient : public rclcpp_action::Client<typename Binding::Action>
 {
 public:
+  using Client = rclcpp_action::Client<typename Binding::Action>;
+  using ResponseCallback = typename Client::ResponseCallback;
   using Client::Client;
   std::string parent;
 
@@ -62,7 +82,7 @@ protected:
       throw ClosedParent{};
     }
 
-    using Request = Follow::Impl::SendGoalService::Request;
+    using Request = typename Binding::Action::Impl::SendGoalService::Request;
     const auto request = std::static_pointer_cast<Request>(opaque);
     constexpr char digits[] = "0123456789abcdef";
     std::string child;
@@ -71,9 +91,12 @@ protected:
       child += digits[byte & 15];
     }
 
+    if constexpr (!std::is_same_v<Binding, FollowBinding>) {
+      child = std::string(Binding::name) + "." + child;
+    }
     const int fd = open((directory / child).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) {
-      throw std::runtime_error("Could not reserve FollowPath UUID");
+      throw std::runtime_error("Could not reserve SIM motion UUID");
     }
     close(fd);
     Client::send_goal_request(opaque, callback);
@@ -81,36 +104,41 @@ protected:
   }
 };
 
-class OwnedFollow : public nav2_behavior_tree::FollowPathAction
+template<typename Binding>
+class OwnedMotion : public Binding::Node
 {
 public:
-  OwnedFollow(const std::string & tag, const BT::NodeConfiguration & config)
-  : FollowPathAction(tag, "follow_path", config)
+  using Base = typename Binding::Node;
+  OwnedMotion(const std::string & tag, const BT::NodeConfiguration & config)
+  : Base(tag, Binding::name, config)
   {
-    const auto parent = getInput<std::string>("parent_uuid").value();
+    const auto parent = this->template getInput<std::string>("parent_uuid").value();
     if (parent.size() != 32 || parent.find_first_not_of("0123456789abcdef") != std::string::npos) {
       throw std::runtime_error("Invalid SIM parent goal UUID");
     }
-    auto client = std::make_shared<TrackedClient>(
-      node_->get_node_base_interface(), node_->get_node_graph_interface(),
-      node_->get_node_logging_interface(), action_name_, rcl_action_client_get_default_options());
-    client->parent = parent;
-    if (!client->wait_for_action_server(wait_for_service_timeout_)) {
-      throw std::runtime_error("FollowPath unavailable");
+    if (this->action_name_ != Binding::name) {
+      throw std::runtime_error("Owned SIM motion requires the configured airport action name");
     }
-    node_->get_node_waitables_interface()->add_waitable(client, callback_group_);
-    action_client_ = client;
+    auto client = std::make_shared<TrackedClient<Binding>>(
+      this->node_->get_node_base_interface(), this->node_->get_node_graph_interface(),
+      this->node_->get_node_logging_interface(), this->action_name_, rcl_action_client_get_default_options());
+    client->parent = parent;
+    if (!client->wait_for_action_server(this->wait_for_service_timeout_)) {
+      throw std::runtime_error("SIM motion server unavailable");
+    }
+    this->node_->get_node_waitables_interface()->add_waitable(client, this->callback_group_);
+    this->action_client_ = client;
   }
 
-  ~OwnedFollow() override
+  ~OwnedMotion() override
   {
-    node_->get_node_waitables_interface()->remove_waitable(action_client_, callback_group_);
+    this->node_->get_node_waitables_interface()->remove_waitable(this->action_client_, this->callback_group_);
   }
 
   BT::NodeStatus tick() override
   {
     try {
-      return FollowPathAction::tick();
+      return Base::tick();
     } catch (const ClosedParent &) {
       return BT::NodeStatus::FAILURE;
     }
@@ -118,7 +146,7 @@ public:
 
   static BT::PortsList providedPorts()
   {
-    auto ports = FollowPathAction::providedPorts();
+    auto ports = Base::providedPorts();
     ports.insert(BT::InputPort<std::string>("parent_uuid"));
     return ports;
   }
@@ -127,5 +155,7 @@ public:
 
 BT_REGISTER_NODES(factory)
 {
-  factory.registerNodeType<OwnedFollow>("MoveitOwnedFollow");
+  factory.registerNodeType<OwnedMotion<FollowBinding>>("MoveitOwnedFollow");
+  factory.registerNodeType<OwnedMotion<SpinBinding>>("MoveitOwnedSpin");
+  factory.registerNodeType<OwnedMotion<BackupBinding>>("MoveitOwnedBackUp");
 }

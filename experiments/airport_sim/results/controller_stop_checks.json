@@ -166,5 +166,208 @@
         "sends": 1
       }
     }
+  },
+  "delayed_behavior_ack": {
+    "untracked_spin": {
+      "parent": "6cfe64f3e843408dad9a186efe20e754",
+      "upper_terminal": 6,
+      "history": [
+        {
+          "dt": 0.0,
+          "release": false,
+          "spin_status": [],
+          "yaw": 0.10997289489526302
+        },
+        {
+          "dt": 2.052,
+          "release": true,
+          "spin_status": [],
+          "yaw": 0.10997288968028926
+        },
+        {
+          "dt": 3.888,
+          "release": false,
+          "spin_status": [
+            2
+          ],
+          "yaw": 0.10997288968028926
+        },
+        {
+          "dt": 4.968,
+          "release": false,
+          "spin_status": [
+            6
+          ],
+          "yaw": 0.8907492609946722
+        }
+      ],
+      "sends": 1,
+      "simulated_ack_delay_ms": 4000,
+      "issued": [
+        "b32077315f465b390f3970aea8c80189"
+      ],
+      "lifecycle_resets": 1
+    },
+    "tracked_spin": {
+      "parent": "826dc9e4f775403184df88b8694d749b",
+      "upper_terminal": 6,
+      "history": [
+        {
+          "dt": 0.0,
+          "release": false,
+          "spin_status": [],
+          "yaw": 0.10468097918666873
+        },
+        {
+          "dt": 3.888,
+          "release": false,
+          "spin_status": [
+            3
+          ],
+          "yaw": 0.10468097387591903
+        },
+        {
+          "dt": 3.996,
+          "release": false,
+          "spin_status": [
+            5
+          ],
+          "yaw": 0.10921901074185289
+        },
+        {
+          "dt": 8.748,
+          "release": true,
+          "spin_status": [
+            5
+          ],
+          "yaw": 0.13051695389105317
+        }
+      ],
+      "sends": 1,
+      "simulated_ack_delay_ms": 4000,
+      "issued": [
+        "86f8d8d6477010968879fde11fb82d75",
+        "spin.b3bfa77ed684b446ef9a3f264019b593"
+      ],
+      "lifecycle_resets": 1
+    },
+    "tracked_backup": {
+      "parent": "20d38a163c0f4d27a39cc2925fec0eea",
+      "upper_terminal": 6,
+      "history": [
+        {
+          "dt": 0.0,
+          "release": false,
+          "backup_status": [],
+          "yaw": 0.11233553328276852
+        },
+        {
+          "dt": 3.924,
+          "release": false,
+          "backup_status": [
+            2
+          ],
+          "yaw": 0.11097604493406564
+        },
+        {
+          "dt": 3.96,
+          "release": false,
+          "backup_status": [
+            3
+          ],
+          "yaw": 0.11097604493406564
+        },
+        {
+          "dt": 4.032,
+          "release": false,
+          "backup_status": [
+            5
+          ],
+          "yaw": 0.11097604323345614
+        },
+        {
+          "dt": 6.084,
+          "release": true,
+          "backup_status": [
+            5
+          ],
+          "yaw": 0.11097604499424847
+        },
+        {
+          "dt": 6.192,
+          "release": false,
+          "backup_status": [
+            5
+          ],
+          "yaw": 0.11097604499424847
+        },
+        {
+          "dt": 9.54,
+          "release": true,
+          "backup_status": [
+            5
+          ],
+          "yaw": 0.11097604499424847
+        }
+      ],
+      "sends": 1,
+      "simulated_ack_delay_ms": 4000,
+      "issued": [
+        "0720fb064ddc5a719ec206578b75cc4e",
+        "backup.46b5a5d37845993b198af962d62a0e84"
+      ],
+      "lifecycle_resets": 1
+    },
+    "tracked_spin_recheck": {
+      "parent": "8fba153c5dec42d2bae1c938de6e99e8",
+      "upper_terminal": 6,
+      "history": [
+        {
+          "dt": 0.036,
+          "release": false,
+          "spin_status": [],
+          "yaw": 0.11705781664593806
+        },
+        {
+          "dt": 2.916,
+          "release": false,
+          "spin_status": [
+            2
+          ],
+          "yaw": 0.11705781144545219
+        },
+        {
+          "dt": 2.952,
+          "release": false,
+          "spin_status": [
+            3
+          ],
+          "yaw": 0.11705781144545219
+        },
+        {
+          "dt": 3.06,
+          "release": false,
+          "spin_status": [
+            5
+          ],
+          "yaw": 0.12773039108835607
+        },
+        {
+          "dt": 5.328,
+          "release": true,
+          "spin_status": [
+            5
+          ],
+          "yaw": 0.14767712498472185
+        }
+      ],
+      "sends": 1,
+      "simulated_ack_delay_ms": 3000,
+      "issued": [
+        "dedf01710ed591a47d1f5cd0db38332a",
+        "spin.aaf2a3d88a67066f16555ee2b9d0d25d"
+      ],
+      "lifecycle_resets": 0
+    }
   }
 }

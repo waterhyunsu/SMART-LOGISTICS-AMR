@@ -171,8 +171,7 @@ def test_busy_follow_sender_does_not_delay_parent_cancel(dispatcher):
     tree = Path(dispatcher.behavior_tree_for(SimpleNamespace(nav_goal_id=parent)))
     handle = Mock()
     dispatcher.records[parent] = SimpleNamespace(state="ACTIVE", goal_handle=handle, terminal=None)
-    dispatcher.cancel_client = Mock()
-    dispatcher.cancel_client.service_is_ready.return_value = False
+    dispatcher.cancel_clients = {}
     entered, release = threading.Event(), threading.Event()
 
     def sender():
@@ -207,7 +206,8 @@ def test_lost_cancel_retries_only_the_unfinished_owned_uuid(dispatcher, monkeypa
     proof.status({child: 2, foreign: 2})
     dispatcher.proofs["parent"] = proof
     dispatcher.cancels = {}
-    client = dispatcher.cancel_client = Mock()
+    client = Mock()
+    dispatcher.cancel_clients = {"follow_path": client}
     first, second = Future(), Future()
     client.call_async.side_effect = [first, second]
     clock = [10.]
@@ -227,3 +227,34 @@ def test_lost_cancel_retries_only_the_unfinished_owned_uuid(dispatcher, monkeypa
     dispatcher._cancel_children()
     assert client.call_async.call_count == 2 and not dispatcher.cancels
     assert not proof.quiet  # Foreign action still active.
+
+
+@pytest.mark.parametrize(("tag", "action"), [("Spin", "spin"), ("BackUp", "backup")])
+def test_unacknowledged_recovery_child_keeps_parent_pending(dispatcher, tag, action):
+    from action_msgs.msg import GoalStatus, GoalStatusArray
+    from rclpy.task import Future
+
+    parent, follow, child = "a" * 32, "b" * 32, "c" * 32
+    (dispatcher.directory / "base.xml").write_text(
+        f'<root><FollowPath/><{tag} server_timeout="100"/></root>')
+    tree = Path(dispatcher.behavior_tree_for(SimpleNamespace(nav_goal_id=parent)))
+    assert f'MoveitOwned{tag}' in tree.read_text()
+    (tree.parent / follow).touch()
+    (tree.parent / f"{action}.{child}").touch()
+    dispatcher.states[follow] = 4
+    dispatcher._seal(parent)
+    assert not dispatcher.proofs[parent].quiet
+    item = GoalStatus()
+    item.goal_info.goal_id.uuid = list(bytes.fromhex(child))
+    item.status = GoalStatus.STATUS_EXECUTING
+    dispatcher._status(action, GoalStatusArray(status_list=[item]))
+    client = Mock()
+    client.call_async.return_value = Future()
+    dispatcher.cancel_clients = {action: client, "follow_path": Mock()}
+    dispatcher._cancel_children()
+    client.call_async.assert_called_once()
+    assert bytes(client.call_async.call_args.args[0].goal_info.goal_id.uuid).hex() == child
+    dispatcher.cancel_clients["follow_path"].call_async.assert_not_called()
+    item.status = GoalStatus.STATUS_CANCELED
+    dispatcher._status(action, GoalStatusArray(status_list=[item]))
+    assert dispatcher.proofs[parent].quiet
