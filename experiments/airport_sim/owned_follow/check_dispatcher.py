@@ -258,3 +258,48 @@ def test_unacknowledged_recovery_child_keeps_parent_pending(dispatcher, tag, act
     item.status = GoalStatus.STATUS_CANCELED
     dispatcher._status(action, GoalStatusArray(status_list=[item]))
     assert dispatcher.proofs[parent].quiet
+
+
+def test_frozen_sim_clock_keeps_controller_cancel_timer_running(tmp_path, monkeypatch):
+    import time
+    from uuid import uuid4
+
+    import rclpy
+    from rclpy.context import Context
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.parameter import Parameter
+    from owned_stop_dispatcher import Nav2Dispatcher
+    from stop_evidence import StopEvidence
+
+    monkeypatch.setenv("MOVEIT_SIM_LEDGER", str(tmp_path))
+    monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "OFF")
+    ctx = Context()
+    ctx.init(domain_id=82)
+    token = uuid4().hex
+    node = rclpy.create_node("paused_clock_" + token, context=ctx,
+                             cli_args=["--ros-args", "-r", f"/clock:=/unused_{token}"],
+                             parameter_overrides=[Parameter("use_sim_time", value=True)])
+    executor = SingleThreadedExecutor(context=ctx)
+    try:
+        executor.add_node(node)
+        # Exercise the real Jazzy timer; all motion subscriptions and clients are inert.
+        facade = Mock()
+        facade.create_timer = node.create_timer
+        monkeypatch.setattr(Nav2Dispatcher, "__init__", lambda self: setattr(self, "node", facade))
+        disp = OwnedStopDispatcher()
+        child = "b" * 32
+        proof = StopEvidence({child})
+        proof.status({child: 2})
+        disp.proofs["parent"] = proof
+        client = disp.cancel_clients["follow_path"]
+        end = time.monotonic() + 1.
+        while not client.call_async.called and time.monotonic() < end:
+            executor.spin_once(timeout_sec=.05)
+        assert node.get_clock().now().nanoseconds == 0
+        client.call_async.assert_called_once()
+        assert bytes(client.call_async.call_args.args[0].goal_info.goal_id.uuid).hex() == child
+        assert not proof.quiet
+    finally:
+        executor.shutdown()
+        node.destroy_node()
+        ctx.try_shutdown()

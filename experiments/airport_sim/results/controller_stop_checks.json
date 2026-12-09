@@ -369,5 +369,31 @@
       ],
       "lifecycle_resets": 0
     }
+  },
+  "dispatcher_clock_disconnected": {
+    "red": {
+      "parent": "3538abf607c641e680a0406af6397466",
+      "child_status": {
+        "0eb4dcd7f08896807df9ae1fa79c1970": 6,
+        "d53c987a98cde06a5af2589c46a4dfed": 2
+      },
+      "window_sim_s": 3.996,
+      "distance_m": 1.834645942746269,
+      "goal_sends": 1,
+      "release": false,
+      "checks": 109
+    },
+    "fixed": {
+      "parent": "fc607350a8c84cd78947aa011c6fb5b7",
+      "child_status": {
+        "0152ae09fac26b41d7582eca3569c198": 6,
+        "5fb90a0ab4e512eb9400b63104fbc571": 5
+      },
+      "window_sim_s": 3.996,
+      "distance_m": 0.19256733233664156,
+      "goal_sends": 1,
+      "release": false,
+      "checks": 109
+    }
   }
 }

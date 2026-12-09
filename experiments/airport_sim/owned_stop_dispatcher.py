@@ -11,6 +11,7 @@ from action_msgs.msg import GoalStatusArray
 from action_msgs.srv import CancelGoal
 from amr_navigation.gate1_mock import Nav2Dispatcher, NavigationObservation, UNCONFIRMED_STOP
 from nav_msgs.msg import Odometry
+from rclpy.clock import Clock, ClockType
 from rclpy.qos import qos_profile_action_status_default
 from rclpy.time import Time
 from unique_identifier_msgs.msg import UUID
@@ -46,7 +47,7 @@ class OwnedStopDispatcher(Nav2Dispatcher):
             for action in actions
         ]
         self.node.create_subscription(Odometry, WORLD_ODOM, self._position, 500)
-        self.node.create_timer(.05, self._cancel_children)
+        self.node.create_timer(.05, self._cancel_children, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def behavior_tree_for(self, ticket):
         pending = {gid for gid, rec in self.records.items()
