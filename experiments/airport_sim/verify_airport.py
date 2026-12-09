@@ -242,6 +242,8 @@ def run_mission(manager, scenario, snapshot, goal_timeout, waypoints, trajectory
         stamp = Time.from_msg(message.header.stamp).nanoseconds
         position = message.pose.pose.position
         point = (position.x, position.y)
+        if not all(math.isfinite(value) for value in point):
+            raise ValueError("Invalid Gazebo world position")
         if odom is not None:
             gap = (stamp - last_stamp) / 1e9
             if not 0 < gap <= 0.25:

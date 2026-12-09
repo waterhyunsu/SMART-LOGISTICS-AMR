@@ -79,6 +79,10 @@ def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
     require(math.isclose(run["max_sample_gap_s"], max_gap_s, abs_tol=1e-9), "World sample interval mismatch")
     stamps = list(positions)
     by_stamp = {stamp: index for index, stamp in enumerate(stamps)}
+    home = waypoints["HOME"]
+    start = goals[0]["start_ns"]
+    require(start in positions and math.dist(positions[start], (home["x"], home["y"])) <= 0.25,
+            "First measured leg must start at HOME")
     previous, onboard = "HOME", set()
     peak = 0
     values = {k: 0.0 for k in ("planned_m", "planned_empty_m", "sim_driven_m", "sim_empty_m")}

@@ -192,3 +192,25 @@ def test_bag_loss_audit_requires_cancel_completion_before_retry(tmp_path, change
     else:
         with pytest.raises(ValueError):
             audit_current_trial(tmp_path, "slot-stop")
+
+
+def test_first_leg_cannot_omit_motion_after_leaving_home(files):
+    import math
+
+    summary, trace, _, _ = files
+    doc = json.loads(summary.read_text())
+    first = doc["goals"][0]
+    with trace.open() as stream:
+        points = [(int(row["stamp_ns"]), (float(row["x_m"]), float(row["y_m"])))
+                  for row in csv.DictReader(stream) if int(row["stamp_ns"]) >= first["start_ns"]]
+    # A recorder starting its distance counter late would still agree with the
+    # shortened trace interval, arrival position and every subsequent handoff.
+    cutoff = next(i for i, (_, xy) in enumerate(points) if math.dist(xy, (0, 0)) > 1.0)
+    missing = sum(math.dist(a[1], b[1]) for a, b in zip(points[:cutoff], points[1:cutoff + 1]))
+    first["start_ns"] = points[cutoff][0]
+    first["sim_driven_m"] -= missing
+    doc["sim_driven_m"] -= missing
+    doc["sim_empty_m"] -= missing
+    summary.write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match="HOME"):
+        audit(*files)
