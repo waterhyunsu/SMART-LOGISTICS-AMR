@@ -29,6 +29,7 @@ E 가이드([E_WEB_DASHBOARD.md](../docs/TEAM_GUIDES/E_WEB_DASHBOARD.md)) 1·2�
 - 응답: 409 `conflict` → `CONFLICT`, 409 `recovery_pending` → `RECOVERY_PENDING`, 422 → `REJECTED`, 503·5xx·시간 초과·연결 끊김 → `UNCONFIRMED`(같은 요청 재전송)
 - 결과 미확인(`UNCONFIRMED`) 주문·인계는 A가 다시 응답하면 자동 동기화(`AUTO_SYNC`, 2초 간격)로 같은 ID를 재전송한다. 화면의 재전송 버튼으로 바로 보낼 수도 있다. 복구 대기 주문은 같은 미션의 복구가 끝난 후 기존 주문 ID로 자동 재전송한다. 이 과정에서 운행 승인은 별도로 유지한다.
 - 시작 지점·비용표 버전은 **A가 정한다** (E가 보내지 않음, 화면은 `a_state.cost_revision` 표시)
+- 주문 수락은 응답의 `mission_id`와 `job_id`가 요청과 일치할 때 확정한다. 깨지거나 다른 주문을 가리키는 응답은 결과 미확인으로 남겨 같은 ID로 다시 확인한다.
 - "duplicate" 같은 문구만 보고 접수 성공으로 처리하지 않는다 (MOCK 전용 해석은 SIM에서 끔)
 - 지점: 공항 SIM 원본 `experiments/airport_sim/assets/waypoints.yaml`(A·C·D 공용, main)을 그대로 읽는다. 수거는 `S1~S4`, 전달은 `G1~G8`만 고를 수 있고 기본 선택은 **S4 → G8**
 - 인계 대기 단계가 PICKUP이면 **적재 확인**, DROPOFF면 **하역 확인** 버튼. HOME 복귀(`current_goal.step_id = null`) → 완료
