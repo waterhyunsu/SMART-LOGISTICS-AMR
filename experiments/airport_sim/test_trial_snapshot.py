@@ -1,5 +1,5 @@
 """Protect the common cost table used by concurrent airport trials."""
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import json
 import sys
 from zipfile import ZipFile
@@ -16,6 +16,8 @@ def test_unverified_snapshot_cannot_start_gazebo(tmp_path, monkeypatch, problem)
     monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
     monkeypatch.delenv("ROS_STATIC_PEERS", raising=False)
     monkeypatch.setenv("GZ_PARTITION", "airport_bad_cost")
+    # Snapshot validation runs before any simulated process needs a host-wide lease.
+    monkeypatch.setattr(run_case, "reserve_trial", nullcontext)
     archive = run_case.HERE / "results" / "measurement_inputs.zip"
     with ZipFile(archive) as bundle:
         doc = json.loads(bundle.read("cost_snapshot.json"))

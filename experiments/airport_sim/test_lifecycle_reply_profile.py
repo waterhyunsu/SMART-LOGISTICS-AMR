@@ -13,7 +13,7 @@ def select_profile(tmp_path, monkeypatch):
 
 def test_only_observed_lifecycle_writers_get_a_longer_match_window(select_profile):
     root = ET.parse(select_profile({"RMW_IMPLEMENTATION": "rmw_fastrtps_cpp"})).getroot()
-    nodes = ("map_server", "waypoint_follower", "velocity_smoother")
+    nodes = ("map_server", "waypoint_follower", "velocity_smoother", "collision_monitor")
     assert sorted(profile.get("profile_name") for profile in root) == sorted(
         f"rr/{node}/change_stateReply" for node in nodes)
     for profile in root:
