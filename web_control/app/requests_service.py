@@ -4,7 +4,7 @@
   1. 작업자 조작마다 새 ID 발급 → **먼저 DB에 기록** → A로 전송 → 결과 기록
   2. 응답 미확인(타임아웃)은 실패가 아니다 → UNCONFIRMED 로 두고 **같은 ID로** 재전송
   3. A가 이미 처리한 이벤트를 재전송하면 A는 최초 결과를 돌려준다 → 같은 인계가 두 번 반영되지 않음
-  4. 서버 재시작 시 PENDING_SEND / UNCONFIRMED / RECOVERY_PENDING 기록을 같은 ID로 다시 보낸다
+  4. 서버 재시작 시 PENDING_SEND / UNCONFIRMED 기록은 기존 ID로 재전송한다
   5. A가 복구 확인 중(RecoveryPending)이면 RECOVERY_PENDING 으로 두고, 복구가 끝난 뒤 같은 ID로 재전송한다
   6. 같은 ID 전송이 겹쳐도 먼저 저장된 최종 결과는 늦게 끝난 전송이 덮어쓰지 않는다
   7. A 상태와 E 기록이 어긋나면(E는 결과 미확인인데 A는 단계·Job을 이미 완료/등록, 또는 A 복구가 끝났는데
@@ -35,6 +35,10 @@ from .mission_client import (
 _OPEN_SQL = "(" + ",".join(f"'{x}'" for x in OPEN_STATUSES) + ")"
 
 
+def _released_mission(state):
+    return state.get("mission_id") if state and state.get("recovery_required") is False else None
+
+
 class RequestRejected(Exception):
     """E 쪽에서 요청을 받지 않음 (API 409)."""
 
@@ -52,18 +56,26 @@ class RequestService:
             await self.on_change()
 
     # ------------------------------------------------------------------ Job 요청
-    async def request_job(self, pickup: str, dropoff: str) -> dict:
-        token = uuid.uuid4().hex[:12]
-        rid, jid = f"req-{token}", f"JOB-{token[:8].upper()}"
+    async def request_job(self, pickup: str, dropoff: str, *, intent_id: str | None = None) -> dict:
+        rid = f"req-{intent_id or uuid.uuid4().hex}"
+        jid = f"JOB-{uuid.uuid4().hex.upper()}"
         t = now()
-        self.db.execute(
+        inserted = self.db.execute(
             "INSERT INTO job_requests(request_id, pickup, dropoff, status, job_id, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?)",
+            "VALUES (?,?,?,?,?,?,?) ON CONFLICT(request_id) DO NOTHING",
             (rid, pickup, dropoff, "PENDING_SEND", jid, t, t),
         )
+        if not inserted:
+            row = self.get_job_request(rid)
+            if (row["pickup"], row["dropoff"]) != (pickup, dropoff):
+                raise RequestRejected("같은 주문 요청 ID에 다른 지점이 지정되었습니다")
+            return row
         return await self._send_job(rid)
 
     async def retry_job(self, request_id: str) -> dict:
+        row = self.get_job_request(request_id)
+        if row and await self._still_held(row, request_id):
+            return self.get_job_request(request_id)
         return await self._send_job(request_id)
 
     async def _send_job(self, request_id: str) -> dict:
@@ -141,38 +153,42 @@ class RequestService:
     # ------------------------------------------------------------------ 인계 요청
     async def request_handoff(self, mission_id: str, step_id: str) -> dict:
         """작업자가 '인계 완료'를 누름 → 새 event_id 발급."""
-        existing = self.db.one(
-            "SELECT * FROM handoff_events WHERE mission_id=? AND step_id=? "
-            "AND status IN ('PENDING_SEND','UNCONFIRMED','RECOVERY_PENDING','ACCEPTED') "
-            "ORDER BY created_at DESC LIMIT 1",
-            (mission_id, step_id),
+        blocking_event = (
+            "SELECT event_id, status FROM handoff_events WHERE mission_id=? AND step_id=? "
+            "AND status IN ('PENDING_SEND','UNCONFIRMED','RECOVERY_PENDING','ACCEPTED')"
         )
-        if existing:
+        eid = f"evt-{uuid.uuid4().hex[:12]}"
+        t = now()
+        # SQLite serializes the check and insert in one write, even across E processes.
+        inserted = self.db.execute(
+            "INSERT INTO handoff_events(event_id, mission_id, step_id, status, created_at, updated_at) "
+            f"SELECT ?, ?, ?, 'PENDING_SEND', ?, ? WHERE NOT EXISTS ({blocking_event})",
+            (eid, mission_id, step_id, t, t, mission_id, step_id),
+        )
+        if not inserted:
+            existing = self.db.one(blocking_event + " LIMIT 1", (mission_id, step_id))
+            if existing is None:
+                raise RequestRejected(f"{step_id} 인계 기록이 갱신되었습니다. 최근 결과를 확인하세요")
             if existing["status"] == "ACCEPTED":
                 raise RequestRejected(f"{step_id} 인계는 이미 A가 수락했습니다 ({existing['event_id']})")
             raise RequestRejected(
                 f"{step_id} 인계 요청({existing['event_id']})의 결과를 아직 모릅니다. 새로 누르지 말고 재전송하세요"
             )
-        eid = f"evt-{uuid.uuid4().hex[:12]}"
-        t = now()
-        self.db.execute(
-            "INSERT INTO handoff_events(event_id, mission_id, step_id, status, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?)",
-            (eid, mission_id, step_id, "PENDING_SEND", t, t),
-        )
         return await self._send_handoff(eid)
 
     async def retry_handoff(self, event_id: str) -> dict:
         """같은 event_id·mission_id·step_id 로 재전송."""
         row = self.get_handoff(event_id)
-        if row is None:
-            raise KeyError(event_id)
-        if row["status"] in FINAL_STATUSES:
-            return row
+        if row and await self._still_held(row, event_id):
+            return self.get_handoff(event_id)
         return await self._send_handoff(event_id)
 
     async def _send_handoff(self, event_id: str) -> dict:
         row = self.get_handoff(event_id)
+        if row is None:
+            raise KeyError(event_id)
+        if row["status"] in FINAL_STATUSES:
+            return row
         self.db.execute("UPDATE handoff_events SET attempts=attempts+1, updated_at=? WHERE event_id=?",
                         (now(), event_id))
         try:
@@ -203,46 +219,107 @@ class RequestService:
         return self.db.all("SELECT * FROM handoff_events ORDER BY created_at DESC LIMIT ?", (limit,))
 
     # ------------------------------------------------------------------ 재시작 복구
-    async def recover(self) -> dict:
-        """E 재시작 후 결과를 모르는 요청을 같은 ID로 다시 보낸다."""
-        jobs = self.db.all(f"SELECT request_id FROM job_requests WHERE status IN {OPEN_STATUSES} ORDER BY created_at")
-        hos = self.db.all(f"SELECT event_id FROM handoff_events WHERE status IN {OPEN_STATUSES} ORDER BY created_at")
-        for r in jobs:
-            await self._send_job(r["request_id"])
-        for r in hos:
-            await self._send_handoff(r["event_id"])
-        return {"job_requests": len(jobs), "handoffs": len(hos)}
+    def _open_requests(self):
+        # Millisecond timestamps in existing databases can tie. Register an order
+        # before a tied handoff so the last delivery cannot close it out.
+        return self.db.all(
+            "SELECT 'job_requests' AS kind, request_id AS id, job_id AS target, "
+            "mission_id, status, created_at, rowid AS seq FROM job_requests "
+            f"WHERE status IN {_OPEN_SQL} UNION ALL "
+            "SELECT 'handoffs', event_id, step_id, mission_id, status, created_at, rowid "
+            f"FROM handoff_events WHERE status IN {_OPEN_SQL} "
+            "ORDER BY created_at, kind DESC, seq"
+        )
 
-    # ------------------------------------------------------------------ A 상태와 동기화
+    async def _still_held(self, row, key):
+        if row["status"] != "RECOVERY_PENDING":
+            return False
+        try:
+            released = _released_mission(await self.client.snapshot())
+        except Exception:
+            return True
+        if not released or released != row["mission_id"]:
+            return True
+        # A manual retry must not overtake an earlier request in the SIM queue.
+        if getattr(self.client, "idempotent_resend", False):
+            for pending in self._open_requests():
+                if pending["id"] == key:
+                    break
+                if pending["mission_id"] in (None, released):
+                    return True
+        return False
+
+    async def _replay(self, rows, min_interval=None):
+        counts = {"job_requests": 0, "handoffs": 0}
+        blocked = set()
+        ordered_retries = getattr(self.client, "idempotent_resend", False)
+        for row in rows:
+            kind, key, mission = row["kind"], row["id"], row["mission_id"]
+            # An unbound order could belong to any mission in this batch.
+            if blocked and (mission is None or None in blocked or mission in blocked):
+                if row["status"] == "PENDING_SEND":
+                    # Startup is the only path that selects interrupted sends.
+                    # Make this one eligible for polling even if E stays up.
+                    table, column = (("job_requests", "request_id") if kind == "job_requests"
+                                     else ("handoff_events", "event_id"))
+                    self.db.execute(f"UPDATE {table} SET status='UNCONFIRMED' "
+                                    f"WHERE {column}=? AND status='PENDING_SEND'", (key,))
+                continue
+            if min_interval is not None:
+                now_mono = time.monotonic()
+                if now_mono - self._sync_tried.get(key, -1e9) < min_interval:
+                    if ordered_retries:
+                        blocked.add(mission)
+                    continue
+                self._sync_tried[key] = now_mono
+            send = self._send_job if kind == "job_requests" else self._send_handoff
+            result = await send(key)
+            counts[kind] += 1
+            if result["status"] in FINAL_STATUSES:
+                self._sync_tried.pop(key, None)
+            elif ordered_retries:
+                blocked.add(result["mission_id"])
+        return counts
+
+    async def recover(self) -> dict:
+        """Replay interrupted sends; release held ones only with a matching A snapshot."""
+        rows = self._open_requests()
+        released = None
+        if any(row["status"] == "RECOVERY_PENDING" for row in rows):
+            try:
+                released = _released_mission(await self.client.snapshot())
+            except Exception:
+                pass  # Polling will check again; keep held records in SQLite.
+        return await self._replay(
+            row for row in rows if row["status"] != "RECOVERY_PENDING"
+            or (released and row["mission_id"] == released)
+        )
+
     async def sync_with_a(self, a_state: dict, min_interval: float = 2.0) -> int:
-        """A 상태와 E 기록이 어긋난 기록만 같은 ID로 다시 보낸다. 상태를 E가 추측해 바꾸지 않고 A의 응답으로 확정한다.
-        PENDING_SEND(전송 중일 수 있음)는 건드리지 않는다. 보낸 건수를 돌려준다."""
-        if not a_state or a_state.get("mission_id") is None:
+        """Reconcile eligible records in intake order, preserving the original IDs."""
+        if not a_state or not a_state.get("mission_id"):
             return 0
+        mission = a_state["mission_id"]
+        released = _released_mission(a_state)
         done_steps = {s["step_id"] for s in a_state.get("steps", []) if s.get("status") == "completed"}
         a_jobs = {j["job_id"] for j in a_state.get("jobs", [])}
-        recovering = bool(a_state.get("recovery_required"))
-        # SIM 게이트웨이는 같은 요청에 같은 응답을 준다 (WEB_SIM.md) → 결과 미확인 기록은 A가 응답하면 그대로 재전송
         idempotent = getattr(self.client, "idempotent_resend", False)
-        due = []
-        for r in self.db.all("SELECT * FROM handoff_events WHERE mission_id=? AND status IN ('UNCONFIRMED','RECOVERY_PENDING')",
-                             (a_state["mission_id"],)):
-            if (r["status"] == "UNCONFIRMED" and (idempotent or r["step_id"] in done_steps)) or \
-               (r["status"] == "RECOVERY_PENDING" and not recovering):
-                due.append(("h", r["event_id"]))
-        never_sent = getattr(self.client, "requires_mission_id", False)
-        for r in self.db.all("SELECT * FROM job_requests WHERE status='UNCONFIRMED'"):
-            # SIM: mission_id를 못 읽어 A에 아직 보내지 않은 기록은 A가 다시 응답하면 보낸다
-            if r["job_id"] in a_jobs or (never_sent and r["mission_id"] is None) or (idempotent and r["mission_id"] == a_state["mission_id"]):
-                due.append(("j", r["request_id"]))
-        sent, t = 0, time.monotonic()
-        for kind, key in due:
-            if t - self._sync_tried.get(key, -1e9) < min_interval:
-                continue
-            self._sync_tried[key] = t
-            await (self._send_handoff(key) if kind == "h" else self._send_job(key))
-            sent += 1
-        return sent
+        needs_mission = getattr(self.client, "requires_mission_id", False)
+
+        def due(row):
+            if row["mission_id"] not in (None, mission):
+                return False
+            if row["status"] == "RECOVERY_PENDING":
+                return released is not None and row["mission_id"] == released
+            if row["status"] != "UNCONFIRMED":
+                return False
+            if row["kind"] == "handoffs":
+                return row["mission_id"] == mission and (idempotent or row["target"] in done_steps)
+            return (row["target"] in a_jobs or (needs_mission and row["mission_id"] is None)
+                    or (idempotent and row["mission_id"] == mission))
+
+        counts = await self._replay(filter(due, self._open_requests()), min_interval)
+        return sum(counts.values())
 
     # ------------------------------------------------------------------
     def _mark(self, table, key_col, key, status, error):

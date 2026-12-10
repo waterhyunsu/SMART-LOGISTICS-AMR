@@ -82,6 +82,7 @@ def load_waypoints(path: str | Path | None = None) -> dict:
 
 
 class JobIn(BaseModel):
+    intent_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     pickup: str
     dropoff: str
 
@@ -130,7 +131,9 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
     if auto_sync is None:
         auto_sync = os.getenv("AUTO_SYNC", "1") != "0"
     clients: set[WebSocket] = set()
-    ctx: dict = {"last_state": None}
+    send_lock = asyncio.Lock()
+    next_read = published_read = 0
+    last_frame = None
 
     async def snapshot() -> dict:
         try:
@@ -146,15 +149,32 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             "handoffs": svc.list_handoffs(50),
         }
 
-    async def broadcast():
+    async def broadcast(*, joining: WebSocket | None = None, changes_only=False):
+        nonlocal next_read, published_read, last_frame
+        next_read += 1
+        read = next_read
         snap = await snapshot()
-        text = json.dumps(snap, ensure_ascii=False, default=str)
-        ctx["last_state"] = text
-        for ws in list(clients):
-            try:
-                await ws.send_text(text)
-            except Exception:
-                clients.discard(ws)
+        async with send_lock:
+            # If a newer read has already been published, a late reader (including
+            # a new dashboard) must use the published frame, not its stale copy.
+            notify_all = False
+            if read > published_read:
+                text = json.dumps(snap, ensure_ascii=False, default=str)
+                notify_all = not changes_only or text != last_frame
+                published_read, last_frame = read, text
+            else:
+                snap = None
+            if joining is not None:
+                clients.add(joining)
+            recipients = list(clients) if notify_all else []
+            if not notify_all and joining is not None:
+                recipients.append(joining)
+            for ws in recipients:
+                try:
+                    await ws.send_text(last_frame)
+                except Exception:
+                    clients.discard(ws)
+        return snap
 
     start_waypoint = os.getenv("START_WAYPOINT", "HOME")
     cost_revision = os.getenv("COST_REVISION", "mock-table")
@@ -165,21 +185,12 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
     async def poll_a():
         """A 상태가 바뀌면 방송 (전송 방식 확정 전 MOCK에서는 폴링)."""
         while True:
-            snap = await snapshot()
-            if auto_sync and snap["a_connected"]:
+            snap = await broadcast(changes_only=True)
+            if auto_sync and snap and snap["a_connected"]:
                 try:
-                    if await svc.sync_with_a(snap["a_state"]):   # A와 어긋난 기록을 같은 ID로 다시 보내 맞춤
-                        snap = await snapshot()
+                    await svc.sync_with_a(snap["a_state"])
                 except Exception:
                     pass   # 동기화 실패는 다음 주기에 다시 시도 (기록은 열린 상태 그대로)
-            text = json.dumps(snap, ensure_ascii=False, default=str)
-            if text != ctx["last_state"]:
-                ctx["last_state"] = text
-                for ws in list(clients):
-                    try:
-                        await ws.send_text(text)
-                    except Exception:
-                        clients.discard(ws)
             await asyncio.sleep(0.2)
 
     @asynccontextmanager
@@ -229,9 +240,8 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket):
         await ws.accept()
-        clients.add(ws)
-        await ws.send_text(json.dumps(await snapshot(), ensure_ascii=False, default=str))
         try:
+            await broadcast(joining=ws, changes_only=True)
             while True:
                 await ws.receive_text()
         except WebSocketDisconnect:
@@ -247,7 +257,10 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
                                      f"전달: {', '.join(wp_conf['dropoffs'])})")
         if body.pickup == body.dropoff:
             raise HTTPException(422, "수거 지점과 전달 지점이 같습니다")
-        return await svc.request_job(body.pickup, body.dropoff)
+        try:
+            return await svc.request_job(body.pickup, body.dropoff, intent_id=body.intent_id)
+        except RequestRejected as e:
+            raise HTTPException(409, str(e)) from e
 
     @app.post("/api/job-requests/{request_id}/retry")
     async def retry_job_request(request_id: str):

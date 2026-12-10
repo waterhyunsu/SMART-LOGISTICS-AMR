@@ -53,21 +53,30 @@ class HttpMissionClient:
         try:
             data = r.json()
         except ValueError:
-            data = {}
+            data = None
         if r.status_code == 200:
+            if not isinstance(data, dict):
+                raise MissionTimeout(f"A 응답 본문 미확인 ({method} {path})")
             return data
+        if not isinstance(data, dict):
+            data = {}
         reason = str(data.get("reason") or data.get("error") or r.text or r.status_code)
         if r.status_code == 409 and data.get("error") == "recovery_pending":
             raise MissionRecoveryPending(reason)
         if r.status_code == 409:
-            raise MissionConflict(reason)
+            if data.get("error") == "conflict":
+                raise MissionConflict(reason)
+            raise MissionTimeout(f"A 충돌 응답 사유 미확인: {reason}")
         if r.status_code >= 500:
             raise MissionTimeout(f"A 결과 미확인 (HTTP {r.status_code} {data.get('error', '')}): {reason}".strip())
         raise MissionInputError(f"HTTP {r.status_code}: {reason}")
 
     # ------------------------------------------------------------------ MissionClient
     async def snapshot(self) -> dict:
-        return await self._request("GET", "/v1/state")
+        state = await self._request("GET", "/v1/state")
+        if not isinstance(state.get("mission_id"), str) or not state["mission_id"].strip():
+            raise MissionTimeout("A 상태 응답의 mission_id 미확인")
+        return state
 
     async def register_jobs(self, steps, start_waypoint_id, cost_revision, mission_id=None) -> int:
         """E의 TaskStep 쌍을 게이트웨이 주문 1건으로 바꿔 보낸다. 시작 지점·비용표 버전은 A가 정한다."""
@@ -79,15 +88,21 @@ class HttpMissionClient:
         body = {"mission_id": mission_id, "job_id": steps[0]["job_id"],
                 "pickup": kinds[PICKUP]["waypoint_id"], "dropoff": kinds[DROPOFF]["waypoint_id"]}
         res = await self._request("POST", "/v1/jobs", body)
-        if res.get("outcome") != "accepted":
-            raise MissionInputError(f"A가 주문을 받지 않음: {res}")
+        if (res.get("outcome") != "accepted" or res.get("mission_id") != mission_id
+                or res.get("job_id") != body["job_id"]):
+            raise MissionTimeout("현재 미션과 주문에 대한 A 접수 결과 미확인")
         return 0
 
     async def request_mission_run(self, mission_id: str) -> dict:
         res = await self._request("POST", "/v1/run", {"mission_id": mission_id})
-        return {"outcome": res.get("outcome"), "reason": res.get("reason", "")}
+        if res.get("outcome") not in ("accepted", "rejected"):
+            raise MissionTimeout("A 실행 승인 결과 미확인")
+        return {"outcome": res["outcome"], "reason": res.get("reason", "")}
 
     async def handoff(self, event_id: str, mission_id: str, step_id: str) -> str:
         res = await self._request("POST", "/v1/handoffs",
                                   {"mission_id": mission_id, "step_id": step_id, "event_id": event_id})
-        return res.get("outcome")
+        outcome = res.get("outcome")
+        if outcome not in ("accepted", "rejected", "conflict"):
+            raise MissionTimeout("A 인계 결과 미확인")
+        return outcome
