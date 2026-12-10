@@ -19,6 +19,20 @@ A와 다른 점 (대역이라 단순화):
   - 주행(D)은 지점 사이를 일정 시간에 걸쳐 이동한 것으로 흉내만 낸다.
   - 미션 ID는 실행마다 하나다 (A는 DB 하나 = 미션 하나, 기본 uuid4).
 
+가상 적재함 2칸 (MOCK 전용, 실물 적외선 센서 도착 전 화면 시연용):
+  A 게이트웨이 snapshot 의 선택 필드 bag_slots 와 같은 이름·의미 (개발 요청서 §3):
+    jobs[i]        i+1번 칸에 인계가 확정된 주문 ID (None = 미배정). 수락된 적재 → 기록, 수락된 하역 → 비움
+    occupied[i]    센서 값 True 감지 / False 비어 있음 / None 미확인
+    target_slot    지금 인계 대상 칸 (1, 2 또는 None). 적재: 첫 빈 칸, 하역: 그 주문이 든 칸
+    handoff_ready  센서 조건 (적재: 대상 칸 감지, 하역: 대상 칸 비어 있음)
+    dispatch_ready 모든 칸이 배정과 일치 (출발 전 적재 대조). 주행 승인과 별개
+    alarm          대상 칸 밖에서 배정과 다른 센서 값 (예상 밖 변경)
+  규칙은 A PR #32 (node.slot_status·handoff·claim_next_goal) 와 같게 맞춘다:
+    - handoff_ready: 대기 중, 복구 아님, 두 칸 값이 '인계 후 기대값'과 정확히 일치 (다른 칸 미확인이면 False)
+    - 인계는 handoff_ready 일 때만 수락 (아니면 rejected), 출발·실행 요청은 dispatch_ready 일 때만
+  sensor_auto=True 이면 도착 뒤 잠시 후 직원이 넣은/꺼낸 것처럼 대상 칸 값을 바꾼다 (MOCK 편의).
+  bag_sensors=False(기본, A monitor_bag_slots 기본값과 같음) 이면 bag_slots 를 내보내지 않는다 → 기존 수동 인계.
+
 결함 주입 (테스트·시연용):
   drop_next_ack     : 다음 요청을 **처리한 뒤** 응답을 잃어버린다 (MissionTimeout)
   timeout_next      : 다음 요청을 **처리하지 않고** 타임아웃
@@ -44,7 +58,7 @@ def _new_run_id() -> str:
 
 class MockMissionManager:
     def __init__(self, waypoints: dict, speed_scale: float = 4.0, auto_run: bool = True,
-                 run_id: str | None = None):
+                 run_id: str | None = None, bag_sensors: bool = False):
         # 실행마다 다른 run_id를 미션 ID에 넣는다. 같은 DB로 MOCK 서버를 재시작해도 새 미션 ID가
         # 이전 실행의 인계 기록과 겹쳐 409로 막히지 않게 한다. run_id="" 이면 접두어 없음(테스트용).
         self.run_id = _new_run_id() if run_id is None else run_id
@@ -75,6 +89,13 @@ class MockMissionManager:
         self.at_wp = "HOME" if "HOME" in waypoints else next(iter(waypoints))
         self.robot = dict(self._xy(self.at_wp))
         self.move: dict | None = None
+        # ---- 가상 적재함 (MOCK 전용)
+        self.bag_sensors = bag_sensors
+        self.sensor_auto = True
+        self.slot_jobs: list[str | None] = [None, None]
+        self.occupied: list[bool | None] = [False, False]
+        self.slot_alarm = False      # A 44ecf8b: 이동 중 바뀐 칸 경보는 두 칸이 배정과 정확히 같아질 때까지 남는다
+        self._arrived_at: float | None = None
         # ---- 결함 주입
         self.drop_next_ack = False
         self.timeout_next = False
@@ -123,6 +144,8 @@ class MockMissionManager:
             return {"outcome": "rejected", "reason": "다른 미션"}
         if self.work_completed:
             return {"outcome": "rejected", "reason": "이미 완료된 미션"}   # 완료 뒤에는 실행 허용 여부와 관계없이 거부
+        if not self.waiting and not self.payload_ready():
+            return {"outcome": "rejected", "reason": "check both bag sensors before dispatch"}
         if self.run_authorized:
             return {"outcome": "accepted", "reason": "이미 실행 중"}   # 같은 요청 재전송 → 같은 결과
         if self.recovery_required:
@@ -178,11 +201,29 @@ class MockMissionManager:
         self.latest_request_id += 1
         self.cost_revision = cost_revision
         remaining = [s for s in self.steps if s not in self.completed and s != self.current]
+        if self.bag_sensors:
+            remaining = self._two_slot_order(remaining)
         if self.current:
             self.candidate, self.plan_status = remaining, "deferred"
         else:
             self._apply(remaining)
         return self.latest_request_id
+
+    def _two_slot_order(self, remaining):
+        """두 칸 모드 MOCK 계획: 칸이 남으면 수거를 먼저, 꽉 차면 실은 주문부터 전달 (C 최적화 대신 단순 규칙).
+        두 칸을 모두 채운 뒤 한 칸씩 비우는 시연(요청서 §4-2)이 MOCK에서도 나오게 한다."""
+        done = set(self.completed) | ({self.current} if self.current else set())
+        onboard = [self.steps[s]["job_id"] for s in done if self.steps[s]["kind"] == PICKUP
+                   and f'{self.steps[s]["job_id"]}-DROPOFF' not in done]
+        left, out = list(remaining), []
+        while left:
+            pick = next((s for s in left if self.steps[s]["kind"] == PICKUP), None)
+            drop = next((s for s in left if self.steps[s]["kind"] == DROPOFF and self.steps[s]["job_id"] in onboard), None)
+            nxt = pick if pick and len(onboard) < 2 else drop or pick or left[0]
+            left.remove(nxt); out.append(nxt)
+            job = self.steps[nxt]["job_id"]
+            onboard.append(job) if self.steps[nxt]["kind"] == PICKUP else onboard.remove(job) if job in onboard else None
+        return out
 
     def _apply(self, order):
         self.order = list(order)
@@ -233,7 +274,7 @@ class MockMissionManager:
         """A node.claim_next_goal: 다음 목표 하나를 선점 (D 어댑터 역할을 MOCK 주행이 대신 호출)."""
         if not self.run_authorized:          # 문서 기준: 실행 허용 전에는 목표를 넘기지 않음
             return None
-        if self.recovery_required or self.current_goal() is not None:
+        if not self.payload_ready() or self.recovery_required or self.current_goal() is not None:
             return None
         if self.candidate is not None:
             self._apply(self.candidate)
@@ -248,6 +289,7 @@ class MockMissionManager:
         if not self.current or self.current != step_id:
             return False
         self.waiting = True
+        self._arrived_at = time.monotonic()
         self.at_wp = self.steps[step_id]["waypoint_id"]
         self.robot, self.move = dict(self._xy(self.at_wp)), None
         return True
@@ -282,13 +324,74 @@ class MockMissionManager:
         if event_id in self.handoff_results:
             original_step, outcome = self.handoff_results[event_id]
             return outcome if original_step == step_id else "conflict"
-        completed_now = self._confirm(mission_id, step_id)
+        # A node.handoff: 두 칸 모드에서는 센서 조건(handoff_ready)이 맞아야 대상 칸이 확인된 것으로 본다
+        verified = None
+        if self.bag_sensors:
+            b = self.bag_slots()
+            verified = b["target_slot"] if b["handoff_ready"] else None
+        completed_now = (not self.bag_sensors or (verified is not None and step_id == self.current)) \
+            and self._confirm(mission_id, step_id)
+        if completed_now and verified:
+            job = self.steps[step_id]["job_id"]
+            self.slot_jobs[verified - 1] = job if self.steps[step_id]["kind"] == PICKUP else None
         outcome = "accepted" if completed_now else "rejected"
         self.handoff_results[event_id] = (step_id, outcome)
         # A node.handoff: 인계가 끝나면 보류된 계획을 적용
         if completed_now and self.candidate is not None:
             self._apply(self.candidate)
         return outcome
+
+    # ---------------------------------------------------------------- 가상 적재함 (A PR #32 node.slot_status 규칙)
+    def target_slot(self):
+        """A contract.target_slot: 현재 단계가 있으면(이동 중 포함) 적재는 첫 빈 칸, 하역은 그 주문이 든 칸."""
+        if not self.bag_sensors or not self.current:
+            return None
+        step = self.steps[self.current]
+        key = None if step["kind"] == PICKUP else step["job_id"]
+        return self.slot_jobs.index(key) + 1 if key in self.slot_jobs else None
+
+    def bag_slots(self):
+        before = [j is not None for j in self.slot_jobs]
+        target = self.target_slot()
+        after = before.copy()
+        if target:
+            after[target - 1] = not after[target - 1]
+        beams = list(self.occupied)
+        # 대기 중에는 대상 칸만 바뀔 수 있다. 이동 중 바뀐 칸은 되돌려야 인계가 수락된다.
+        wrong = any(seen is not None and seen != before[i] and not (self.waiting and i + 1 == target)
+                    for i, seen in enumerate(beams))
+        ready = (self.waiting and not self.recovery_required and target is not None and not wrong
+                 and not self.slot_alarm and beams == after)
+        return {"jobs": list(self.slot_jobs), "occupied": beams, "target_slot": target,
+                "alarm": self.slot_alarm or wrong, "handoff_ready": ready,
+                "dispatch_ready": not self.slot_alarm and not wrong and beams == before}
+
+    def payload_ready(self):
+        return not self.bag_sensors or self.bag_slots()["dispatch_ready"]
+
+    def set_sensor(self, slot: int, value: bool | None):
+        self.occupied[slot - 1] = value
+        self._observe()
+
+    def _observe(self):
+        """A node.observe_slots 와 같은 규칙: 두 칸이 배정과 같으면 경보 해제, 이동 중(대기 아님)에 다르면 경보를 건다."""
+        expected = [j is not None for j in self.slot_jobs]
+        if self.occupied == expected:
+            self.slot_alarm = False
+        elif not self.waiting and any(o is not None and o != e for o, e in zip(self.occupied, expected)):
+            self.slot_alarm = True
+
+    def _auto_sensor(self):
+        """직원이 대상 칸에 넣거나 꺼낸 것처럼 (도착 1.5초 뒤, 배속 무관)."""
+        if not (self.sensor_auto and self.waiting and self._arrived_at):
+            return
+        if time.monotonic() - self._arrived_at < 1.5:
+            return
+        t = self.target_slot()
+        if t and self.occupied[t - 1] is not None:
+            self.occupied[t - 1] = self.steps[self.current]["kind"] == PICKUP
+            self._observe()
+        self._arrived_at = None
 
     # ---------------------------------------------------------------- 상태 (A → E)
     def _snapshot(self):
@@ -311,6 +414,7 @@ class MockMissionManager:
             "steps": steps,
             "jobs": [{"job_id": j, "status": self.job_status(j)} for j in job_ids],
             "robot": {**self.robot, "at": self.at_wp, "moving_to": self.move["to"] if self.move else None},
+            **({"bag_slots": self.bag_slots()} if self.bag_sensors else {}),
         }
 
     # ---------------------------------------------------------------- 주행 흉내 (auto_run)
@@ -342,6 +446,7 @@ class MockMissionManager:
                     self.arrive_home()
             return
         if self.waiting:
+            self._auto_sensor()
             return
         goal = self.current_goal() or self.claim_next_goal()
         if goal:

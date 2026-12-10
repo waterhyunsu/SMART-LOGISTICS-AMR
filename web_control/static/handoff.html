@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#13233b">
+  <title>MOVEIT 수하물 인계</title>
+  <link rel="stylesheet" href="/handoff.css">
+</head>
+<body>
+<!-- 로봇에 가로로 붙인 휴대폰에서 현장 직원이 쓰는 화면. 지도·주문 등록·실행·복구 조작은 없다 (관제 PC 화면 /) -->
+<header>
+  <div class="brand">MOVE<i>IT</i></div><div class="title">수하물 인계</div>
+  <div class="order" id="order"></div>
+  <div class="conn off" id="conn">연결 중</div>
+  <button class="logbtn" id="logbtn" aria-label="최근 기록 보기"><span>!</span></button>
+</header>
+<main>
+  <section class="left">
+    <div class="where" id="where"></div>
+    <div class="say" id="say"></div>
+    <div class="sub" id="sub"></div>
+  </section>
+  <section class="right">
+    <div class="slots" id="slots"></div>
+    <button class="btn locked hide" id="btn" disabled></button>
+    <div class="note" id="note"></div>
+  </section>
+</main>
+
+<div class="log hide" id="log">
+  <header><div class="brand">MOVE<i>IT</i></div><div class="title">최근 기록</div>
+    <span id="log-order" style="opacity:.75;font-size:14px"></span><button class="close" id="log-close">✕ 닫기</button></header>
+  <div class="body">
+    <div class="side" id="log-side"></div>
+    <ul id="log-rows"></ul>
+  </div>
+  <div class="foot">읽기 전용입니다. 다시 보내기는 첫 화면의 버튼으로만 합니다 · 전체 기록은 관제 PC "상세 기록"</div>
+</div>
+
+<script src="/common.js"></script>
+<script src="/handoff.js"></script>
+</body>
+</html>
