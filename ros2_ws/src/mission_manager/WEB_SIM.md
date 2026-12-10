@@ -106,6 +106,15 @@ PR #25의 코드 커밋 `e5cd612`에서 Jazzy 패키지 5개를 빌드했다. `c
 격리된 공항 SIM에서 시작한다. 일반 D와 A를 중복 실행하지 않는다. 아래 명령은 저장소 루트 기준이며 터미널마다 Jazzy 환경과 같은 작업공간, LOCALHOST, 실차와 다른 ROS 도메인(0·3 제외), 공항 지도를 사용한다. C는 같은 비용표와 상한 1로 실행한다.
 
 ```bash
+# Gazebo 시작 전 준비. 공항 SIM과 D 터미널에서 같은 절대경로를 사용한다.
+plugin_build="$(mktemp -d)"
+cmake -S experiments/airport_sim/owned_follow -B "$plugin_build"
+cmake --build "$plugin_build"
+export LD_LIBRARY_PATH="$plugin_build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export MOVEIT_SIM_LEDGER="$(mktemp -d)"
+# 위 두 환경변수를 적용한 터미널에서 airport.launch.py를 실행한다.
+# D 터미널에도 동일한 MOVEIT_SIM_LEDGER 값을 설정한다(base.xml 공유).
+
 # D 전용 터미널. SIM 취소 요청을 받는 기존 실험 래퍼
 python3 experiments/airport_sim/verify_slot_stop.py d --ros-args \
   -p use_sim_time:=true -p wait_for_nav2_before_dispatch:=true \

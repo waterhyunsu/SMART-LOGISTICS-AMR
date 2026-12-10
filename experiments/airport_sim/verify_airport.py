@@ -4,7 +4,6 @@ import argparse
 import csv
 import json
 import math
-import os
 from hashlib import sha256
 from itertools import permutations
 from pathlib import Path
@@ -12,15 +11,17 @@ from time import monotonic, sleep
 
 import rclpy
 import yaml
-from compare_orders import EXTRA_ORDER, INITIAL_ORDERS
+from compare_orders import SCENARIOS
 from action_msgs.msg import GoalStatusArray
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
+from lifecycle_msgs.msg import State
 from lifecycle_msgs.srv import GetState
 from logistics_msgs.msg import TaskStep
 from mission_manager.navigation_services import NavigationServices
 from mission_manager.node import MissionManager
 from nav2_msgs.action import ComputePathToPose
+from nav2_msgs.srv import ManageLifecycleNodes
 from nav_msgs.msg import Odometry
 from rcl_interfaces.srv import GetParameters
 from rclpy.action import ActionClient
@@ -32,18 +33,11 @@ from route_optimizer.planner import segment_cost
 from sensor_msgs.msg import LaserScan
 from tf2_ros import Buffer, TransformListener
 
+from sim_environment import require_airport_sim, shutdown_service
+
+
 ASSETS = Path(__file__).resolve().parent / "assets"
 STARTUP_TIMEOUT = 45
-ONE_BAG_ORDERS = (("S1", "G2"), ("S1", "G1"))
-ONE_BAG_EXTRA = ("S2", "G1")
-TWO_SLOT_ORDERS = (("S4", "G8"), ("S3", "G7"))
-TWO_SLOT_EXTRA = ("S4", "G6")
-SCENARIOS = {
-    "two-slots": (TWO_SLOT_ORDERS, TWO_SLOT_EXTRA),
-    "one-bag": (ONE_BAG_ORDERS, ONE_BAG_EXTRA),
-    "single": ([("S4", "G8")], None),
-    "multi": (INITIAL_ORDERS, EXTRA_ORDER),
-}
 
 
 def wait(node, predicate, timeout, detail):
@@ -52,6 +46,16 @@ def wait(node, predicate, timeout, detail):
         if monotonic() >= deadline:
             raise TimeoutError(detail)
         rclpy.spin_once(node, timeout_sec=0.05)
+
+
+def wait_plan(manager, ready, phase):
+    def observed():
+        status = manager.plan_status
+        if status in ("timeout", "failed", "rejected", "recovery_required"):
+            raise RuntimeError(f"{phase}: A reported {status}; see the mission and C service logs")
+        return ready()
+
+    wait(manager, observed, 20, f"{phase} not observed within 20s")
 
 
 def result(node, future, timeout=10):
@@ -73,16 +77,74 @@ def active(node, names):
     for name in names:
         client = node.create_client(GetState, f"/{name}/get_state")
         try:
+            deadline = monotonic() + STARTUP_TIMEOUT
             wait(node, client.service_is_ready, STARTUP_TIMEOUT, f"{name} service absent")
-            def is_active():
-                if result(node, client.call_async(GetState.Request())).current_state.id == 3:
-                    return True
-                sleep(0.15)
-                return False
-
-            wait(node, is_active, STARTUP_TIMEOUT, f"{name} not active")
+            last_state = "no response"
+            while (remaining := deadline - monotonic()) > 0:
+                request = client.call_async(GetState.Request())
+                try:
+                    state = result(node, request, timeout=min(10, remaining)).current_state
+                except TimeoutError:
+                    # Only this read-only state query is repeated; discard any late reply.
+                    client.remove_pending_request(request)
+                    continue
+                last_state = state.label or str(state.id)
+                if state.id == State.PRIMARY_STATE_ACTIVE and monotonic() < deadline:
+                    break
+                sleep(min(0.15, max(0, deadline - monotonic())))
+            else:
+                raise TimeoutError(f"{name} ACTIVE not confirmed within {STARTUP_TIMEOUT}s "
+                                   f"(last observed: {last_state})")
         finally:
             node.destroy_client(client)
+
+
+def shutdown_component_state(node, component, discovery_timeout, reply_timeout):
+    service = f"/{component}/get_state"
+    reader = node.create_client(GetState, service)
+    try:
+        wait(node, reader.service_is_ready, discovery_timeout, f"Missing {component} state")
+        if node.count_services(service) != 1:
+            raise RuntimeError(f"Ambiguous {component} service in trial domain")
+        return result(node, reader.call_async(GetState.Request()),
+                      timeout=reply_timeout).current_state
+    finally:
+        node.destroy_client(reader)
+
+
+def shutdown_navigation(node, trial_id):
+    name = shutdown_service(trial_id)
+    client = node.create_client(ManageLifecycleNodes, name)
+    components = ("collision_monitor", "controller_server")
+    try:
+        wait(node, client.service_is_ready, 10, f"Missing trial service {name}")
+        request = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.SHUTDOWN)
+        future = client.call_async(request)
+        try:
+            response = result(node, future, timeout=20)
+        except TimeoutError as exc:
+            client.remove_pending_request(future)
+            # A lost reply cannot distinguish an unreceived command from a completed one.
+            observations = []
+            for component in components:
+                try:
+                    state = shutdown_component_state(node, component, 1, 2)
+                    observed = state.label or str(state.id)
+                except (TimeoutError, RuntimeError) as error:
+                    observed = f"unconfirmed ({error})"
+                observations.append(f"{component}={observed}")
+            raise TimeoutError(f"Shutdown acknowledgement missing at {name}; "
+                               + ", ".join(observations)) from exc
+        if not response.success:
+            raise RuntimeError(f"Nav2 shutdown failed at {name}")
+    finally:
+        node.destroy_client(client)
+    for component in components:
+        state = shutdown_component_state(node, component, 5, 3)
+        if state.id != State.PRIMARY_STATE_FINALIZED:
+            raise RuntimeError(f"{component} did not finalize (state {state.id})")
+    print(f"Nav2 lifecycle shutdown confirmed at {name}; collision_monitor and controller_server FINALIZED",
+          flush=True)
 
 
 def initialize(node, home):
@@ -99,7 +161,7 @@ def initialize(node, home):
     ]
     initialpose = node.create_publisher(PoseWithCovarianceStamped, "/initialpose", 10)
     try:
-        active(node, ("amcl",))
+        active(node, ("map_server", "amcl"))
         wait(node, lambda: {"/scan", "/odom"} <= observed
              and node.get_clock().now().nanoseconds > 0
              and initialpose.get_subscription_count() > 0,
@@ -230,6 +292,8 @@ def run_mission(manager, scenario, snapshot, goal_timeout, waypoints, trajectory
         stamp = Time.from_msg(message.header.stamp).nanoseconds
         position = message.pose.pose.position
         point = (position.x, position.y)
+        if not all(math.isfinite(value) for value in point):
+            raise ValueError("Invalid Gazebo world position")
         if odom is not None:
             gap = (stamp - last_stamp) / 1e9
             if not 0 < gap <= 0.25:
@@ -265,7 +329,7 @@ def run_mission(manager, scenario, snapshot, goal_timeout, waypoints, trajectory
     work = [step for number, order in enumerate(initial, 1) for step in steps(number, *order)]
     manager.register_jobs(work, "HOME", revision)
     state = manager.state
-    wait(manager, lambda: state.active_version == 1, 20, "C initial plan not applied")
+    wait_plan(manager, lambda: state.active_version == 1, "initial plan")
     slots = [None, None] if scenario == "two-slots" else None
     limit = {"one-bag": 1, "two-slots": 2}.get(scenario, 4)
     if slots is not None:
@@ -305,8 +369,8 @@ def run_mission(manager, scenario, snapshot, goal_timeout, waypoints, trajectory
                          "displacement_m": math.dist(odom, start_position)}
             work.extend(steps(len(initial) + 1, *extra))
             manager.register_jobs(work[-2:], goal.waypoint_id, revision)
-            wait(manager, lambda: manager.plan_status == "deferred"
-                 or state.active_version > goal.plan_version, 20, "C replacement plan did not arrive")
+            wait_plan(manager, lambda: manager.plan_status == "deferred"
+                      or state.active_version > goal.plan_version, "replacement plan")
             if manager.current_goal() != goal or state.active_version != goal.plan_version:
                 raise RuntimeError("Candidate replaced the moving goal")
             check_payload([goal.step_id, *manager.candidate.ordered_step_ids], state.steps, loaded,
@@ -349,11 +413,15 @@ def run_mission(manager, scenario, snapshot, goal_timeout, waypoints, trajectory
                     raise RuntimeError("Expected operator handoff after simulated beam change")
                 event["slot"] = index + 1
                 event["slots_after"] = slots.copy()
+            event["plan_version_before_handoff"] = state.active_version
+            if state.active_version != goal.plan_version:
+                raise RuntimeError("Active plan changed before operator handoff")
             answer = manager.handoff(f"event-{goal.step_id}", state.mission_id, goal.step_id)
             if answer != "accepted":
                 raise RuntimeError(f"Handoff rejected: {answer}")
-            if injection_here and state.active_version != goal.plan_version + 1:
-                raise RuntimeError("A did not apply the new plan after handoff")
+            event["plan_version_after_handoff"] = state.active_version
+            if state.active_version != goal.plan_version + (1 if injection_here else 0):
+                raise RuntimeError("Unexpected active plan after operator handoff")
             step = next(step for step in work if step.step_id == goal.step_id)
             if step.kind == TaskStep.PICKUP:
                 loaded.add(step.job_id)
@@ -389,6 +457,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     modes.add_parser("init")
+    shutdown = modes.add_parser("shutdown")
+    shutdown.add_argument("trial_id")
     costs = modes.add_parser("costs")
     costs.add_argument("output", type=Path)
     mission = modes.add_parser("mission")
@@ -397,9 +467,10 @@ def main():
     mission.add_argument("result", type=Path)
     mission.add_argument("--goal-timeout", type=float, default=240)
     args = parser.parse_args()
-    if not os.environ.get("ROS_DOMAIN_ID", "").isdigit() or (
-            os.environ.get("ROS_AUTOMATIC_DISCOVERY_RANGE") != "LOCALHOST"):
-        parser.error("Use a dedicated SIM ROS_DOMAIN_ID and LOCALHOST discovery")
+    try:
+        require_airport_sim()
+    except ValueError as exc:
+        parser.error(str(exc))
     waypoints = yaml.safe_load((ASSETS / "waypoints.yaml").read_text())["waypoints"]
     rclpy.init(args=[])
     try:
@@ -418,6 +489,8 @@ def main():
         try:
             if args.mode == "init":
                 initialize(node, waypoints["HOME"])
+            elif args.mode == "shutdown":
+                shutdown_navigation(node, args.trial_id)
             elif args.mode == "costs":
                 record_costs(node, waypoints, args.output)
             else:

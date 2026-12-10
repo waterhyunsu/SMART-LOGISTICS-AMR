@@ -1,7 +1,8 @@
 """Launch the airport world with Jazzy's packaged TurtleBot3 and Nav2."""
 
-import os
 from pathlib import Path
+from shutil import copyfile
+from runpy import run_path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
 
@@ -13,9 +14,11 @@ from launch.actions import (
     DeclareLaunchArgument,
     EmitEvent,
     ExecuteProcess,
+    GroupAction,
     IncludeLaunchDescription,
     OpaqueFunction,
     RegisterEventHandler,
+    SetEnvironmentVariable,
     TimerAction,
 )
 from launch.conditions import IfCondition, UnlessCondition
@@ -23,16 +26,48 @@ from launch.event_handlers import OnShutdown
 from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
-from launch_ros.actions import Node
+from launch_ros.actions import Node, SetRemap
+from rclpy.utilities import get_rmw_implementation_identifier
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 
 
+def lifecycle_reply_profile(environment):
+    # Preserve operator-selected DDS profiles, including the default file in the launch directory.
+    if environment.get("FASTRTPS_DEFAULT_PROFILES_FILE") or environment.get("FASTDDS_DEFAULT_PROFILES_FILE"):
+        return None
+    if environment.get("SKIP_DEFAULT_XML") == "1" or Path("DEFAULT_FASTRTPS_PROFILES.xml").exists():
+        return None
+    middleware = environment.get("RMW_IMPLEMENTATION") or get_rmw_implementation_identifier()
+    if middleware == "rmw_fastrtps_cpp":
+        return ASSETS / "lifecycle_reply_fastdds.xml"
+    return None
+
+
+def airport_pose_tree(directory):
+    # Limit the SIM acknowledgement override to the two path actions.
+    trees = Path(get_package_share_directory("nav2_bt_navigator")) / "behavior_trees"
+    source = trees / "navigate_to_pose_w_replanning_and_recovery.xml"
+    tree = ET.parse(source)
+    for name in ("ComputePathToPose", "FollowPath"):
+        action = tree.find(f".//{name}")
+        if action is None:
+            raise ValueError(f"No {name} action in {source}")
+        action.set("server_timeout", "100")  # milliseconds
+    destination = directory / "navigate_to_pose.xml"
+    tree.write(destination, encoding="utf-8")
+    return str(destination)
+
+
 def setup(context):
-    if not os.environ.get("ROS_DOMAIN_ID", "").isdigit() or (
-            os.environ.get("ROS_AUTOMATIC_DISCOVERY_RANGE") != "LOCALHOST"
-            or not os.environ.get("GZ_PARTITION")):
-        raise RuntimeError("Set a dedicated SIM ROS_DOMAIN_ID, LOCALHOST discovery and GZ_PARTITION")
+    # ros2 launch loads this file by path without adding its directory to sys.path.
+    env = run_path(str(ASSETS.parent / "sim_environment.py"))
+    env["require_airport_sim"]()
+    trial_id = LaunchConfiguration("trial_id").perform(context)
+    remaps = []
+    if trial_id:
+        remaps.append(SetRemap(src="/lifecycle_manager_navigation/manage_nodes",
+                               dst=env["shutdown_service"](trial_id)))
 
     nav2 = Path(get_package_share_directory("nav2_bringup"))
     tb3 = Path(get_package_share_directory("nav2_minimal_tb3_sim"))
@@ -79,7 +114,24 @@ def setup(context):
         "sigma_hit": 0.15,
     })
     params["controller_server"]["ros__parameters"]["general_goal_checker"]["xy_goal_tolerance"] = 0.15
+    navigator = params["bt_navigator"]["ros__parameters"]
+    if not navigator.get("default_nav_to_pose_bt_xml"):
+        navigator["default_nav_to_pose_bt_xml"] = airport_pose_tree(Path(temp.name))
+    ledger = context.environment.get("MOVEIT_SIM_LEDGER")
+    if ledger:
+        navigator.setdefault("plugin_lib_names", []).append("moveit_sim_identity")
+        copyfile(navigator["default_nav_to_pose_bt_xml"], Path(ledger) / "base.xml")
     params_path.write_text(yaml.safe_dump(params))
+
+    profile = lifecycle_reply_profile(context.environment)
+    nav2_actions = []
+    if profile is not None:
+        nav2_actions.append(SetEnvironmentVariable("FASTRTPS_DEFAULT_PROFILES_FILE", str(profile)))
+    nav2_actions.append(IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(str(nav2 / "launch" / "bringup_launch.py")),
+        launch_arguments={"map": str(ASSETS / "airport.yaml"), "use_sim_time": "true",
+                          "use_composition": "False", "params_file": str(params_path)}.items(),
+    ))
 
     return [
         RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(
@@ -101,11 +153,8 @@ def setup(context):
              parameters=[{"use_sim_time": True, "robot_description":
                           (tb3 / "urdf" / "turtlebot3_waffle.urdf").read_text()}],
              output="screen"),
-        TimerAction(period=7.0, actions=[IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(str(nav2 / "launch" / "bringup_launch.py")),
-            launch_arguments={"map": str(ASSETS / "airport.yaml"), "use_sim_time": "true",
-                              "use_composition": "False", "params_file": str(params_path)}.items(),
-        )]),
+        *remaps,
+        TimerAction(period=7.0, actions=[GroupAction(actions=nav2_actions)]),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(nav2 / "launch" / "rviz_launch.py")),
             condition=IfCondition(use_rviz),
@@ -116,6 +165,7 @@ def setup(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument("trial_id", default_value=""),
         DeclareLaunchArgument("headless", default_value="true"),
         DeclareLaunchArgument("use_rviz", default_value="false"),
         OpaqueFunction(function=setup),

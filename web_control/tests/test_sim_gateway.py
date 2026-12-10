@@ -1,11 +1,11 @@
 """SIM: E → A HTTP/JSON 게이트웨이 연결 (PR #25 WEB_SIM.md).
 
-FakeGateway 는 A `mission_web_gateway` 의 HTTP 규칙만 흉내 낸다 (web_gateway.py @ e5cd612).
-  - mission_id 가 다르거나 이미 다른 주문이 있으면 409 conflict, 잘못된 입력은 422
+FakeGateway 는 A `mission_web_gateway` 의 HTTP 주문·인계 응답 규칙을 모사한다.
+  - mission_id 가 다르거나 기존 job_id의 지점이 달라지면 409 conflict, 잘못된 입력은 422
   - 같은 주문·같은 인계를 다시 보내면 같은 응답
   - 도착 전 인계는 rejected, 같은 event_id 를 다른 단계에 쓰면 conflict
   - 복구 중 새 요청은 409 recovery_pending, 저장 예외는 503 unconfirmed
-실제 A·C·D와의 확인은 PR #25 병합 전 공동 확인 항목으로 따로 한다.
+실제 A·C·D 통합 검증 기록은 WEB_SIM.md에서 관리한다.
 """
 import asyncio
 
@@ -25,7 +25,7 @@ class FakeGateway:
     def __init__(self, mission_id="MISSION-SIM-1"):
         self.mission_id = mission_id
         self.waypoints = set(waypoint_config(AIRPORT)["pickups"] + waypoint_config(AIRPORT)["dropoffs"] + ["HOME"])
-        self.order = None            # (job_id, pickup, dropoff)
+        self.orders = {}             # job_id → (pickup, dropoff)
         self.authorized = False
         self.status = {}             # step_id → pending/executing/waiting_confirmation/completed
         self.goal = None             # {"step_id", "waypoint_id"} — HOME 복귀는 step_id None
@@ -39,14 +39,15 @@ class FakeGateway:
 
     # ----------------------------------------------------------- 로봇 진행 (A·C·D·Nav2 대신)
     def steps(self):
-        job, p, d = self.order
-        return [(f"{job}-PICKUP", "PICKUP", p), (f"{job}-DROPOFF", "DROPOFF", d)]
+        for job, (pickup, dropoff) in self.orders.items():
+            yield job, f"{job}-PICKUP", "PICKUP", pickup
+            yield job, f"{job}-DROPOFF", "DROPOFF", dropoff
 
     def arrive(self):
         """다음 목표로 출발해 도착 → 인계 대기. 인계가 끝나기 전에는 다음 목표를 내지 않는다."""
         assert self.authorized and not self.completed
         assert self.goal is None, "이전 단계 인계 전에는 다음 목표가 없어야 함"
-        for sid, _, wp in self.steps():
+        for _, sid, _, wp in self.steps():
             if self.status[sid] == "pending":
                 self.goal = {"step_id": sid, "waypoint_id": wp}
                 self.status[sid] = "waiting_confirmation"
@@ -69,19 +70,19 @@ class FakeGateway:
         self.recovery = False
 
     def state(self):
-        steps = [{"job_id": self.order[0], "step_id": sid, "kind": kind, "waypoint_id": wp,
-                  "prerequisite_ids": [] if kind == "PICKUP" else [f"{self.order[0]}-PICKUP"],
-                  "status": self.status[sid]} for sid, kind, wp in self.steps()] if self.order else []
+        steps = [{"job_id": job, "step_id": sid, "kind": kind, "waypoint_id": wp,
+                  "prerequisite_ids": [] if kind == "PICKUP" else [f"{job}-PICKUP"],
+                  "status": self.status[sid]} for job, sid, kind, wp in self.steps()]
         waiting = bool(self.goal and self.goal["step_id"] and self.status[self.goal["step_id"]] == "waiting_confirmation")
         return {"source": "SIM", "mission_id": self.mission_id,
                 "mission_status": "completed" if self.completed else ("returning_home" if self.goal and not self.goal["step_id"] else "active"),
-                "plan_status": "applied" if self.order else "idle", "cost_revision": getattr(self, "rev", "nav2-v1-test"),
-                "active_version": 1 if self.order else 0, "recovery_required": self.recovery,
+                "plan_status": "applied" if self.orders else "idle", "cost_revision": getattr(self, "rev", "nav2-v1-test"),
+                "active_version": 1 if self.orders else 0, "recovery_required": self.recovery,
                 "run_authorized": self.authorized and not self.completed and not self.recovery, "ready": True,
                 "current_goal": dict(self.goal, mission_id=self.mission_id, plan_version=1, attempt_id=None) if self.goal else None,
                 "waiting_confirmation": waiting and not self.recovery, "steps": steps,
                 "order": [s["step_id"] for s in steps if s["status"] == "pending"],
-                "jobs": [{"job_id": self.order[0], "status": "completed" if self.completed else "active"}] if self.order else []}
+                "jobs": [{"job_id": job, "status": "completed" if self.completed else "active"} for job in self.orders]}
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         import json
@@ -112,18 +113,24 @@ class FakeGateway:
     def _jobs(self, b):
         if b["pickup"] == b["dropoff"] or not {b["pickup"], b["dropoff"]} <= self.waypoints:
             return httpx.Response(422, json={"error": "invalid_input", "reason": "choose two distinct waypoints"})
-        order = (b["job_id"], b["pickup"], b["dropoff"])
-        if self.order and self.order != order:
-            return httpx.Response(409, json={"error": "conflict", "reason": "single-order mission already contains a different order"})
-        if not self.order:
-            self.order = order
-            self.status = {sid: "pending" for sid, _, _ in self.steps()}
+        job = b["job_id"]
+        route = (b["pickup"], b["dropoff"])
+        if job in self.orders:
+            if self.orders[job] != route:
+                return httpx.Response(409, json={"error": "conflict", "reason": "job_id already registered with different waypoints"})
+        elif self.recovery:
+            return httpx.Response(409, json={"error": "recovery_pending"})
+        elif self.completed or (self.goal and self.goal["step_id"] is None):
+            return httpx.Response(409, json={"error": "conflict", "reason": "mission is returning home or complete"})
+        else:
+            self.orders[job] = route
+            self.status.update({f"{job}-PICKUP": "pending", f"{job}-DROPOFF": "pending"})
         return httpx.Response(200, json={"outcome": "accepted", "mission_id": self.mission_id, "job_id": b["job_id"]})
 
     def _run(self):
         if self.recovery:
             return httpx.Response(409, json={"error": "recovery_pending", "reason": "external step reconciliation required"})
-        if self.completed or not self.order:
+        if self.completed or not self.orders:
             return httpx.Response(200, json={"outcome": "rejected", "reason": "mission is complete or empty"})
         if self.authorized:
             return httpx.Response(200, json={"outcome": "accepted", "reason": "already authorized"})
@@ -190,6 +197,154 @@ def test_sim_rejects_gate_as_pickup_before_calling_a(sim, gw):
 
 
 # ----------------------------------------------------------------- 완료 기준 (WEB_SIM.md)
+@pytest.mark.parametrize("observation", ["recovering", "another_mission", "offline", "missing_flag", "null_flag"])
+def test_restart_preserves_held_order_and_handoff_until_same_mission_is_clear(db_path, gw, observation):
+    def open_web(handler):
+        client = HttpMissionClient("http://a", transport=httpx.MockTransport(handler))
+        return TestClient(create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False))
+
+    with open_web(gw.handle) as http:
+        order_and_run(http, gw)
+        job = next(iter(gw.orders))
+        gw.arrive()
+        gw.restart_a()
+        pending_job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
+        pending_handoff = http.post("/api/handoffs", json={
+            "mission_id": gw.mission_id, "step_id": job + "-PICKUP",
+        }).json()
+        assert pending_job["status"] == pending_handoff["status"] == "RECOVERY_PENDING"
+
+    def observe(request):
+        if request.url.path == "/v1/state":
+            if observation == "offline":
+                raise httpx.ConnectError("offline", request=request)
+            state = gw.state()
+            if observation == "another_mission":
+                state.update(mission_id="other", recovery_required=False)
+            elif observation == "missing_flag":
+                del state["recovery_required"]
+            elif observation == "null_flag":
+                state["recovery_required"] = None
+            return httpx.Response(200, json=state)
+        return gw.handle(request)
+
+    job_posts, handoff_posts = list(posts(gw, "/v1/jobs")), list(posts(gw, "/v1/handoffs"))
+    with open_web(observe) as http:
+        assert http.get("/api/recovery").json() == {"job_requests": 0, "handoffs": 0}
+        svc = http.app.state.svc
+        state = http.get("/api/state").json()
+        if state["a_connected"]:
+            assert asyncio.run(svc.sync_with_a(state["a_state"], min_interval=0)) == 0
+        assert svc.get_job_request(pending_job["request_id"])["status"] == "RECOVERY_PENDING"
+        assert svc.get_handoff(pending_handoff["event_id"])["status"] == "RECOVERY_PENDING"
+        for path, key in [("job-requests", pending_job["request_id"]), ("handoffs", pending_handoff["event_id"])]:
+            held = http.post(f"/api/{path}/{key}/retry").json()
+            assert (held["status"], held["attempts"]) == ("RECOVERY_PENDING", 1)
+        assert posts(gw, "/v1/jobs") == job_posts and posts(gw, "/v1/handoffs") == handoff_posts
+        gw.d_confirms()
+        assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=0)) == 2
+        assert posts(gw, "/v1/jobs")[-1] == job_posts[-1]
+        assert posts(gw, "/v1/handoffs")[-1] == handoff_posts[-1]
+        assert svc.get_job_request(pending_job["request_id"])["status"] == "ACCEPTED"
+        assert svc.get_handoff(pending_handoff["event_id"])["status"] == "ACCEPTED"
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("older", ["job", "handoff", "tie"])
+def test_replay_uses_recorded_order_across_orders_and_handoffs(db_path, gw, restart, older):
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(gw.handle))
+    with TestClient(create_app(db_path, client, "SIM", False)) as http:
+        order_and_run(http, gw)
+        sid = gw.arrive()
+        gw.restart_a()
+        job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
+        event = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": sid}).json()
+        db = http.app.state.db
+        db.execute("UPDATE job_requests SET created_at=? WHERE request_id=?",
+                   ("02" if older == "handoff" else "01", job["request_id"]))
+        db.execute("UPDATE handoff_events SET created_at=? WHERE event_id=?",
+                   ("02" if older == "job" else "01", event["event_id"]))
+        gw.d_confirms()
+        begin = len(gw.requests)
+        later = (f"/api/job-requests/{job['request_id']}/retry" if older == "handoff"
+                 else f"/api/handoffs/{event['event_id']}/retry")
+        assert http.post(later).json()["attempts"] == 1
+        if restart:
+            asyncio.run(http.app.state.svc.recover())
+        else:
+            asyncio.run(http.app.state.svc.sync_with_a(gw.state()))
+        sent = [path for method, path, _ in gw.requests[begin:] if method == "POST"]
+        assert sent == (["/v1/handoffs", "/v1/jobs"] if older == "handoff" else ["/v1/jobs", "/v1/handoffs"])
+
+
+def test_unconfirmed_older_order_holds_later_handoff_until_next_sync(db_path, gw):
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(gw.handle))
+    with TestClient(create_app(db_path, client, "SIM", False)) as http:
+        order_and_run(http, gw)
+        sid = gw.arrive()
+        gw.restart_a()
+        job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
+        event = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": sid}).json()
+        gw.d_confirms()
+        svc = http.app.state.svc
+        gw.fail_next = True  # A returns 503 before applying the oldest request.
+        assert asyncio.run(svc.sync_with_a(gw.state())) == 1
+        assert svc.get_job_request(job["request_id"])["status"] == "UNCONFIRMED"
+        assert svc.get_handoff(event["event_id"])["attempts"] == 1
+        assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=60)) == 0
+        assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=0)) == 2
+        assert svc.get_handoff(event["event_id"])["status"] == "ACCEPTED"
+
+
+def test_order_awaiting_mission_identity_precedes_held_handoff(db_path, gw):
+    state_offline = False
+
+    def handle(request):
+        if state_offline and request.url.path == "/v1/state":
+            raise httpx.ConnectError("state unavailable", request=request)
+        return gw.handle(request)
+
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(handle))
+    with TestClient(create_app(db_path, client, "SIM", False)) as http:
+        order_and_run(http, gw)
+        sid = gw.arrive()
+        gw.restart_a()
+        state_offline = True
+        job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
+        assert job["mission_id"] is None and job["status"] == "UNCONFIRMED"
+        event = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": sid}).json()
+        assert event["status"] == "RECOVERY_PENDING"
+        gw.d_confirms()
+        svc = http.app.state.svc
+        assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=0)) == 1
+        assert svc.get_handoff(event["event_id"])["attempts"] == 1
+        state_offline = False
+        assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=0)) == 2
+        assert svc.get_job_request(job["request_id"])["mission_id"] == gw.mission_id
+        assert svc.get_handoff(event["event_id"])["status"] == "ACCEPTED"
+
+
+def test_interrupted_handoff_remains_retryable_after_older_order_times_out(db_path, gw):
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(gw.handle))
+    with TestClient(create_app(db_path, client, "SIM", False)) as http:
+        order_and_run(http, gw)
+        sid = gw.arrive()
+        gw.restart_a()
+        job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
+        event = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": sid}).json()
+        # Recreate E's on-disk state when killed between insertion and the first POST.
+        http.app.state.db.execute("UPDATE handoff_events SET status='PENDING_SEND', attempts=0 WHERE event_id=?",
+                                  (event["event_id"],))
+        gw.d_confirms()
+        gw.fail_next = True
+        svc = http.app.state.svc
+        assert asyncio.run(svc.recover()) == {"job_requests": 1, "handoffs": 0}
+        assert svc.get_handoff(event["event_id"])["attempts"] == 0
+        assert asyncio.run(svc.sync_with_a(gw.state())) == 2
+        assert svc.get_job_request(job["request_id"])["status"] == "ACCEPTED"
+        assert svc.get_handoff(event["event_id"])["status"] == "ACCEPTED"
+
+
 def test_one_order_s4_to_g8_load_unload_and_home(sim, gw):
     order_and_run(sim, gw)
     job_body = posts(gw, "/v1/jobs")[0]
@@ -301,7 +456,7 @@ def test_concurrent_job_retry_cannot_change_mission(db_path, gw, first_unconfirm
                 assert first["status"] == ("UNCONFIRMED" if first_unconfirmed else "CONFLICT")
                 release_retry.set()
 
-            assert gw.order is None, "the old order was accepted into the new mission"
+            assert not gw.orders, "the old order was accepted into the new mission"
             sent = posts(gw, "/v1/jobs")
             assert len(sent) == (2 if first_unconfirmed else 1)
             assert all(body["mission_id"] == original_mission and body["job_id"] == first["job_id"] for body in sent)
@@ -312,6 +467,68 @@ def test_concurrent_job_retry_cannot_change_mission(db_path, gw, first_unconfirm
             db.close()
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+
+
+@pytest.mark.parametrize("fault", ["truncated", "missing_outcome", "wrong_mission", "wrong_job", "unknown_409"])
+def test_invalid_job_receipt_stays_open_until_matching_ack(db_path, gw, fault):
+    def reply(request):
+        response = gw.handle(request)
+        if request.url.path == "/v1/jobs" and len(posts(gw, "/v1/jobs")) == 1:
+            receipt = response.json()
+            if fault == "unknown_409":
+                return httpx.Response(409, json=["unknown"])
+            if fault == "truncated":
+                return httpx.Response(200, content=b'{"outcome":')
+            if fault == "missing_outcome":
+                del receipt["outcome"]
+            elif fault == "wrong_mission":
+                receipt["mission_id"] = "another-mission"
+            else:
+                receipt["job_id"] = "another-job"
+            return httpx.Response(200, json=receipt)
+        return response
+
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(reply))
+    with TestClient(create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False)) as http:
+        first = http.post("/api/job-requests", json={"pickup": "S4", "dropoff": "G8"}).json()
+        assert first["status"] == "UNCONFIRMED"
+        assert len(gw.orders) == 1
+        service = http.app.state.svc
+        assert asyncio.run(service.sync_with_a(gw.state(), min_interval=0)) == 1
+        sent = posts(gw, "/v1/jobs")
+        assert len(sent) == 2 and sent[0] == sent[1]
+        assert len(gw.orders) == 1
+        assert service.get_job_request(first["request_id"])["status"] == "ACCEPTED"
+
+
+def test_malformed_state_and_run_reply_remain_unconfirmed(db_path):
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={})))
+    with TestClient(create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False)) as http:
+        assert not http.get("/api/state").json()["a_connected"]
+        assert http.post("/api/mission/run", json={"mission_id": "M"}).status_code == 504
+
+
+def test_invalid_handoff_receipt_reconciles_with_original_event(db_path, gw):
+    def reply(request):
+        response = gw.handle(request)
+        if request.url.path == "/v1/handoffs" and len(posts(gw, "/v1/handoffs")) == 1:
+            return httpx.Response(200, json={"outcome": ["accepted"]})
+        return response
+
+    client = HttpMissionClient(transport=httpx.MockTransport(reply))
+    with TestClient(create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False)) as http:
+        order_and_run(http, gw)
+        step = gw.arrive()
+        event = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+        assert event["status"] == "UNCONFIRMED"
+        assert gw.accepted == [event["event_id"]]
+        service = http.app.state.svc
+        assert asyncio.run(service.sync_with_a(gw.state(), min_interval=0)) == 1
+        sent = posts(gw, "/v1/handoffs")
+        assert len(sent) == 2 and sent[0] == sent[1]
+        assert gw.accepted == [event["event_id"]]
+        assert service.get_handoff(event["event_id"])["status"] == "ACCEPTED"
 
 
 def test_503_unconfirmed_is_not_failure(sim, gw):
@@ -341,10 +558,81 @@ def test_run_during_recovery_is_503_to_browser(sim, gw):
 
 
 # ----------------------------------------------------------------- 충돌·입력 오류
-def test_second_different_order_is_conflict(sim, gw):
+def test_two_orders_and_reuse_of_a_job_id(sim, gw):
     order_and_run(sim, gw)
-    r = sim.post("/api/job-requests", json={"pickup": "S1", "dropoff": "G5"})
-    assert r.json()["status"] == "CONFLICT" and "single-order" in r.json()["reason"]
+    first_step = gw.arrive()
+    second = sim.post("/api/job-requests", json={"pickup": "S1", "dropoff": "G5"}).json()
+    assert second["status"] == "ACCEPTED"
+    original = posts(gw, "/v1/jobs")[-1]
+    for body, expected in [(original, 200), (dict(original, dropoff="G8"), 409)]:
+        response = gw.handle(httpx.Request("POST", "http://a/v1/jobs", json=body))
+        assert response.status_code == expected
+    assert len(gw.state()["steps"]) == 4 and gw.goal["step_id"] == first_step
+
+
+def test_browser_replay_and_new_order_on_same_route(sim, gw):
+    body = {"pickup": "S4", "dropoff": "G8", "intent_id": "a" * 32}
+    first = sim.post("/api/job-requests", json=body).json()
+    replay = sim.post("/api/job-requests", json=body).json()
+    assert replay == first
+    assert sim.post("/api/job-requests", json=dict(body, dropoff="G5")).status_code == 409
+    assert len(posts(gw, "/v1/jobs")) == 1
+    other = sim.post("/api/job-requests", json=dict(body, intent_id="b" * 32)).json()
+    assert other["status"] == "ACCEPTED" and other["job_id"] != first["job_id"]
+    assert len(gw.state()["steps"]) == 4
+
+
+def test_same_browser_intent_during_first_send_and_after_restart(db_path, gw):
+    async def scenario():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed(request):
+            response = gw.handle(request)
+            if request.url.path == "/v1/jobs":
+                started.set()
+                await release.wait()
+            return response
+
+        client = HttpMissionClient("http://a", transport=httpx.MockTransport(delayed))
+        db = Database(db_path)
+        intent = "c" * 32
+        try:
+            svc = RequestService(db, client)
+            async with asyncio.TaskGroup() as group:
+                first = group.create_task(svc.request_job("S4", "G8", intent_id=intent))
+                await started.wait()
+                duplicate = await svc.request_job("S4", "G8", intent_id=intent)
+                assert duplicate["status"] == "PENDING_SEND"
+                release.set()
+            accepted = first.result()
+            assert accepted["status"] == "ACCEPTED" and duplicate["job_id"] == accepted["job_id"]
+            db.close()
+            db = Database(db_path)
+            reopened = RequestService(db, client)
+            assert await reopened.request_job("S4", "G8", intent_id=intent) == accepted
+            assert len(posts(gw, "/v1/jobs")) == 1
+        finally:
+            await client.stop()
+            db.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+
+
+def test_job_sync_only_after_same_mission_recovers(sim, gw):
+    order_and_run(sim, gw)
+    gw.arrive()
+    gw.restart_a()
+    row = sim.post("/api/job-requests", json={"pickup": "S1", "dropoff": "G5"}).json()
+    assert row["status"] == "RECOVERY_PENDING"
+    sync = sim.app.state.svc.sync_with_a
+    assert asyncio.run(sync(gw.state(), min_interval=0)) == 0
+    gw.d_confirms()
+    assert asyncio.run(sync(dict(gw.state(), mission_id="other"), min_interval=0)) == 0
+    assert asyncio.run(sync(gw.state(), min_interval=0)) == 1
+    assert posts(gw, "/v1/jobs")[-2] == posts(gw, "/v1/jobs")[-1]
+    assert sim.app.state.svc.get_job_request(row["request_id"])["status"] == "ACCEPTED"
+    assert asyncio.run(sync(gw.state(), min_interval=0)) == 0
+    assert len(gw.state()["steps"]) == 4 and not gw.authorized
 
 
 def test_stale_mission_id_on_run_is_409(sim, gw):
@@ -536,7 +824,7 @@ def test_resume_is_forwarded_once_without_automatic_retry(tmp_path):
 
     def handler(req):
         if req.method == "GET":
-            return httpx.Response(200, json={"bag_resume": {"slots": [1], "ready": True}})
+            return httpx.Response(200, json={"mission_id": "m", "bag_resume": {"slots": [1], "ready": True}})
         assert req.url.path == "/v1/resume"
         sent.append(json.loads(req.content))
         if len(sent) == 1:

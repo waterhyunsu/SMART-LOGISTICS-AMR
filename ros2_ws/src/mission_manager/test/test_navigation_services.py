@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -68,7 +68,8 @@ def run_process(stack, tmp_path, namespace, name, params):
 
 @pytest.mark.parametrize('mode,result_error,d_accept_timeout,expected', [
     ('succeed', False, 0.6, NavigationObservation.ARRIVED),
-    ('abort', False, 0.6, NavigationObservation.NO_ACTIVE_GOAL),
+    ('abort', False, 0.6, NavigationObservation.UNKNOWN),
+    ('reject', False, 0.6, NavigationObservation.NO_ACTIVE_GOAL),
     ('no_response', False, 0.6, NavigationObservation.UNKNOWN),
     ('succeed', True, 0.6, NavigationObservation.UNKNOWN),
     ('no_response', False, 10.0, NavigationObservation.UNKNOWN),
@@ -145,7 +146,9 @@ def test_gate1_separate_processes(tmp_path, monkeypatch, mode, result_error, d_a
         assert goal_id in d_log.read_text()
         assert '누적 Nav2 송신 1회' in d_log.read_text()
         assert '누적 Nav2 송신 2회' not in d_log.read_text()
-        if mode != 'no_response':
+        if mode == 'reject':
+            assert '[MOCK] 거절' in nav_log.read_text() and '[EXEC]' not in nav_log.read_text()
+        elif mode != 'no_response':
             assert f'받은 UUID={goal_id}' in nav_log.read_text()
         if expected is NavigationObservation.UNKNOWN:
             stop_d()
@@ -204,14 +207,30 @@ def test_fast_d_restart_holds_the_same_goal(tmp_path, monkeypatch):
         until(executor, lambda: 'ACCEPTED → A handled=True' in first_log.read_text())
         goal_id = node.state.nav_goal_id
 
+        # Finish a successful lookup with the old D before pausing A. An
+        # in-flight lookup could time out instead of exercising the new D.
+        until(executor, lambda: adapter._dispatch is not None
+              and adapter._dispatch.next_lookup_at > monotonic()
+              and adapter._dispatch.lookup is None)
+
         # Overlap discovery so the A client never sees both D services disappear.
         restarted = tmp_path / 'restarted'
         restarted.mkdir()
         _, restarted_log = run_process(stack, restarted, namespace, 'd', d_args)
-        until(executor, lambda: 'dispatch_goal 서비스 공개' in restarted_log.read_text())
+        # Wait for A's graph to see both endpoints. Leave A's executor paused
+        # during the overlap so a liveness lookup only runs after the old D exits.
+        names = (adapter.dispatch_client.srv_name, adapter.lookup_client.srv_name)
+        deadline = monotonic() + 12
+        while any(node.count_services(name) != 2 for name in names):
+            assert monotonic() < deadline, "A did not discover both D servers"
+            sleep(0.02)
         stop_d()
-        assert adapter.dispatch_client.service_is_ready()
-        assert adapter.lookup_client.service_is_ready()
+        # Graph discovery can precede DDS matching. Resume A only once its
+        # clients can actually call the replacement, to exercise UNKNOWN.
+        deadline = monotonic() + 12
+        while not (adapter.dispatch_client.service_is_ready() and adapter.lookup_client.service_is_ready()):
+            assert monotonic() < deadline, "A clients did not match the replacement D"
+            sleep(0.02)
         until(executor, lambda: node.state.recovery_required, timeout=8)
         assert any('[lookup_goal]' in line and goal_id in line and '→ UNKNOWN' in line
                    for line in restarted_log.read_text().splitlines())

@@ -11,6 +11,16 @@ from route_optimizer.planner import build_order, find_best_order, segment_cost
 # The SIM harness checks four virtual bags before executing a plan.
 INITIAL_ORDERS = (("S1", "G5"), ("S3", "G1"), ("S2", "G6"), ("S4", "G8"))
 EXTRA_ORDER = ("S2", "G7")
+ONE_BAG_ORDERS = (("S1", "G2"), ("S1", "G1"))
+ONE_BAG_EXTRA = ("S2", "G1")
+TWO_SLOT_ORDERS = (("S4", "G8"), ("S3", "G7"))
+TWO_SLOT_EXTRA = ("S4", "G6")
+SCENARIOS = {
+    "two-slots": (TWO_SLOT_ORDERS, TWO_SLOT_EXTRA),
+    "one-bag": (ONE_BAG_ORDERS, ONE_BAG_EXTRA),
+    "single": ([("S4", "G8")], None),
+    "multi": (INITIAL_ORDERS, EXTRA_ORDER),
+}
 
 
 def planned_distances(order, waypoints, costs, *, start, loaded=()):
