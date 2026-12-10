@@ -1,5 +1,7 @@
 # web_control — E 웹 관제 (FastAPI·SQLite)
 
+**S24 현장 화면 작업 전** [두 칸 화면 가이드 §5](../docs/TEAM_GUIDES/E_TWO_SLOT_UI.md#5-s24-재적재-확인-및-출발-공항-sim)를 먼저 읽는다. 가방 이탈 후 재출발은 전용 API를 한 번만 호출한다.
+
 E 가이드([E_WEB_DASHBOARD.md](../docs/TEAM_GUIDES/E_WEB_DASHBOARD.md)) 1·2번 범위와 최소 관제 화면.
 
 - **Job 요청과 인계 요청을 분리**해 각각 E가 ID(`request_id`, `event_id`)를 발급하고 **전송 전에 SQLite에 기록**한다.
@@ -41,9 +43,10 @@ python experiments/airport_sim/verify_browser_order.py --port 8000
 | 화면 갱신 | `GET /v1/state` | `a_state`에 그대로 넣음 |
 | 주문 등록 | `POST /v1/jobs` `{mission_id, job_id, pickup, dropoff}` | 처음 보내기 전에 `/v1/state`의 `mission_id`를 읽어 기록에 저장, 재전송에도 같은 값 |
 | 미션 실행 | `POST /v1/run` `{mission_id}` | A가 허용 여부 결정 |
+| 재적재 후 출발 | `POST /v1/resume` `{mission_id, attempt_id}` | `POST /api/mission/resume`에서 전달. 자동 재전송 금지 |
 | 적재·하역 확인 | `POST /v1/handoffs` `{mission_id, step_id, event_id}` | 끊기면 같은 세 ID로 재전송 |
 
-- 응답: 409 `conflict` → `CONFLICT`, 409 `recovery_pending` → `RECOVERY_PENDING`, 422 → `REJECTED`, 503·5xx·시간 초과·연결 끊김 → `UNCONFIRMED`(같은 요청 재전송)
+- 주문·인계 응답: 409 `conflict` → `CONFLICT`, 409 `recovery_pending` → `RECOVERY_PENDING`, 422 → `REJECTED`, 503·5xx·시간 초과·연결 끊김 → `UNCONFIRMED`(같은 요청 재전송)
 - 결과 미확인(`UNCONFIRMED`) 주문·인계는 A가 다시 응답하면 자동 동기화(`AUTO_SYNC`, 2초 간격)로 같은 ID를 재전송한다. 화면의 재전송 버튼으로 바로 보낼 수도 있다. 복구 대기는 A 복구가 끝난 뒤 재전송
 - 시작 지점·비용표 버전은 **A가 정한다** (E가 보내지 않음, 화면은 `a_state.cost_revision` 표시)
 - 주문 수락은 응답의 `mission_id`와 `job_id`가 요청과 일치할 때 확정한다. 깨지거나 다른 주문을 가리키는 응답은 결과 미확인으로 남겨 같은 ID로 다시 확인한다.
@@ -319,14 +322,50 @@ python3 -m pytest -q tests      # lark 오류가 나면: pip install lark
 | `test_after_completion_run_is_rejected_and_same_order_replays` | 완료 후 실행 요청 거부, 최종 결과가 있는 주문은 다시 보내지 않음 |
 | `test_sim_serves_airport_map_for_background` / `test_mock_has_no_map` | SIM은 공항 지도 원본(PGM)과 해상도·원점을 화면에 제공, MOCK은 지도 없음 |
 
+## PC 관제 화면 (적재함 2칸)
+
+개발 요청서([E_TWO_SLOT_UI.md](../docs/TEAM_GUIDES/E_TWO_SLOT_UI.md), PR #32) 1절 기준으로 `/` 화면을 개편했다. 기존 주문 등록·여러 주문·인계·재전송 기능은 그대로다.
+
+- 상단: 환경(MOCK / 공항 SIM), A 연결, 웹 연결을 따로 표시. 복구 중·칸 불일치·결과 미확인 요청은 주황 표시로 우선
+- 카메라 영역을 없애고 지도를 넓힘. 실제 위치가 없는 SIM은 현재 목표와 A가 승인한 방문 순서만 표시
+- 진행 중인 주문: 구간, 상태, 인계 버튼(칸 번호 포함), 적재함 1·2번(센서 감지 + 확정 주문), 운행 승인
+- 주문 표에 배정 칸, 최근 인계·오류·재전송 목록. 미션 UUID·비용표·전체 발신 기록은 **상세 기록**에
+- 인계 버튼 판정은 `static/common.js`의 `judgeHandoff()` — 현장 인계 화면(`/handoff`)과 같이 쓴다
+  - A `bag_slots.handoff_ready`가 참이고 칸 불일치·미확인·복구·연결 끊김·결과 미확인 요청이 없을 때만 켜짐
+  - `bag_slots`가 없으면(센서 미사용) 기존 수동 인계
+  - 누르면 바로 잠그고, 응답 뒤 `/api/state`로 다시 조회한 다음 풀림
+- 주문 등록은 PR #34 규칙 그대로: 누를 때 `intent_id`를 만들어 탭에 보관, 응답을 못 받으면 **같은 요청 확인**, 접수 뒤 **같은 구간 새 주문 작성**. 웹 연결이 끊기면 마지막 상태를 흐리게 보이고 실행 요청·주문 등록을 잠근다
+- 정지 배너는 종류별로 안내: 가방 이탈(재출발은 현장 화면), 칸 경보로 정지, **칸은 원래대로인데 정지가 남음**(현재 A에 푸는 절차 없음 → 관제 확인), **HOME 복귀 중 정지**, 그 밖 복구(10초 넘으면 '복구 지연')
+- **운행 기록**: E가 A 상태 변화(정지·해제, 칸 경보·해제, 센서 신호 없음·다시 받음, A 응답 없음·다시 받음, 도착, 완료, 계획 거부·시간 초과)를 SQLite `state_events`에 남겨 최근 기록에 같이 보여 준다. **기록 내려받기 (CSV)** = 상태·주문·인계를 시간순 한 표(엑셀용 BOM). E가 상태를 확정하지 않고 A 값의 변화만 적는다
+- 연결 감지: 서버는 바뀐 것이 없어도 2초마다 상태를 다시 보낸다(`KEEPALIVE_SEC`). PC·휴대폰은 6초 동안 받지 못하면 연결 끊김으로 보고 잠근 뒤 다시 연결한다(와이파이가 조용히 끊기는 경우)
+
+MOCK 가상 적재함(`MOCK_BAG_SLOTS`, 기본 켬)은 A PR #32 `node.slot_status`·`handoff`·`claim_next_goal` 규칙을 따른다: 센서 조건이 맞지 않은 인계는 `rejected`, 칸이 배정과 다르면 출발·실행 요청 거부. 두 칸 시연이 되도록 MOCK 계획은 "칸이 남으면 수거 먼저" 단순 규칙을 쓴다(C 최적화 아님).
+
+## 현장 인계 화면 `/handoff` (갤럭시 S24 가로)
+
+로봇에 가로로 붙인 휴대폰에서 현장 직원이 적재·하역만 확인하는 화면이다. PC 관제와 **같은 서버·같은 API**를 쓰고, 버튼 판정도 같은 `common.js judgeHandoff()`를 쓴다(센서 필수).
+
+- 주소: `http://<E 서버 IP>:8000/handoff` (휴대폰과 E 서버가 같은 와이파이)
+- 한 화면에 현재 지점, 주문 번호(주문 ID 뒤 4자리, 예 `#B36D`)·구간, 대상 칸, 안내 문구, 큰 버튼 하나(높이 84px)
+- 이동·HOME 복귀 중에는 버튼 없이 안내만. 도착하면 대상 칸 센서 조건이 맞을 때만 "n번 칸 적재/하역 확인"이 켜진다
+- 누르면 바로 "확인 중"으로 잠기고, 응답 뒤 `/api/state`와 기록을 대조한 다음 풀린다. 결과를 모르면 "같은 요청 다시 보내기" 버튼 하나만(같은 event_id)
+- 연결 끊김, A 응답 없음, A 복구 중, 센서 미확인, 잘못된 칸 변경, 센서 미연동은 원인을 표시하고 잠근다. 웹이 직접 주행을 재개하지 않는다
+- 가방 이탈 후 재출발 (PR #33, 공항 SIM 전용): A가 `bag_resume`을 줄 때만 "N번 칸 가방이 빠졌습니다"를 표시하고, `bag_resume.ready`일 때만 **재적재 확인 및 출발** 버튼 하나를 켠다. 누른 순간의 `mission_id`·`attempt_id`로 `POST /api/mission/resume`을 한 번만 보낸다(자동 재전송·자동 호출 없음). 409는 상태를 다시 읽고, 504·응답 유실은 "결과 확인 중"으로 잠근 뒤 상태를 읽는다. PC 관제에는 표시만 하고 버튼은 두지 않는다
+- 오른쪽 위 `!`: 이 미션의 최근 기록(읽기 전용, 알림 표시 없음). 인계·주문 기록 + 운행 기록 + 이 단말의 연결 기록
+- 정지 안내: 칸 경보로 정지(되돌릴 칸 표시), 칸은 원래대로인데 정지가 남음·HOME 복귀 중 정지·10초 넘는 복구 → "관제 담당자에게 알려 주세요"
+- 확인한 화면 크기: 800×360, 780×300(주소창 보임), 780×360, 915×412, 740×340 — 넘침 없음. 실제 S24에서는 아직 확인하지 않았다
+
 ## API (브라우저 → E)
 
 | 메서드 | 경로 | 설명 |
 |---|---|---|
 | GET | `/api/config` | 실행 모드, 지점, 수거·전달 후보(`pickups`, `dropoffs`), 지점 출처, 시작 지점·비용표(SIM은 null = A가 정함), 배경 지도(`map`) |
 | GET | `/api/map/image` | 배경 지도 원본 PGM (지도가 없으면 404) |
+| GET | `/handoff` | 현장 인계 화면 (휴대폰 가로) |
 | GET | `/api/state` | A 상태(`a_state`: A 상태 값 그대로) + E 발신 기록 |
-| WS | `/ws` | 위 상태를 변경 시 전송 |
+| GET | `/api/events?limit=` | 운행 기록 (최근 것부터, 기본 200) |
+| GET | `/api/events.csv` | 운행 기록 + 주문 + 인계 기록 내려받기 (CSV) |
+| WS | `/ws` | 위 상태를 변경 시 전송 + 바뀐 것이 없어도 2초마다 재전송 |
 | POST | `/api/job-requests` `{pickup, dropoff}` | Job 요청. 선택 필드 `intent_id`는 소문자 16진수 32자리 |
 | POST | `/api/job-requests/{request_id}/retry` | 같은 ID 재전송 |
 | POST | `/api/mission/run` `{mission_id}` | 미션 실행 요청 (INTERFACES §11.1). A가 허용 여부 결정 (SIM: A `POST /v1/run`) |
@@ -334,6 +373,7 @@ python3 -m pytest -q tests      # lark 오류가 나면: pip install lark
 | POST | `/api/handoffs/{event_id}/retry` | 같은 event_id 재전송 (최종 결과가 있으면 재전송하지 않음) |
 | GET | `/api/recovery` | 시작 시 실제 재전송을 시도한 주문·인계 건수 (보류 건 제외) |
 | POST | `/api/mock/faults` | MOCK 전용 결함 주입 (`drop_next_ack`, `timeout_next`, `not_ready`) |
+| POST | `/api/mock/sensors` `{slot, value}` / `{auto}` / `{enabled}` | MOCK 전용 가상 적재함 센서. `value` true 감지 / false 비어 있음 / null 미확인. `auto`: 도착 1.5초 뒤 대상 칸 자동 변경. `enabled:false`: 센서 미연동(`bag_slots` 없음) |
 
 ## 구조
 
@@ -342,6 +382,7 @@ web_control/
 ├── app/
 │   ├── main.py             # FastAPI, create_app() 팩토리 (테스트에서 임시 DB·대역 주입)
 │   ├── db.py               # SQLite: job_requests, handoff_events
+│   ├── timeline.py         # 운행 기록 (A 상태 변화 → state_events)
 │   ├── requests_service.py # 기록 → 전송 → 결과 / 재전송 / 재시작 복구
 │   ├── mission_client.py   # E→A 계약 (A register_jobs·handoff 모양의 Protocol)
 │   ├── http_mission.py     # SIM: A HTTP/JSON 게이트웨이 어댑터 (WEB_SIM.md)
@@ -358,5 +399,8 @@ web_control/
   SIM에서는 이 해석을 쓰지 않는다 (WEB_SIM.md).
 - A·E 재시작 후 DB·미션 상태 대조는 SIM(VM)에서 했다(A 같은 DB 재시작, E 재시작 복구, 같은 ID 재전송 1회 반영). 가이드의 반복 대조 자동화는 하지 않았다.
 - 카메라·로봇 실시간 위치 표시는 토픽(P-005) 결정 후. A 게이트웨이 상태에는 로봇 위치가 없어 SIM 화면은 지점·현재 목표·남은 계획만 표시한다.
+- **두 칸 화면의 실제 A 연결:** VM(2코어, 12/08~10)에서 확인함 — slot_lab(실제 A + 가짜 주행): A `verify_browser.py` PASS, 1~11단계·경보 유지·시나리오 97개 중 96개(실패 1건은 시험 스크립트 옛 문구), 공항 SIM(Gazebo·Nav2, `--sim-bag-stop`): 재출발 승인 화면·이동 중 주문 추가 통과. 남은 것: 적재 전 빈 칸 감지로 정지하면 꺼내도 A가 정지를 풀지 않고 `bag_resume`도 주지 않아 현장에서 풀 방법이 없음(A 확인 필요, 화면은 '관제 담당자에게' 안내), 재출발 `ready`가 1~3초마다 잠깐 거짓(고부하 VM 측정), 인계 거부 응답에 사유 없음
+- **센서 한계:** 적외선은 칸이 가려졌는지만 안다. 무엇이 들어 있는지·맞는 가방인지는 모른다 (화면 문구도 '감지됨'으로 표현)
+- **현장 인계 화면 실기기:** 갤럭시 S24 실제 화면·터치는 아직 확인하지 않았다 (브라우저 크기 맞춤 시험만)
 - 가이드 3번 중 **B·C·D 실험 레코드의 환경·설정 버전별 저장·조회**는 다음 PR. (인계 대기/이동 중 구분 표시는 있음)
 - 다음 PR 후보(VM에서 시험한 기능): 미션 기록 패널, A 거부 사유를 쉬운 말로 표시, 비용표 기반 계획·빈 차 거리 표시
