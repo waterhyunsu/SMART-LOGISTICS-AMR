@@ -7,6 +7,7 @@ E 동작           요청
   화면 갱신       GET  /v1/state
   주문 등록       POST /v1/jobs      {"mission_id", "job_id", "pickup", "dropoff"}
   미션 실행       POST /v1/run       {"mission_id"}
+  재적재 후 출발  POST /v1/resume    {"mission_id", "attempt_id"} (자동 재전송 금지)
   적재·하역 확인  POST /v1/handoffs  {"mission_id", "step_id", "event_id"}
 
 응답 → E 처리
@@ -14,7 +15,7 @@ E 동작           요청
   409 error=conflict          MissionConflict    (다른 미션 ID, 등록된 주문과 다른 내용)
   409 error=recovery_pending  MissionRecoveryPending (복구 끝난 뒤 같은 요청 재전송)
   422 / 415 / 그 밖의 4xx      MissionInputError
-  503(error=unconfirmed)·5xx·시간 초과·연결 끊김  MissionTimeout (결과 미확인 → 같은 요청 재전송)
+  503(error=unconfirmed)·5xx·시간 초과·연결 끊김  MissionTimeout (결과 미확인 → 주문·인계만 같은 요청 재전송)
 
 "중복" 같은 문구만 보고 접수 성공으로 처리하지 않는다. 같은 주문·인계를 다시 보내면 A가 같은 응답을 준다.
 게이트웨이는 127.0.0.1에서만 받으므로 E 서버를 A와 같은 PC에서 띄우거나 SSH 터널을 쓴다.
@@ -98,6 +99,10 @@ class HttpMissionClient:
         if res.get("outcome") not in ("accepted", "rejected"):
             raise MissionTimeout("A 실행 승인 결과 미확인")
         return {"outcome": res["outcome"], "reason": res.get("reason", "")}
+
+    async def resume_bag(self, mission_id: str, attempt_id: str) -> dict:
+        return await self._request("POST", "/v1/resume",
+                                   {"mission_id": mission_id, "attempt_id": attempt_id})
 
     async def handoff(self, event_id: str, mission_id: str, step_id: str) -> str:
         res = await self._request("POST", "/v1/handoffs",

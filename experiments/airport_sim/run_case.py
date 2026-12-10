@@ -118,7 +118,7 @@ def validate_cached_costs(snapshot):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("policy", choices=("fifo", "optimized", "one-bag", "two-slots", "slot-stop"))
+    parser.add_argument("policy", choices=("fifo", "optimized", "one-bag", "two-slots", "slot-stop", "one-bag-stop"))
     parser.add_argument("results", type=Path)
     capture = parser.add_mutually_exclusive_group()
     capture.add_argument("--trace-planner-acks", type=Path, metavar="PROBE_SO",
@@ -126,14 +126,17 @@ def main():
     capture.add_argument("--trace-follow-acks", type=Path, metavar="PROBE_SO",
                          help="trace FollowPath goal handshakes from bt_navigator to controller_server")
     parser.add_argument("--owned-follow-plugin", type=Path, metavar="PLUGIN_SO",
-                        help="slot-stop only: verify owned controller goals and physical stop")
+                        help="bag-stop trials only: verify owned controller goals and physical stop")
     args = parser.parse_args()
+    stopping = args.policy in ("slot-stop", "one-bag-stop")
     child_env = os.environ.copy()
     child_env.pop("MOVEIT_SIM_LEDGER", None)
+    if args.policy == "one-bag-stop" and not args.owned_follow_plugin:
+        parser.error("one-bag-stop needs --owned-follow-plugin for verified restart")
     if args.owned_follow_plugin:
         plugin = args.owned_follow_plugin.resolve()
-        if args.policy != "slot-stop" or plugin.name != "libmoveit_sim_identity.so" or not plugin.is_file():
-            parser.error("Pass the built libmoveit_sim_identity.so for slot-stop only")
+        if not stopping or plugin.name != "libmoveit_sim_identity.so" or not plugin.is_file():
+            parser.error("Pass the built libmoveit_sim_identity.so for bag-stop trials only")
         try:
             library = ctypes.CDLL(str(plugin))
             version = library.moveit_airport_motion_abi()
@@ -167,7 +170,7 @@ def main():
         parser.error(str(exc))
     root = args.results.resolve()
     prefix = "opt" if args.policy == "optimized" else args.policy
-    limit = {"one-bag": 1, "two-slots": 2, "slot-stop": 2}.get(args.policy)
+    limit = {"one-bag": 1, "two-slots": 2, "slot-stop": 2, "one-bag-stop": 1}.get(args.policy)
     result_path = root / (args.policy + ".json")
     snapshot = root / "cost_snapshot.json"
     check = [sys.executable, "-u", str(HERE / "verify_airport.py")]
@@ -226,7 +229,7 @@ def main():
                 server.extend(("-p", f"max_payload_bags:={limit}"))
         start(services, server, prefix + ".c.log")
         d_cmd = ["-m", "amr_navigation.gate1_mock", "d"]
-        if args.policy == "slot-stop":
+        if stopping:
             check = [sys.executable, "-u", str(HERE / "verify_slot_stop.py")]
             d_cmd = [check[-1], "d"]
         start(services, [sys.executable, *d_cmd, "--ros-args",
@@ -247,7 +250,7 @@ def main():
         if not any(row["reply_rc"] == 0 and row["round_trip_ms"] is not None for row in rows):
             kind = "FollowPath" if follow else "planner"
             raise RuntimeError(f"No complete {kind} handshake recorded in {launch_log.name}")
-    if args.owned_follow_plugin and not (root / "slot-stop.actions.csv").is_file():
+    if args.owned_follow_plugin and not (root / f"{prefix}.actions.csv").is_file():
         raise ValueError("Independent goal observations missing from owned-stop trial")
     save_trip_audit(root, args.policy)
 
@@ -256,12 +259,12 @@ def save_trip_audit(root, policy):
     from report_runs import audit_current_trial
 
     evidence = audit_current_trial(root, policy, require_bag_loss_trace=True)
-    if policy == "slot-stop" and "max_yaw_drift_rad" not in evidence["stationary_window"]:
+    if policy in ("slot-stop", "one-bag-stop") and "max_yaw_drift_rad" not in evidence["stationary_window"]:
         raise ValueError("Missing world heading in current stop evidence")
     with (root / f"{policy}.audit.json").open("x") as stream:
         json.dump(evidence, stream, indent=2)
         stream.write("\n")
-    if policy == "slot-stop":
+    if policy in ("slot-stop", "one-bag-stop"):
         print("PASS", evidence)
         return
     print(f"PASS: {evidence['goals']} goals, {evidence['accepted_handoffs']} handoffs, "

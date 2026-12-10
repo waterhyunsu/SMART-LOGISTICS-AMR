@@ -267,7 +267,7 @@ def bag_loss_motion(root, evidence, stationary, trace):
             "loss_to_window_start_m": sum(math.dist(a, b) for a, b in zip(approach, approach[1:]))}
 
 
-def audit_owned_stop(root, evidence, trajectory):
+def audit_owned_stop(root, evidence, trajectory, policy="slot-stop"):
     from motion_ownership import MOTION_KEY, reserved_motion, split_motion_key
 
     parent, replacement = evidence["ids"][1:3]
@@ -279,7 +279,7 @@ def audit_owned_stop(root, evidence, trajectory):
             "Stop release belongs to another attempt")
     proof = record["parents"][parent]
     reserved = reserved_motion(directory)
-    launch = (root / "slot-stop.launch.log").read_text()
+    launch = (root / f"{policy}.launch.log").read_text()
     issued = re.findall(rf"MOVEIT_BT_SEND {parent} ({MOTION_KEY})\b", launch)
     require(reserved and set(issued) == reserved == set(proof["children"])
             and len(issued) == len(reserved), "Controller goal ownership differs from sender")
@@ -287,7 +287,7 @@ def audit_owned_stop(root, evidence, trajectory):
     seen = {}
     replacement_seen = None
     last_change_sim_ns = 0
-    with (root / "slot-stop.actions.csv").open() as stream:
+    with (root / f"{policy}.actions.csv").open() as stream:
         for row in csv.DictReader(stream):
             received = float(row["received_steady"])
             key = row["action"], row["uuid"]
@@ -324,8 +324,11 @@ def audit_owned_stop(root, evidence, trajectory):
                 corroborated_stationary_s=corroborated["duration_s"])
 
 
-def audit_bag_loss(root, require_trace):
-    evidence = json.loads((root / "slot-stop.json").read_text())
+def audit_bag_loss(root, require_trace, policy="slot-stop"):
+    evidence = json.loads((root / f"{policy}.json").read_text())
+    if policy == "one-bag-stop":
+        require(evidence.get("limit") == 1 and evidence.get("owned_follow") is True,
+                "Expected one-bag capacity and owned stop evidence")
     errors = evidence.get("world_errors_m")
     require(isinstance(errors, dict) and set(errors) == {"S4", "G8", "HOME"}
             and all(type(value) in (int, float) and 0 <= value <= .40 for value in errors.values()),
@@ -339,27 +342,27 @@ def audit_bag_loss(root, require_trace):
         if i == 1:
             expected.append(("CANCEL", uid, "취소 요청"))
         expected.append(("RESULT", uid, "CANCELED" if i == 1 else "SUCCEEDED"))
-    require(dispatch_events(root / "slot-stop.d.log") == expected,
+    require(dispatch_events(root / f"{policy}.d.log") == expected,
             "Missing or out-of-order D cancellation, retry or terminal result")
-    trace = root / "slot-stop.stationary.csv"
+    trace = root / f"{policy}.stationary.csv"
     require(trace.is_file(), "Missing stationary odometry CSV")
     points = world_samples(trace)
     window = stationary_window(points)
     require(window == evidence["stationary_window"] and window["max_drift_m"] == evidence["max_drift_m"],
             "Stationary window summary differs from Gazebo odometry")
-    trace = root / "slot-stop.trajectory.csv"
+    trace = root / f"{policy}.trajectory.csv"
     markers = ("arrival_stamps_ns", "loss_stamp_ns", "cost_revision")
     if require_trace or trace.exists() or any(key in evidence for key in markers):
         result = {**evidence, **bag_loss_motion(root, evidence, points, trace)}
-        if evidence.get("owned_follow") or (root / "slot-stop.actions.csv").exists():
-            result["stop_release"] = audit_owned_stop(root, evidence, trace)
+        if evidence.get("owned_follow") or (root / f"{policy}.actions.csv").exists():
+            result["stop_release"] = audit_owned_stop(root, evidence, trace, policy)
         return result
     return {**evidence, "arrival_check": "summary_only"}
 
 
 def audit_current_trial(root, policy, *, require_bag_loss_trace=False):
-    if policy == "slot-stop":
-        return audit_bag_loss(root, require_bag_loss_trace)
+    if policy in ("slot-stop", "one-bag-stop"):
+        return audit_bag_loss(root, require_bag_loss_trace, policy)
     snapshot = root / "cost_snapshot.json"
     if policy in ("fifo", "optimized"):
         return audit_multi_trial(root, policy, comparison(snapshot), require_handoff_versions=True)
@@ -375,7 +378,7 @@ def audit_current_trial(root, policy, *, require_bag_loss_trace=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--policy", choices=("one-bag", "two-slots", "fifo", "optimized", "slot-stop"),
+    parser.add_argument("--policy", choices=("one-bag", "two-slots", "fifo", "optimized", "slot-stop", "one-bag-stop"),
                         help="Recheck one current trial against its recorded evidence")
     args = parser.parse_args()
     root = args.directory

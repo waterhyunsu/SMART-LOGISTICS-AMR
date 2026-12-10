@@ -42,7 +42,7 @@ class NavigationDispatchBoundary:
         state = self.manager.state
         if (not isinstance(goal, NavigationGoal)
                 or goal != self.manager.current_goal()
-                or not self.manager.payload_ready() or state.recovery_required or state.waiting
+                or not self.manager.motion_ready() or state.recovery_required or state.waiting
                 or not goal.attempt_id or state.nav_goal_id is not None):
             return None
         nav_goal_id = uuid4().hex
@@ -58,7 +58,7 @@ class NavigationDispatchBoundary:
         """
         if (not isinstance(ticket, DispatchTicket)
                 or ticket.nav_goal_id not in self._prepared
-                or not self.manager.payload_ready()
+                or not self.manager.motion_ready()
                 or self.manager.state.recovery_required
                 or ticket.goal != self.manager.current_goal()
                 or self.manager.state.nav_goal_id != ticket.nav_goal_id):

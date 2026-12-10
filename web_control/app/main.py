@@ -97,6 +97,11 @@ class MissionRunIn(BaseModel):
     mission_id: str = Field(min_length=1, pattern=r"\S")
 
 
+class BagResumeIn(MissionRunIn):
+    model_config = {"extra": "forbid"}
+    attempt_id: str = Field(min_length=1, pattern=r"\S")
+
+
 class FaultIn(BaseModel):
     drop_next_ack: bool = False
     not_ready: bool = False
@@ -289,6 +294,21 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             raise HTTPException(504, f"결과 미확인 — 다시 요청하세요 ({e})")
         await broadcast()
         return {"mission_id": body.mission_id, **result}
+
+    @app.post("/api/mission/resume")
+    async def resume_bag(body: BagResumeIn):
+        if run_mode != "SIM" or not hasattr(client, "resume_bag"):
+            raise HTTPException(409, "재출발 연동이 없습니다")
+        try:
+            result = await client.resume_bag(body.mission_id, body.attempt_id)
+        except MissionInputError as e:
+            raise HTTPException(422, str(e))
+        except (MissionConflict, MissionRecoveryPending) as e:
+            raise HTTPException(409, str(e))
+        except MissionTimeout:
+            raise HTTPException(504, "재출발 결과 미확인 — 상태를 다시 조회하세요")
+        await broadcast()
+        return result
 
     @app.post("/api/handoffs", status_code=201)
     async def create_handoff(body: HandoffIn):

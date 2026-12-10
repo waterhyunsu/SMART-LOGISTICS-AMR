@@ -199,3 +199,16 @@ D의 시뮬레이션 시계 입력만 끊긴 경우에도 이미 보낸 하위 �
 상위 목표가 종료되고 하위 목표가 모두 종결된 뒤, D가 처음으로 관측 조건을 만족한 SIM 시각부터 2초 이상 연속된 Gazebo 위치·방향 표본을 모은다. 콜백이 늦게 도착해도 그 기준보다 오래된 표본은 제외한다. `release.json`의 `not_before_sim_ns`로 시작 시각을 재검사할 수 있다. 이전 아카이브는 별도 구독자가 기록한 상태 전이·궤적으로 검사한다.
 
 종료 명령 응답이 20초 동안 오지 않으면 실행기는 해당 회차를 실패로 남기고, 같은 명령을 반복하지 않는다. 이때 `*.shutdown.log`에는 collision_monitor·controller_server의 개별 상태를 함께 남긴다. Gazebo 점검에서 관리자가 실행한 뒤 응답만 유실시킨 경우 두 노드는 모두 finalized였고, 명령을 관리자가 처리하기 전에 차단한 경우에는 둘 다 active였다. 두 노드의 상태는 명령 처리 단계를 진단하기 위한 자료다. 정상 종료 판정에는 관리자의 성공 응답도 필요하다.
+
+### 가방 1개 상한으로 두 칸 감시
+
+위 환경 변수와 비용표를 유지하고 새 로그 경로에서 실행한다.
+
+```bash
+single="$(mktemp -d)"
+cp "$evidence/cost_snapshot.json" "$single/"
+python3 experiments/airport_sim/run_case.py one-bag-stop "$single" --owned-follow-plugin "$plugin_build/libmoveit_sim_identity.so"
+python3 experiments/airport_sim/report_runs.py "$single" --policy one-bag-stop
+```
+
+A와 C 모두 가방 1개로 제한한다. 두 칸을 모두 관측하고 1번 칸만 사용한다. 최초 준비 상태 미확인 시 선점이 거절되는지 먼저 검사한다. 이후 실험 코드가 장치와 주행 준비 신호를 모의로 공급하고 위와 같은 취소·복구 절차를 확인한다. 실제 C·D 준비 상태를 판정하거나 실차 구동을 허용하는 설정은 아니다.

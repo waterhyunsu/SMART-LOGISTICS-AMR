@@ -7,11 +7,13 @@ import os
 import time
 from pathlib import Path
 import sys
+from time import monotonic
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from amr_navigation.gate1_mock import DNavigationNode
 from mission_manager.navigation_services import NavigationServices
 from mission_manager.node import MissionManager, NavigationObservation
+from mission_manager.readiness import Readiness
 from mission_manager.slot_topic import make_publisher
 from nav_msgs.msg import Odometry
 import rclpy
@@ -118,6 +120,13 @@ def trial(node, snapshot, output):
         check(node.handoff(state.current, state.mission_id, state.current) == 'accepted',
               'Handoff rejected')
 
+    if node.readiness is not None:
+        # Only this isolated experiment supplies paired stand-ins for C and D.
+        check(node.claim_next_goal() is None, 'Unknown readiness allowed motion')
+        def refresh():
+            node.readiness.observe(True, True, monotonic())
+        node.create_timer(.1, refresh)
+        refresh()
     send('S4')
     arrive('S4')
     handoff(True)
@@ -130,6 +139,8 @@ def trial(node, snapshot, output):
     wait(node, lambda: state.recovery_required and state.slot_alarm
          and statuses.get(ids[1]) == GoalStatus.STATUS_CANCELED, 15, 'Cancel not confirmed')
     check(state.slot_jobs == ['job-1', None] and not state.waiting, 'Unexpected unload')
+    # Action status can precede D's terminal result callback.
+    wait(node, lambda: poses[-1][0] >= loss[0] + 2_000_000_000, 10, 'No settling data')
     lookup = bridge.lookup()
     wait(node, lambda: bridge.last_report is not None, 8, 'Lookup missing')
     report = bridge.last_report
@@ -143,7 +154,6 @@ def trial(node, snapshot, output):
     check(report.observation == NavigationObservation.NO_ACTIVE_GOAL and report.no_pending_dispatch
           and report.lookup == lookup, 'D did not confirm absence')
     check(bridge.approve_retry(lookup, explicitly_approved=True) is None, 'Missing bag bypass')
-    wait(node, lambda: poses[-1][0] >= loss[0] + 2_000_000_000, 10, 'No settling data')
     index = len(poses) - 1
     beams[0] = True
     wait(node, lambda: node.payload_ready() and poses[-1][0] >= poses[index][0] + 2_000_000_000,
@@ -175,7 +185,7 @@ def trial(node, snapshot, output):
             writer = csv.writer(stream)
             writer.writerow(("received_steady", "observed_sim_ns", "action", "uuid", "status"))
             writer.writerows(motion_changes)
-    output.write_text(json.dumps(dict(owned_follow=owned, cost_revision=revision, arrival_stamps_ns=arrival_stamps,
+    output.write_text(json.dumps(dict(limit=node.max_payload_bags, owned_follow=owned, cost_revision=revision, arrival_stamps_ns=arrival_stamps,
                                       loss_stamp_ns=loss[0], ids=ids, canceled=ids[1], max_drift_m=window["max_drift_m"],
                                       stationary_window=window,
                                       world_errors_m=errors, handoffs=2, home=state.home_status), indent=2) + '\n')
@@ -189,9 +199,11 @@ if __name__ == '__main__':
     if d_mode and os.environ.get("MOVEIT_SIM_LEDGER"):
         from owned_stop_dispatcher import OwnedStopDispatcher
         options["dispatcher_type"] = OwnedStopDispatcher
-    node = DNavigationNode(**options) if d_mode else MissionManager(parameter_overrides=[
+    single = not d_mode and sys.argv[2] == "one-bag-stop"
+    node = DNavigationNode(**options) if d_mode else MissionManager(
+        readiness=Readiness() if single else None, parameter_overrides=[
         Parameter('use_sim_time', value=True), Parameter('monitor_bag_slots', value=True),
-        Parameter('max_payload_bags', value=2), Parameter('bag_slot_topic', value='bag_slots')])
+        Parameter('max_payload_bags', value=1 if single else 2), Parameter('bag_slot_topic', value='bag_slots')])
     try:
         if d_mode:
             run_d(node)

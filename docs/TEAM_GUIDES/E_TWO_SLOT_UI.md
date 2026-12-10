@@ -40,7 +40,7 @@ MOVEIT   G8 도착                         ● 연결됨
 └───────────────────────┴────────────────────────┘
 ```
 
-로봇에 가로로 고정한 휴대폰에서 직원이 사용합니다. 1번과 2번은 실제 부착한 번호표와 맞춥니다. 지도, 주문 등록, 실행, 복구 조작, 원시 로그는 제외합니다. PC와 같은 웹 서버에서 별도 주소로 엽니다.
+로봇에 가로로 고정한 휴대폰에서 직원이 사용합니다. 1번과 2번은 실제 부착한 번호표와 맞춥니다. 지도, 주문 등록, 일반 실행·복구 조작, 원시 로그는 제외합니다. 가방 이탈에 한해 §5의 승인 버튼을 제공합니다. PC와 같은 웹 서버에서 별도 주소로 엽니다.
 
 - 가로 화면 한 장에 현재 지점, 주문 구간, 대상 칸, 행동 안내, 큰 버튼 하나를 배치합니다. 브라우저 주소창이 보이는 상태도 확인합니다. 800×360 CSS 픽셀을 작은 화면 점검 예로 삼고 실제 기기에서 다시 확인합니다. 기기 해상도를 고정하지 않습니다.
 - 버튼은 높이 64 CSS 픽셀 이상을 권장합니다. 칸 번호와 동작은 큰 글씨로 쓰고 색상 외에도 테두리·아이콘·문구로 구분합니다.
@@ -59,6 +59,7 @@ MOVEIT   G8 도착                         ● 연결됨
 | 변경 수신 | WebSocket /ws | 같은 스냅샷을 변경 시 수신. 접속 직후에도 1회 수신 |
 | 주문 등록 | POST /api/job-requests · pickup, dropoff | POST /v1/jobs |
 | 미션 실행 | POST /api/mission/run · mission_id | POST /v1/run |
+| 재적재 후 출발 승인 (§5) | POST /api/mission/resume · mission_id, attempt_id | POST /v1/resume · 자동 재전송 금지 |
 | 신규 인계 | POST /api/handoffs · mission_id, step_id | E가 event_id를 발급해 POST /v1/handoffs |
 | 결과 미확인 | GET /api/handoffs, POST /api/handoffs/{event_id}/retry | 기존 mission_id, step_id, event_id 그대로 재전송 |
 
@@ -126,3 +127,38 @@ button.onclick = canConfirm ? async () => {
 2. 두 칸을 채운 뒤 한 칸만 비우면 해당 칸만 바뀝니다. 다른 칸의 주문은 유지되며 잘못된 칸을 비우면 완료할 수 없습니다.
 3. 센서 미확인, 연결 종료, A 재시작, ACK 유실 및 같은 이벤트 재전송을 재현합니다. 두 화면이 동일한 주문과 단계를 표시해야 합니다.
 4. PC와 S24 가로 화면 캡처, MOCK 확인 결과, 실제 A 연결 여부를 구분해 Draft PR에 남겨 주세요. 실물 센서·실차 검증은 장착 후 별도로 진행합니다.
+
+## 5. S24 재적재 확인 및 출발 공항 SIM
+
+**E가 구현할 부분은 현장 화면의 버튼과 상태 표시다.** [E 서버](../../web_control/app/main.py)와 [A 게이트웨이](../../ros2_ws/src/mission_manager/mission_manager/web_gateway.py)에 재출발 API가 있다. AI 작업 시 이 절과 [SIM 실행 계약](../../ros2_ws/src/mission_manager/WEB_SIM.md)을 함께 읽는다. 기존 주문·인계·실행 API를 재출발에 사용하지 않는다.
+
+1. `/ws` 또는 `GET /api/state`의 최신 `a_state`를 읽는다. `bag_resume`이 없거나 null이면 재출발 버튼을 숨긴다. 일반 복구는 기존 안내만 유지한다.
+2. `bag_resume: {"slots":[1],"ready":false}`면 **1번 칸 가방 이탈 감지**를 표시한다. slots는 1부터 시작하며 여러 칸일 수 있다. 정지 요청만으로 정지 완료를 표시하지 않는다. “로봇이 완전히 멈춘 것을 확인한 뒤 원래 칸에 가방을 다시 넣어 주세요.”라고 안내한다. 두 칸이 복원돼도 ready가 false면 “재출발 조건 확인 중”으로 잠근다.
+3. 아래 조건을 모두 만족하면 큰 **재적재 확인 및 출발** 버튼 하나만 켠다. 실제 가방과 주문표, 주변 안전을 직원이 확인한 뒤 누른다. 센서 복구, 재접속, 새로고침으로 자동 호출하지 않는다.
+
+```js
+const a = snap.a_state;
+const canResume = wsConnected && snap.a_connected && a?.source === 'SIM'
+  && a.recovery_required === true && a.bag_resume?.ready === true
+  && !!a.mission_id && !!a.current_goal?.attempt_id && !submitting && !hasOpenEvent;
+```
+
+4. 클릭 순간 화면에 표시된 두 ID를 고정하고 중복 터치를 즉시 잠근다. E에 아래 요청을 한 번만 보낸다. 예시 값은 실제 상태값으로 바꾼다. `attempt_id`는 멈춘 시도의 `current_goal.attempt_id`다. 새 ID를 만들거나 최신 시도의 ID로 바꿔 재전송하지 않는다.
+
+```http
+POST /api/mission/resume
+Content-Type: application/json
+
+{"mission_id":"현재 미션 ID","attempt_id":"멈춘 주행의 시도 ID"}
+```
+
+| E 응답 | 화면 처리 |
+|---|---|
+| 200, outcome=accepted, attempt_id=새 시도 ID | “재출발 승인됨” 표시 후 최신 상태를 읽는다. 실제 이동·도착은 A 상태로만 표시한다. |
+| 409 | 조건 미충족 또는 이미 변경된 시도다. 상태를 다시 조회한다. 이전 버튼은 폐기한다. |
+| 422 | 필드와 ID를 점검한다. |
+| 504, 5xx, 응답 유실, 연결 끊김 | “결과 확인 중”으로 잠근다. 재연결 후 상태를 읽는다. 자동 재시도하지 않는다. |
+
+새 상태에서 기존 시도가 바뀌면 과거 요청을 종료한다. 같은 시도가 여전히 승인 가능할 때만 직원이 다시 확인할 수 있다. 일반 인계 버튼과 재출발 버튼은 동시에 켜지 않는다. 재출발은 인계가 아니므로 인계 원장과 자동 재전송 큐에 넣지 않는다.
+
+**화면 검수** — S4 적재 후 G8 이동 중 1번 칸 이탈 → 빈 칸·다른 칸·신호 미확인에서 잠금 → 원래 칸 복원만으로 출발하지 않음 → 승인 1회 → G8 하역 → HOME. 중복 클릭과 응답 유실도 확인한다. 이 기능으로 실차 비상 정지를 해제할 수 없다.
