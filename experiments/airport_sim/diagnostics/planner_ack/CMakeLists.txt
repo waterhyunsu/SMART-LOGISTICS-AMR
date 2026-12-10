@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(plan_ack_probe LANGUAGES CXX)
+find_package(nav2_msgs REQUIRED)
+find_package(rcl REQUIRED)
+find_package(rmw_implementation REQUIRED)
+add_library(plan_ack_probe SHARED plan_ack_probe.cpp)
+target_link_libraries(plan_ack_probe PRIVATE nav2_msgs::nav2_msgs__rosidl_generator_cpp rcl::rcl rmw_implementation::rmw_implementation ${CMAKE_DL_LIBS})

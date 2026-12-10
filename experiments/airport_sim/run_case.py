@@ -1,13 +1,24 @@
 """Run one isolated airport trial from HOME, with machine-readable evidence."""
 
 import argparse
-from contextlib import ExitStack
+import ctypes
+from contextlib import ExitStack, contextmanager
+from errno import EADDRINUSE
+import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
+import socket
 import subprocess
 import sys
+import time
+from uuid import uuid4
+
+from sim_environment import require_airport_sim
+
 
 HERE = Path(__file__).resolve().parent
 
@@ -24,53 +35,188 @@ def stop(group):
     except ProcessLookupError:
         pass
     except subprocess.TimeoutExpired:
+        pass
+
+    # Gazebo can outlive the launch process during startup. The group belongs
+    # to this trial because start() uses start_new_session for each command.
+    try:
         os.killpg(group.pid, signal.SIGTERM)
-        group.wait(timeout=8)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            group.poll()
+            os.killpg(group.pid, 0)
+            time.sleep(0.05)
+        os.killpg(group.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    group.wait(timeout=8)
+
+
+@contextmanager
+def reserve_trial():
+    # Linux abstract sockets are released by the kernel when the runner exits.
+    # ROS and Gazebo must each be exclusive, even if the other setting differs.
+    resources = {"ROS_DOMAIN_ID": str(int(os.environ["ROS_DOMAIN_ID"])),
+                 "GZ_PARTITION": os.environ["GZ_PARTITION"]}
+    with ExitStack() as leases:
+        for setting, value in resources.items():
+            sock = leases.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+            digest = sha256(value.encode()).hexdigest()
+            try:
+                sock.bind(f"\0moveit.airport.{setting}.{digest}")
+            except OSError as error:
+                if error.errno != EADDRINUSE:
+                    raise
+                raise ValueError(f"Another airport trial is using {setting}={value}") from error
+        yield
+
+
+@contextmanager
+def reserve_costs(snapshot):
+    # Lock the directory: the cost file may not exist yet. Readers of a saved
+    # snapshot can share it; generating its recordings and table needs one writer.
+    fd = os.open(snapshot.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        mode = fcntl.LOCK_SH if snapshot.exists() else fcntl.LOCK_EX
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(f"Another trial is preparing the cost snapshot in {snapshot.parent}") from error
+        yield
+    finally:
+        os.close(fd)
+
+
+def validate_cached_costs(snapshot):
+    from ament_index_python.packages import get_package_share_directory
+    from verify_airport import ASSETS, digest
+    from route_optimizer.cost_snapshot import load_snapshot
+    import yaml
+
+    _, waypoint_ids, costs = load_snapshot(snapshot)
+    if len(costs) != len(waypoint_ids) ** 2:
+        raise ValueError("Airport cost snapshot contains unreachable directed pairs")
+    meta = json.loads(snapshot.read_text())["metadata"]
+    waypoints = yaml.safe_load((ASSETS / "waypoints.yaml").read_text())["waypoints"]
+    stock_params = Path(get_package_share_directory("nav2_bringup")) / "params" / "nav2_params.yaml"
+    params = yaml.safe_load(stock_params.read_text())
+    planner = params["planner_server"]["ros__parameters"]["GridBased"]
+    expected_planner = {"id": "GridBased", **{key: planner[key] for key in
+                        ("plugin", "use_astar", "tolerance", "allow_unknown")}}
+    if meta["planner"] != expected_planner:
+        raise ValueError("Cached airport planner settings differ from GridBased")
+    expected_costmap = {"params_sha256": digest(stock_params),
+                        **params["global_costmap"]["global_costmap"]["ros__parameters"]}
+    if meta["global_costmap"] != expected_costmap:
+        raise ValueError("Cached airport costmap differs from the Nav2 profile")
+    assets = {"yaml_sha256": "airport.yaml", "pgm_sha256": "airport.pgm",
+              "world_xacro_sha256": "airport.sdf.xacro"}
+    if (meta["waypoints"] != waypoints
+            or any(meta["map"][key] != digest(ASSETS / name) for key, name in assets.items())):
+        raise ValueError("Costs do not match the airport map, waypoints or Nav2 profile")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("policy", choices=("fifo", "optimized", "one-bag", "two-slots", "slot-stop"))
     parser.add_argument("results", type=Path)
+    capture = parser.add_mutually_exclusive_group()
+    capture.add_argument("--trace-planner-acks", type=Path, metavar="PROBE_SO",
+                         help="trace Nav2 planner goal handshakes with the optional SIM probe")
+    capture.add_argument("--trace-follow-acks", type=Path, metavar="PROBE_SO",
+                         help="trace FollowPath goal handshakes from bt_navigator to controller_server")
+    parser.add_argument("--owned-follow-plugin", type=Path, metavar="PLUGIN_SO",
+                        help="slot-stop only: verify owned controller goals and physical stop")
     args = parser.parse_args()
-    if (not os.getenv("GZ_PARTITION")
-            or os.getenv("ROS_AUTOMATIC_DISCOVERY_RANGE") != "LOCALHOST"
-            or not os.getenv("ROS_DOMAIN_ID", "").isdigit()):
-        parser.error("Choose an isolated ROS domain and Gazebo partition with LOCALHOST discovery.")
-    if args.policy == "slot-stop" and int(os.environ["ROS_DOMAIN_ID"]) in (0, 3):
-        parser.error("Use a dedicated slot-stop SIM domain")
+    child_env = os.environ.copy()
+    child_env.pop("MOVEIT_SIM_LEDGER", None)
+    if args.owned_follow_plugin:
+        plugin = args.owned_follow_plugin.resolve()
+        if args.policy != "slot-stop" or plugin.name != "libmoveit_sim_identity.so" or not plugin.is_file():
+            parser.error("Pass the built libmoveit_sim_identity.so for slot-stop only")
+        try:
+            library = ctypes.CDLL(str(plugin))
+            version = library.moveit_airport_motion_abi()
+        except (AttributeError, OSError) as error:
+            parser.error(f"Cannot use {plugin}: {error}; rebuild the airport SIM motion plugin")
+        if version != 1:
+            parser.error(f"Unsupported airport motion ABI {version}; rebuild the airport SIM motion plugin")
+        try:
+            from amr_navigation.gate1_mock import Nav2Dispatcher
+        except ImportError as error:
+            parser.error(f"Missing airport dispatcher dependency: {error}; source the combined ROS workspace")
+        if not callable(getattr(Nav2Dispatcher, "behavior_tree_for", None)):
+            parser.error("Source the ROS workspace with the SIM behavior-tree dispatch hook from #35")
+        child_env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
+            str(plugin.parent), child_env.get("LD_LIBRARY_PATH"))))
+    trace_args = []
+    probe = args.trace_planner_acks or args.trace_follow_acks
+    follow = args.trace_follow_acks is not None
+    if probe:
+        library = probe.resolve()
+        if not library.is_file() or any(c.isspace() or c == ":" for c in str(library)):
+            parser.error("Use an action probe file with no whitespace or colon in its path")
+        preload = os.pathsep.join(filter(None, (str(library), os.environ.get("LD_PRELOAD"))))
+        action = "follow_path" if follow else "compute_path_to_pose"
+        server = "controller_server" if follow else "planner_server"
+        trace_args = ["--launch-prefix", f"env MOVEIT_SIM_ACK_ACTION={action} LD_PRELOAD={shlex.quote(preload)}",
+                      "--launch-prefix-filter", f"^(bt_navigator|{server})$"]
+    try:
+        require_airport_sim()
+    except ValueError as exc:
+        parser.error(str(exc))
     root = args.results.resolve()
-    root.mkdir(parents=True, exist_ok=True)
     prefix = "opt" if args.policy == "optimized" else args.policy
     limit = {"one-bag": 1, "two-slots": 2, "slot-stop": 2}.get(args.policy)
     result_path = root / (args.policy + ".json")
     snapshot = root / "cost_snapshot.json"
     check = [sys.executable, "-u", str(HERE / "verify_airport.py")]
     with ExitStack() as stack:
-        def start(cmd, log):
-            stream = stack.enter_context((root / log).open("x"))
-            proc = subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
-            stack.callback(stop, proc)
+        try:
+            stack.enter_context(reserve_trial())
+        except ValueError as exc:
+            parser.error(str(exc))
+        root.mkdir(parents=True, exist_ok=True)
+
+        if args.owned_follow_plugin:
+            ledger = root / "follow-ownership"
+            ledger.mkdir(mode=0o700)
+            child_env["MOVEIT_SIM_LEDGER"] = str(ledger)
+
+        def start(owner, cmd, log):
+            stream = owner.enter_context((root / log).open("x"))
+            proc = subprocess.Popen(cmd, env=child_env, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+            owner.callback(stop, proc)
             return proc
 
-        start(["ros2", "launch", str(HERE / "airport.launch.py")], prefix + ".launch.log")
-        with (root / (prefix + ".init.log")).open("x") as stream:
-            subprocess.run([*check, "init"], stdout=stream, stderr=subprocess.STDOUT, check=True)
-        if not snapshot.exists():
-            subprocess.run([*check, "costs", str(snapshot)], check=True)
-        else:
-            from ament_index_python.packages import get_package_share_directory
-            from verify_airport import ASSETS, digest
-            import yaml
-            meta = json.loads(snapshot.read_text())["metadata"]
-            waypoints = yaml.safe_load((ASSETS / "waypoints.yaml").read_text())["waypoints"]
-            stock_params = Path(get_package_share_directory("nav2_bringup")) / "params" / "nav2_params.yaml"
-            assets = {"yaml_sha256": "airport.yaml", "pgm_sha256": "airport.pgm",
-                      "world_xacro_sha256": "airport.sdf.xacro"}
-            if (meta["waypoints"] != waypoints
-                    or meta["global_costmap"]["params_sha256"] != digest(stock_params)
-                    or any(meta["map"][key] != digest(ASSETS / name) for key, name in assets.items())):
-                raise ValueError("Costs do not match the airport map, waypoints or Nav2 profile")
+        with reserve_costs(snapshot):
+            if snapshot.exists():
+                validate_cached_costs(snapshot)
+            trial_id = uuid4().hex
+            start(stack, ["ros2", "launch", *trace_args, str(HERE / "airport.launch.py"),
+                   f"trial_id:={trial_id}"], prefix + ".launch.log")
+            with (root / (prefix + ".init.log")).open("x") as stream:
+                subprocess.run([*check, "init"], stdout=stream, stderr=subprocess.STDOUT, check=True)
+
+            shutdown_cmd = [*check, "shutdown", trial_id]
+
+            def stop_navigation(exc_type, _exc, _tb):
+                # Keep Gazebo and TF alive until the navigation manager finishes teardown.
+                with (root / (prefix + ".shutdown.log")).open("x") as stream:
+                    try:
+                        subprocess.run(shutdown_cmd, stdout=stream, stderr=subprocess.STDOUT,
+                                       timeout=45, check=True)
+                    except (subprocess.SubprocessError, OSError) as error:
+                        print(error, file=stream)
+                        if exc_type is None:
+                            raise
+
+            # Stop this trial's Nav2 while its D and C processes are still alive.
+            # A controller goal can outlive a failed outer NavigateToPose goal.
+            services = stack.enter_context(ExitStack())
+            stack.push(stop_navigation)
+            if not snapshot.exists():
+                subprocess.run([*check, "costs", str(snapshot)], check=True)
         if args.policy == "fifo":
             server = [sys.executable, str(HERE / "fifo_reference.py"), str(snapshot)]
         else:
@@ -78,47 +224,56 @@ def main():
                       "-p", f"cost_snapshot_path:={snapshot}"]
             if limit:
                 server.extend(("-p", f"max_payload_bags:={limit}"))
-        start(server, prefix + ".c.log")
+        start(services, server, prefix + ".c.log")
         d_cmd = ["-m", "amr_navigation.gate1_mock", "d"]
         if args.policy == "slot-stop":
             check = [sys.executable, "-u", str(HERE / "verify_slot_stop.py")]
             d_cmd = [check[-1], "d"]
-        start([sys.executable, *d_cmd, "--ros-args",
+        start(services, [sys.executable, *d_cmd, "--ros-args",
                "-p", "use_sim_time:=true", "-p", "wait_for_nav2_before_dispatch:=true",
                "-p", f"waypoints_file:={HERE / 'assets' / 'waypoints.yaml'}"], prefix + ".d.log")
         scenario = args.policy if limit else "multi"
         with (root / (args.policy + ".log")).open("x") as stream:
             subprocess.run([*check, "mission", scenario, str(snapshot), str(result_path)],
                            stdout=stream, stderr=subprocess.STDOUT, check=True)
-    if args.policy == "slot-stop":
-        import re
-        evidence = json.loads(result_path.read_text())
-        log = (root / "slot-stop.d.log").read_text()
-        if (re.findall(r"\[SEND\] (\w+) → waypoint (\w+)", log)
-                != list(zip(evidence["ids"], ["S4", "G8", "G8", "HOME"]))
-                or re.findall(r"\[CANCEL\] (\w+)", log) != [evidence["ids"][1]]):
-            raise RuntimeError("Unexpected D sends or cancellations")
-        if "process has died" in (root / "slot-stop.launch.log").read_text():
-            raise RuntimeError("Check SIM process failure in slot-stop.launch.log")
+    launch_log = root / (prefix + ".launch.log")
+    if "process has died" in launch_log.read_text():
+        raise RuntimeError(f"Check SIM process failure in {launch_log.name}")
+    if probe:
+        from plan_ack_trace import summarize
+
+        with launch_log.open() as stream:
+            rows = summarize(stream, follow=follow)
+        if not any(row["reply_rc"] == 0 and row["round_trip_ms"] is not None for row in rows):
+            kind = "FollowPath" if follow else "planner"
+            raise RuntimeError(f"No complete {kind} handshake recorded in {launch_log.name}")
+    if args.owned_follow_plugin and not (root / "slot-stop.actions.csv").is_file():
+        raise ValueError("Independent goal observations missing from owned-stop trial")
+    save_trip_audit(root, args.policy)
+
+
+def save_trip_audit(root, policy):
+    from report_runs import audit_current_trial
+
+    evidence = audit_current_trial(root, policy, require_bag_loss_trace=True)
+    if policy == "slot-stop" and "max_yaw_drift_rad" not in evidence["stationary_window"]:
+        raise ValueError("Missing world heading in current stop evidence")
+    with (root / f"{policy}.audit.json").open("x") as stream:
+        json.dump(evidence, stream, indent=2)
+        stream.write("\n")
+    if policy == "slot-stop":
         print("PASS", evidence)
         return
-    if limit:
-        from report_runs import audit
-        from verify_airport import SCENARIOS
+    print(f"PASS: {evidence['goals']} goals, {evidence['accepted_handoffs']} handoffs, "
+          f"peak {evidence['peak_bags']} bag(s), HOME once")
 
-        initial, extra = SCENARIOS[scenario]
 
-        evidence = audit(result_path, result_path.with_suffix(".trajectory.csv"), snapshot,
-                         root / (prefix + ".d.log"), orders=(*initial, extra),
-                         limit=limit)
-        if limit == 2 and evidence["peak_bags"] != 2:
-            raise RuntimeError("Both slots must be occupied together during this trial")
-        with (root / f"{scenario}.audit.json").open("x") as stream:
-            json.dump(evidence, stream, indent=2)
-            stream.write("\n")
-        print(f"PASS: {evidence['goals']} goals, {evidence['accepted_handoffs']} handoffs, "
-              f"peak {evidence['peak_bags']} bag, HOME once")
+def terminate_trial(signum, _frame):
+    # Let the foreground verifier and the trial's ExitStack clean up their children.
+    signal.signal(signum, signal.SIG_IGN)
+    sys.exit(128 + signum)
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate_trial)
     main()
