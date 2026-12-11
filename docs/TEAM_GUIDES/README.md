@@ -17,7 +17,7 @@ git switch -c feat/c-route-optimizer
 
 | 담당 | 전환 후 확인할 산출물 |
 |---|---|
-| [윤현수 · A](A_MISSION_MANAGER.md) | 현재 단계 인계 후 새 계획 적용, 반복·복구 시 중복 송신 방지, 전체 SIM 미션 |
+| [윤현수 · A](A_MISSION_MANAGER.md) | 현재 단계 인계 후 새 계획 적용, 반복·복구 시 중복 송신 방지, 전체 SIM 미션, 전방 장애물 대기·주행 재개 기능 개발 및 SIM 검증 |
 | [정지호 · B](B_PATH_PLANNER.md) | 같은 공항 지도·설정에서 A*·Dijkstra 비교 조건과 경로 근거 |
 | [이현수 · C](C_ROUTE_OPTIMIZER.md) | 공항과 강의실별 방향별 비용 버전, FIFO·최적화 비교, 독립적인 실차 Bringup |
 | [홍근태 · D](D_NAVIGATION.md) | 공항 SIM·강의실 REAL의 Pose·Nav2 준비 상태, [A↔D 실행·복구 계약](../INTEGRATION_A_D_HANDOFF.md) |
