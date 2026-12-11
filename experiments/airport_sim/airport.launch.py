@@ -96,6 +96,9 @@ def setup(context):
         str(ASSETS / "airport.sdf.xacro"),
         mappings={"headless": headless.perform(context)},
     ).toxml())
+    map_path = ASSETS / "airport.yaml"
+    if LaunchConfiguration("trial_corridor", default="false").perform(context).lower() == "true":
+        map_path = run_path(str(ASSETS.parent / "obstacle_wait" / "corridor.py"))["prepare"](world, map_path)
     params = yaml.safe_load((nav2 / "params" / "nav2_params.yaml").read_text())
     # Scope localization tuning to this simulated robot. Copy the planner,
     # controller and costmap configuration from the installed Jazzy profile.
@@ -115,6 +118,9 @@ def setup(context):
     })
     params["controller_server"]["ros__parameters"]["general_goal_checker"]["xy_goal_tolerance"] = 0.15
     navigator = params["bt_navigator"]["ros__parameters"]
+    if LaunchConfiguration("obstacle_wait", default="false").perform(context).lower() == "true":
+        navigator["default_nav_to_pose_bt_xml"] = str(ASSETS.parent / "obstacle_wait" / "navigate.xml")
+        navigator.setdefault("plugin_lib_names", []).append("moveit_airport_obstacle")
     if not navigator.get("default_nav_to_pose_bt_xml"):
         navigator["default_nav_to_pose_bt_xml"] = airport_pose_tree(Path(temp.name))
     ledger = context.environment.get("MOVEIT_SIM_LEDGER")
@@ -129,7 +135,7 @@ def setup(context):
         nav2_actions.append(SetEnvironmentVariable("FASTRTPS_DEFAULT_PROFILES_FILE", str(profile)))
     nav2_actions.append(IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(nav2 / "launch" / "bringup_launch.py")),
-        launch_arguments={"map": str(ASSETS / "airport.yaml"), "use_sim_time": "true",
+        launch_arguments={"map": str(map_path), "use_sim_time": "true",
                           "use_composition": "False", "params_file": str(params_path)}.items(),
     ))
 
@@ -165,6 +171,8 @@ def setup(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument("trial_corridor", default_value="false"),
+        DeclareLaunchArgument("obstacle_wait", default_value="false"),
         DeclareLaunchArgument("trial_id", default_value=""),
         DeclareLaunchArgument("headless", default_value="true"),
         DeclareLaunchArgument("use_rviz", default_value="false"),
