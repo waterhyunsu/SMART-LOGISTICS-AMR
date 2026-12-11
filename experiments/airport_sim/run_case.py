@@ -127,9 +127,19 @@ def main():
                          help="trace FollowPath goal handshakes from bt_navigator to controller_server")
     parser.add_argument("--owned-follow-plugin", type=Path, metavar="PLUGIN_SO",
                         help="slot-stop only: verify owned controller goals and physical stop")
+    parser.add_argument("--obstacle-wait-plugin", type=Path, metavar="PLUGIN_SO",
+                        help="enable the airport SIM forward-obstacle wait and resume tree")
     args = parser.parse_args()
     child_env = os.environ.copy()
     child_env.pop("MOVEIT_SIM_LEDGER", None)
+    obstacle_args = []
+    if args.obstacle_wait_plugin:
+        obstacle_plugin = args.obstacle_wait_plugin.resolve()
+        if obstacle_plugin.name != "libmoveit_airport_obstacle.so" or not obstacle_plugin.is_file():
+            parser.error("Pass the built libmoveit_airport_obstacle.so")
+        child_env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
+            str(obstacle_plugin.parent), child_env.get("LD_LIBRARY_PATH"))))
+        obstacle_args = ["obstacle_wait:=true"]
     if args.owned_follow_plugin:
         plugin = args.owned_follow_plugin.resolve()
         if args.policy != "slot-stop" or plugin.name != "libmoveit_sim_identity.so" or not plugin.is_file():
@@ -194,7 +204,7 @@ def main():
                 validate_cached_costs(snapshot)
             trial_id = uuid4().hex
             start(stack, ["ros2", "launch", *trace_args, str(HERE / "airport.launch.py"),
-                   f"trial_id:={trial_id}"], prefix + ".launch.log")
+                   f"trial_id:={trial_id}", *obstacle_args], prefix + ".launch.log")
             with (root / (prefix + ".init.log")).open("x") as stream:
                 subprocess.run([*check, "init"], stdout=stream, stderr=subprocess.STDOUT, check=True)
 

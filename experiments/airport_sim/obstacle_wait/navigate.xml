@@ -1,0 +1,59 @@
+<root BTCPP_format="4" main_tree_to_execute="AirportWait">
+  <BehaviorTree ID="AirportWait">
+    <Sequence>
+      <Script code="retreat_available := true" />
+      <RecoveryNode number_of_retries="6">
+        <PipelineSequence>
+          <RateController hz="1.0">
+            <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased" error_code_id="{plan_error}" server_timeout="100" />
+          </RateController>
+          <FollowPath path="{path}" controller_id="FollowPath" error_code_id="{control_error}" server_timeout="100" />
+        </PipelineSequence>
+        <Sequence>
+          <!-- Only an observed obstruction and a navigation blockage enter this recovery. -->
+          <Fallback>
+            <ScriptCondition code="plan_error == 205 || plan_error == 206 || plan_error == 208" />
+            <Sequence>
+              <ScriptCondition code="plan_error == 0" />
+              <ScriptCondition code="control_error == 104 || control_error == 105 || control_error == 106" />
+            </Sequence>
+          </Fallback>
+          <AirportScan require="front_blocked" />
+          <ReactiveFallback>
+            <AirportScan require="front_clear" />
+            <Wait wait_duration="4" />
+          </ReactiveFallback>
+          <Fallback>
+            <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased" error_code_id="{plan_error}" server_timeout="100" />
+            <Sequence>
+              <ScriptCondition code="plan_error == 205 || plan_error == 206 || plan_error == 208" />
+              <!-- Missing/revoked rear clearance skips or halts the single backup allowed for this goal. -->
+              <ForceSuccess>
+                <Sequence>
+                  <ScriptCondition code="retreat_available" />
+                  <ReactiveSequence>
+                    <AirportScan require="front_blocked" />
+                    <AirportScan require="rear_clear" />
+                    <Sequence>
+                      <Script code="retreat_available = false" />
+                      <BackUp backup_dist="0.15" backup_speed="0.06" time_allowance="5" />
+                    </Sequence>
+                  </ReactiveSequence>
+                </Sequence>
+              </ForceSuccess>
+              <RetryUntilSuccessful num_attempts="-1">
+                <Delay delay_msec="1000">
+                  <Fallback>
+                    <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased" error_code_id="{plan_error}" server_timeout="100" />
+                    <ScriptCondition code="plan_error != 205 &amp;&amp; plan_error != 206 &amp;&amp; plan_error != 208" />
+                  </Fallback>
+                </Delay>
+              </RetryUntilSuccessful>
+              <ScriptCondition code="plan_error == 0" />
+            </Sequence>
+          </Fallback>
+        </Sequence>
+      </RecoveryNode>
+    </Sequence>
+  </BehaviorTree>
+</root>
