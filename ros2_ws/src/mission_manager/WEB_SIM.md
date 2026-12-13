@@ -52,7 +52,7 @@ POST 본문은 `application/json`으로 보낸다. E는 최초 전송 전에 A�
 
 같은 미션 DB로 A를 다시 띄우면 A 게이트웨이가 저장된 목표 UUID를 기존 ROS 2 `LookupGoal`로 D에 조회합니다. 조회 중에는 실행 버튼을 비활성화합니다. 응답이 없거나 D가 도착을 확인할 수 없으면 복구 대기와 기존 목표를 유지합니다. 새 목표 송신이나 주행 재시도는 복구 조회로 승인되지 않습니다.
 
-D가 기존 G8 목표의 도착을 확인하면 `GET /v1/state`에서 `recovery_required=false`와 `waiting_confirmation=true`가 반환됩니다. E는 기존 상태 갱신으로 하역 버튼을 다시 표시합니다. 운영자는 미션 실행을 다시 승인한 뒤 하역을 확인합니다. 그때 HOME 복귀 목표가 발행됩니다. E는 별도 복구 조회 API를 호출할 필요 없이 같은 미션 ID와 기존 인계 재전송 규칙을 유지합니다.
+D가 기존 G8 목표의 도착을 확인하면 `GET /v1/state`에서 `recovery_required=false`와 `waiting_confirmation=true`가 반환됩니다. 이때 로봇은 도착했지만 실행 승인은 복원되지 않아 `run_authorized=false`입니다. 현장 화면은 하역 대기를 표시하고, 운영자가 미션 실행을 다시 승인해 `run_authorized=true`가 되면 하역 확인을 허용합니다. 재승인 전 새 인계에 A는 HTTP 409 `recovery_pending`을 반환하며 이벤트를 기록하지 않습니다. 이미 기록한 인계는 같은 ID로 원래 결과를 조회할 수 있고, 보류된 ID는 재승인 뒤 다시 쓸 수 있습니다. 그때 HOME 복귀 목표가 발행됩니다. E는 별도 복구 조회 API를 호출할 필요 없이 같은 미션 ID와 기존 인계 재전송 규칙을 유지합니다.
 
 ## 첫 주문의 완료 기준
 

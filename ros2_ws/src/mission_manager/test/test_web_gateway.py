@@ -78,6 +78,7 @@ def test_web_order_waits_for_run_and_two_distinct_handoffs(endpoints):
 
 
 def test_restart_recovers_ack_and_holds_new_operator_requests(tmp_path):
+    from mission_manager.node import NavigationObservation
     from mission_manager.web_gateway import WebMission, make_app
     from test_contract import mock_optimizer
     from test_recovery_integration import manager
@@ -120,6 +121,29 @@ def test_restart_recovers_ack_and_holds_new_operator_requests(tmp_path):
                     res = await client.post('/v1/' + path, json=dict(data, mission_id=mid))
                     assert res.status == status and (await res.json())[field] == value
                 assert node.state.completed == {step} and node.current_goal() == next_goal
+
+                # D confirms arrival after restart; this cannot approve an operator handoff.
+                check = node.begin_recovery_check()
+                assert node.handle_recovery_observation(check, NavigationObservation.ARRIVED)
+                state = await (await client.get('/v1/state')).json()
+                assert state['waiting_confirmation'] and not state['recovery_required']
+                assert not state['run_authorized']
+                unload = dict(mission_id=mid, step_id=next_goal.step_id, event_id='unload')
+                pending = await client.post('/v1/handoffs', json=unload)
+                assert pending.status == 409 and (await pending.json())['error'] == 'recovery_pending'
+                assert 'unload' not in node.state.handoff_results
+                assert node.state.completed == {step} and node.current_goal() == next_goal
+                for event_step, outcome in [(step, 'accepted'), (next_goal.step_id, 'conflict')]:
+                    replay = await client.post('/v1/handoffs', json=dict(
+                        mission_id=mid, step_id=event_step, event_id='loaded'))
+                    assert replay.status == 200 and (await replay.json())['outcome'] == outcome
+                bridge.ready = lambda: True  # Isolated test has no live optimizer or dispatcher.
+                authorized = await client.post('/v1/run', json={'mission_id': mid})
+                assert authorized.status == 200 and (await authorized.json())['outcome'] == 'accepted'
+                for _ in range(2):
+                    confirmed = await client.post('/v1/handoffs', json=unload)
+                    assert confirmed.status == 200 and (await confirmed.json())['outcome'] == 'accepted'
+                assert node.state.work_completed and len(node.state.handoff_results) == 2
 
         asyncio.run(retry())
 

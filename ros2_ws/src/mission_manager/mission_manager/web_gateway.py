@@ -36,6 +36,8 @@ class WebMission:
         self.revision = revision
         self.waypoints = waypoints
         self.authorized = False
+        # Arrival reconciliation clears recovery_required before the operator reauthorizes.
+        self._awaiting_restart_run = manager.state.recovery_required
         self.next_recovery_lookup = 0.0
         if 'HOME' not in waypoints or manager.state.cost_revision not in (None, revision):
             raise ValueError('cost snapshot must contain HOME and match the stored mission')
@@ -115,6 +117,7 @@ class WebMission:
             reason = 'waiting for an approved plan'
         else:
             self.authorized = True
+            self._awaiting_restart_run = False
         return {'outcome': 'rejected' if reason else 'accepted', 'reason': reason}
 
     def bag_resume(self):
@@ -174,6 +177,10 @@ class WebMission:
 
     def handoff(self, mission_id, step_id, event_id):
         self.check_mission(mission_id)
+        state = self.manager.state
+        if (self._awaiting_restart_run and state.waiting and not state.recovery_required
+                and event_id not in state.handoff_results):
+            raise RecoveryPending('operator run approval required for the restored handoff')
         return {'outcome': self.manager.handoff(event_id, mission_id, step_id)}
 
     def snapshot(self):
