@@ -72,6 +72,7 @@ A 게이트웨이의 [WebMission.snapshot()](../../ros2_ws/src/mission_manager/m
     "mission_id": "M1",
     "current_goal": {"waypoint_id": "G8", "step_id": "A-DROPOFF"},
     "waiting_confirmation": true,
+    "handoff_requires_run": false,
     "recovery_required": false,
     "bag_slots": {
       "jobs": ["B", "A"],
@@ -87,6 +88,7 @@ A 게이트웨이의 [WebMission.snapshot()](../../ros2_ws/src/mission_manager/m
 
 - 배열의 첫 값이 1번 칸입니다. jobs는 인계가 확정된 주문 ID이며 null이면 미배정입니다. occupied는 true 감지, false 비어 있음, null 미확인입니다. 센서는 물품의 신원을 식별하지 않습니다.
 - target_slot은 1, 2 또는 null입니다. 현재 주문은 current_goal.step_id로 steps를 찾아 job_id와 kind를 읽습니다. 적재 직전에는 해당 칸의 jobs 값이 아직 null일 수 있습니다.
+- A 재시작 후 도착이 확인되면 waiting_confirmation과 handoff_requires_run이 함께 true가 될 수 있습니다. 이때 도착 안내는 표시하고 새 인계 버튼에 “관제에서 미션을 다시 승인해 주세요”를 표시합니다. 재승인 후 handoff_requires_run이 false가 되면 센서 조건을 다시 확인합니다. 이미 접수한 이벤트의 결과는 같은 ID로 조회할 수 있습니다.
 - handoff_ready는 센서 조건입니다. dispatch_ready는 출발 전 적재 대조 결과이며 주행 승인과 별개입니다. 하역 직후에는 위 예시처럼 두 값이 다를 수 있습니다. alarm은 예상 밖의 변경을 뜻합니다.
 - bag_slots 자체가 없으면 기존 PC의 수동 인계 흐름을 유지하고 ‘센서 미사용’을 표시합니다. 2칸 전용 단말은 ‘센서 미연동’으로 잠급니다. 시연용 가상 값은 MOCK에서만 주입합니다.
 
@@ -97,7 +99,8 @@ const a = snap.a_state ?? {};
 const slots = a.bag_slots;
 const step = a.steps?.find(s => s.step_id === a.current_goal?.step_id);
 const canConfirm = wsConnected && snap.a_connected && !a.recovery_required
-  && a.waiting_confirmation && step?.status === 'waiting_confirmation'
+  && a.waiting_confirmation && a.handoff_requires_run !== true
+  && step?.status === 'waiting_confirmation'
   && slots?.handoff_ready === true && !slots.alarm
   && !submitting && !hasOpenEvent;
 button.disabled = !canConfirm;

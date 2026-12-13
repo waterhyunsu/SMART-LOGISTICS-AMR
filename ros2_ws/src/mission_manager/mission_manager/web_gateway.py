@@ -175,11 +175,13 @@ class WebMission:
         if goal is not None:
             self.navigation.dispatch(goal)
 
+    def _handoff_requires_run(self):
+        state = self.manager.state
+        return self._awaiting_restart_run and state.waiting and not state.recovery_required
+
     def handoff(self, mission_id, step_id, event_id):
         self.check_mission(mission_id)
-        state = self.manager.state
-        if (self._awaiting_restart_run and state.waiting and not state.recovery_required
-                and event_id not in state.handoff_results):
+        if self._handoff_requires_run() and event_id not in self.manager.state.handoff_results:
             raise RecoveryPending('operator run approval required for the restored handoff')
         return {'outcome': self.manager.handoff(event_id, mission_id, step_id)}
 
@@ -201,6 +203,7 @@ class WebMission:
             'run_authorized': self.authorized and manager.mission_status not in ('completed', 'recovery_required'),
             'ready': self.ready(), 'current_goal': asdict(goal) if goal else None,
             'waiting_confirmation': state.waiting and not state.recovery_required,
+            'handoff_requires_run': self._handoff_requires_run(),
             'steps': steps, 'order': state.order,
             'jobs': [{'job_id': job, 'status': manager.job_status(job)}
                      for job in dict.fromkeys(s['job_id'] for s in steps)],

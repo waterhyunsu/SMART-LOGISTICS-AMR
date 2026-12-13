@@ -41,7 +41,8 @@ def test_web_order_waits_for_run_and_two_distinct_handoffs(endpoints):
             await post('jobs', dict(order, pickup='HOME'), 409)
             until(lambda: manager.plan_status == 'applied', executor, optimizer)
             bridge.advance()
-            assert sends == [] and not (await snapshot())['run_authorized']
+            state = await snapshot()
+            assert sends == [] and not state['run_authorized'] and not state['handoff_requires_run']
             assert manager.state.latest_request_id == 1
             service.service_is_ready = lambda: False
             assert (await post('run', mission))['outcome'] == 'rejected'
@@ -78,7 +79,6 @@ def test_web_order_waits_for_run_and_two_distinct_handoffs(endpoints):
 
 
 def test_restart_recovers_ack_and_holds_new_operator_requests(tmp_path):
-    from mission_manager.node import NavigationObservation
     from mission_manager.web_gateway import WebMission, make_app
     from test_contract import mock_optimizer
     from test_recovery_integration import manager
@@ -127,7 +127,7 @@ def test_restart_recovers_ack_and_holds_new_operator_requests(tmp_path):
                 assert node.handle_recovery_observation(check, NavigationObservation.ARRIVED)
                 state = await (await client.get('/v1/state')).json()
                 assert state['waiting_confirmation'] and not state['recovery_required']
-                assert not state['run_authorized']
+                assert not state['run_authorized'] and state['handoff_requires_run']
                 unload = dict(mission_id=mid, step_id=next_goal.step_id, event_id='unload')
                 pending = await client.post('/v1/handoffs', json=unload)
                 assert pending.status == 409 and (await pending.json())['error'] == 'recovery_pending'
@@ -140,6 +140,7 @@ def test_restart_recovers_ack_and_holds_new_operator_requests(tmp_path):
                 bridge.ready = lambda: True  # Isolated test has no live optimizer or dispatcher.
                 authorized = await client.post('/v1/run', json={'mission_id': mid})
                 assert authorized.status == 200 and (await authorized.json())['outcome'] == 'accepted'
+                assert not (await (await client.get('/v1/state')).json())['handoff_requires_run']
                 for _ in range(2):
                     confirmed = await client.post('/v1/handoffs', json=unload)
                     assert confirmed.status == 200 and (await confirmed.json())['outcome'] == 'accepted'
