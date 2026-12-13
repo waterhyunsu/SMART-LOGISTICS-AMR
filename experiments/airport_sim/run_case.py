@@ -128,17 +128,25 @@ def main():
     parser.add_argument("--owned-follow-plugin", type=Path, metavar="PLUGIN_SO",
                         help="slot-stop only: verify owned controller goals and physical stop")
     parser.add_argument("--obstacle-wait-plugin", type=Path, metavar="PLUGIN_SO",
-                        help="enable the airport SIM forward-obstacle wait and resume tree")
+                        help="installed BT library for the airport SIM forward-obstacle wait and resume tree")
     args = parser.parse_args()
     child_env = os.environ.copy()
     child_env.pop("MOVEIT_SIM_LEDGER", None)
     obstacle_args = []
     if args.obstacle_wait_plugin:
         obstacle_plugin = args.obstacle_wait_plugin.resolve()
-        if obstacle_plugin.name != "libmoveit_airport_obstacle.so" or not obstacle_plugin.is_file():
-            parser.error("Pass the built libmoveit_airport_obstacle.so")
-        child_env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
-            str(obstacle_plugin.parent), child_env.get("LD_LIBRARY_PATH"))))
+        prefix = obstacle_plugin.parent.parent
+        required = (
+            prefix / "lib/libmoveit_airport_obstacle.so",
+            prefix / "lib/libmoveit_airport_guarded_backup.so",
+            prefix / "share/moveit_airport_obstacle/behavior_plugin.xml",
+            prefix / "share/ament_index/resource_index/nav2_core__pluginlib__plugin/moveit_airport_obstacle",
+        )
+        if obstacle_plugin != required[0] or not all(path.is_file() for path in required):
+            parser.error("Pass the installed libmoveit_airport_obstacle.so from the same prefix "
+                         "as its guarded BackUp plugin and ament registration (cmake --install)")
+        for key, directory in (("LD_LIBRARY_PATH", obstacle_plugin.parent), ("AMENT_PREFIX_PATH", prefix)):
+            child_env[key] = os.pathsep.join(filter(None, (str(directory), child_env.get(key))))
         obstacle_args = ["obstacle_wait:=true"]
     if args.owned_follow_plugin:
         plugin = args.owned_follow_plugin.resolve()
@@ -147,6 +155,8 @@ def main():
         try:
             library = ctypes.CDLL(str(plugin))
             version = library.moveit_airport_motion_abi()
+            if args.obstacle_wait_plugin and library.moveit_airport_guarded_backup_abi() != 1:
+                parser.error("Unsupported guarded BackUp ABI; rebuild the airport SIM motion plugin")
         except (AttributeError, OSError) as error:
             parser.error(f"Cannot use {plugin}: {error}; rebuild the airport SIM motion plugin")
         if version != 1:

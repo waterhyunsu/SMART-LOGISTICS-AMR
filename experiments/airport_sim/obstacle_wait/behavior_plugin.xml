@@ -1,0 +1,5 @@
+<library path="moveit_airport_guarded_backup">
+  <class type="airport_backup::GuardedBackUp" base_class_type="nav2_core::Behavior">
+    <description>Nav2 BackUp with a per-goal SIM motion permit.</description>
+  </class>
+</library>

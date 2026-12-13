@@ -118,7 +118,9 @@ def setup(context):
     })
     params["controller_server"]["ros__parameters"]["general_goal_checker"]["xy_goal_tolerance"] = 0.15
     navigator = params["bt_navigator"]["ros__parameters"]
-    if LaunchConfiguration("obstacle_wait", default="false").perform(context).lower() == "true":
+    obstacle_wait = LaunchConfiguration("obstacle_wait", default="false").perform(context).lower() == "true"
+    if obstacle_wait:
+        params["behavior_server"]["ros__parameters"]["backup"]["plugin"] = "airport_backup::GuardedBackUp"
         navigator["default_nav_to_pose_bt_xml"] = str(ASSETS.parent / "obstacle_wait" / "navigate.xml")
         navigator.setdefault("plugin_lib_names", []).append("moveit_airport_obstacle")
     if not navigator.get("default_nav_to_pose_bt_xml"):
@@ -131,6 +133,10 @@ def setup(context):
 
     profile = lifecycle_reply_profile(context.environment)
     nav2_actions = []
+    if obstacle_wait:
+        permits = Path(temp.name) / "backup-permits"
+        permits.mkdir(mode=0o700)
+        nav2_actions.append(SetEnvironmentVariable("MOVEIT_AIRPORT_BACKUP_PERMITS", str(permits)))
     if profile is not None:
         nav2_actions.append(SetEnvironmentVariable("FASTRTPS_DEFAULT_PROFILES_FILE", str(profile)))
     nav2_actions.append(IncludeLaunchDescription(

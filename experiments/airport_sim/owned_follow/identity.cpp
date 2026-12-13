@@ -1,4 +1,5 @@
 // Airport SIM only. Record each controller goal at its issuing BT client.
+#include "../obstacle_wait/guarded_backup_client.hpp"
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -160,9 +161,14 @@ extern "C" int moveit_airport_motion_abi()
   return 1;
 }
 
+// Additional capability required only when combining the two opt-in profiles.
+extern "C" int moveit_airport_guarded_backup_abi() { return 1; }
+
 BT_REGISTER_NODES(factory)
 {
   factory.registerNodeType<OwnedMotion<FollowBinding>>("MoveitOwnedFollow");
   factory.registerNodeType<OwnedMotion<SpinBinding>>("MoveitOwnedSpin");
   factory.registerNodeType<OwnedMotion<BackupBinding>>("MoveitOwnedBackUp");
+  using OwnedGuardedBackup = airport_backup::GuardedClient<OwnedMotion<BackupBinding>>;
+  factory.registerNodeType<OwnedGuardedBackup>("MoveitOwnedAirportGuardedBackUp");
 }
