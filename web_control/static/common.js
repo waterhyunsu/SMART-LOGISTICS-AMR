@@ -171,10 +171,16 @@ function judgeHandoff(snap, { wsConnected, submitting = false, requireSensors = 
   if (!(a.waiting_confirmation && step.status === 'waiting_confirmation')) return { ...v, phase: 'moving' };
 
   v.phase = 'arrived';
-  if (openEvent) return { ...v, block: openEvent.status === 'RECOVERY_PENDING' ? 'A 복구 뒤 같은 요청을 다시 보냅니다.' : '이전 요청의 결과를 확인하는 중입니다.' };
+  // A가 재시작 후 도착을 확인해도 새 인계는 관제 재승인이 필요하다. 기존 요청의 재전송과 구분한다.
+  const reapproval = a.handoff_requires_run === true
+    ? { ...v, requiresRun: true, block: '미션 실행 요청을 눌러 다시 승인해 주세요.' } : null;
+  if (openEvent) {
+    if (openEvent.status === 'RECOVERY_PENDING' && reapproval) return reapproval;
+    return { ...v, block: openEvent.status === 'RECOVERY_PENDING' ? 'A 복구 뒤 같은 요청을 다시 보냅니다.' : '이전 요청의 결과를 확인하는 중입니다.' };
+  }
   if (!tiles) {
     if (requireSensors) return { ...v, block: '적재함 센서가 연동되지 않았습니다.' };
-    return { ...v, canConfirm: !submitting };
+    return reapproval || { ...v, canConfirm: !submitting };
   }
   if (b.alarm) {
     // A는 이동 중 바뀐 칸 경보를 두 칸이 배정과 정확히 같아질 때까지 유지한다 (44ecf8b). 대상 칸까지 포함해 되돌려야 풀린다
@@ -186,6 +192,7 @@ function judgeHandoff(snap, { wsConnected, submitting = false, requireSensors = 
   if (!target) return { ...v, block: step.kind === 'PICKUP' ? '비어 있는 칸이 없습니다.' : '이 주문이 든 칸을 찾지 못했습니다.' };
   const unknown = tiles.find((t) => t.occ === null);
   if (unknown) return { ...v, block: `${unknown.n}번 칸 센서 신호가 없습니다. 관제 담당자에게 알려 주세요.` };
+  if (reapproval) return reapproval;
   if (b.handoff_ready !== true) return { ...v, block: null, waitSensor: true };
   return { ...v, canConfirm: !submitting };
 }

@@ -101,8 +101,13 @@ class HttpMissionClient:
         return {"outcome": res["outcome"], "reason": res.get("reason", "")}
 
     async def resume_bag(self, mission_id: str, attempt_id: str) -> dict:
-        return await self._request("POST", "/v1/resume",
-                                   {"mission_id": mission_id, "attempt_id": attempt_id})
+        res = await self._request("POST", "/v1/resume",
+                                  {"mission_id": mission_id, "attempt_id": attempt_id})
+        replacement = res.get("attempt_id")
+        if (res.get("outcome") != "accepted" or not isinstance(replacement, str)
+                or not replacement.strip() or replacement.strip() == attempt_id.strip()):
+            raise MissionTimeout("A 재출발 승인 결과 미확인")
+        return {"outcome": "accepted", "attempt_id": replacement}
 
     async def handoff(self, event_id: str, mission_id: str, step_id: str) -> str:
         res = await self._request("POST", "/v1/handoffs",

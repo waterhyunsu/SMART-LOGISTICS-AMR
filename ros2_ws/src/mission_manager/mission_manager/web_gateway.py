@@ -2,7 +2,6 @@
 import argparse
 import asyncio
 from dataclasses import asdict
-import os
 import sqlite3
 import sys
 from time import monotonic
@@ -13,6 +12,7 @@ from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.utilities import remove_ros_args
 
 from logistics_msgs.msg import TaskStep
+from mission_manager.local_discovery import dedicated_local_domain
 from mission_manager.navigation_services import NavigationServices
 from mission_manager.node import MissionManager
 from mission_manager.persistence import RecoveryPending
@@ -284,17 +284,15 @@ def main(args=None):
     parser.add_argument('--sim-bag-stop', action='store_true')
     parser.add_argument('--port', type=int, default=8765)
     options = parser.parse_args(remove_ros_args(argv)[1:])
-    if (os.getenv('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST'
-            or not os.getenv('ROS_DOMAIN_ID', '').isdigit()):
-        parser.error('select an isolated SIM ROS_DOMAIN_ID and LOCALHOST discovery')
+    if not dedicated_local_domain():
+        parser.error('SIM requires LOCALHOST, a dedicated domain (not 0 or 3) and no external ROS_STATIC_PEERS')
     rclpy.init(args=argv)
     manager = None
     try:
         manager = MissionManager()
         if not manager.get_parameter('use_sim_time').value:
             parser.error('the airport gateway requires use_sim_time:=true')
-        if options.sim_bag_stop and (int(os.environ['ROS_DOMAIN_ID']) in (0, 3)
-                                     or manager.state.slot_jobs is None
+        if options.sim_bag_stop and (manager.state.slot_jobs is None
                                      or not manager.get_parameter('bag_slot_topic').value):
             parser.error('SIM stop requires a dedicated domain and monitored bag_slot_topic')
         asyncio.run(serve(manager, options.cost_snapshot, options.port,

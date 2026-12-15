@@ -168,6 +168,9 @@ function view(j, a) {
   const dropSub = otherJob ? `꺼낸 가방을 수령인에게 전달해 주세요. ${otherJob.n}번 칸은 다른 주문입니다.` : '꺼낸 가방을 수령인에게 전달해 주세요.';
   const after = j.step.kind === 'PICKUP' || !lastStep ? '확인하면 다음 지점으로 출발합니다.' : '확인하면 HOME으로 복귀합니다.';
 
+  if (j.requiresRun) return { ...base, say: '관제 재승인을<br>기다려 주세요',
+    sub: j.openEvent ? '승인 후 같은 요청을 자동으로 다시 보냅니다.' : '승인 후 인계를 확인해 주세요.',
+    btn: ['locked', '관제 재승인 대기'], nc: 'warn' };
   if (j.openEvent) {
     if (j.openEvent.status === 'RECOVERY_PENDING') return { ...base, where: ['warn', `${esc(wp)} · 복구 확인 중`], say: '잠시<br>기다려 주세요',
       sub: '확인 요청을 보관하고 있어요. 복구가 끝나면 같은 요청을 자동으로 보냅니다.', btn: ['locked', '복구 대기 중'], nc: 'warn', note: '다시 누르지 않아도 됩니다.' };

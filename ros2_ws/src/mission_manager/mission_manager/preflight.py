@@ -14,6 +14,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Int8MultiArray
 
+from mission_manager.local_discovery import dedicated_local_domain
 from mission_manager.slot_topic import decode
 
 
@@ -94,6 +95,7 @@ def capture(node, seconds):
     return {'signals_present': present, 'stationary': stationary, 'slots': sample,
             'scan_frames': len(frames), 'odom_frames': len(odom),
             'laser_frames': sorted(laser_frames), 'scans': frames,
+            'cmd_vel_publisher_count': len(writers),
             'cmd_vel_subscribers': sorted({s.topic_type for s in readers}),
             'cmd_vel_publishers': sorted({s.topic_type for s in writers})}
 
@@ -107,11 +109,10 @@ def main():
     parser.add_argument('--expect', choices=['00', '01', '10', '11'])
     args = parser.parse_args()
     domain = os.environ.get('ROS_DOMAIN_ID', '')
-    if not domain.isdecimal() or not 1 <= int(domain) <= 232:
+    if not domain.isascii() or not domain.isdecimal() or not 1 <= int(domain) <= 232:
         parser.error('select an explicit ROS domain')
-    if args.mode == 'MOCK' and (int(domain) == 3 or
-                                os.getenv('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST'):
-        parser.error('MOCK requires isolated LOCALHOST discovery outside domain 3')
+    if args.mode == 'MOCK' and not dedicated_local_domain():
+        parser.error('MOCK requires LOCALHOST, a dedicated domain (not 0 or 3) and no external ROS_STATIC_PEERS')
     if not .1 <= args.seconds <= 60:
         parser.error('choose a duration from 0.1 to 60 seconds')
     rclpy.init(args=[])
@@ -127,6 +128,8 @@ def main():
         rclpy.try_shutdown()
     result.update(mode=args.mode, domain=int(domain), motion_authorized=False)
     good = result['signals_present'] and result['stationary']
+    if result['cmd_vel_publisher_count'] > 1:
+        good = False
     if (result['cmd_vel_publishers'] and result['cmd_vel_subscribers']
             and result['cmd_vel_publishers'] != result['cmd_vel_subscribers']):
         result['cmd_vel_type_mismatch'] = True

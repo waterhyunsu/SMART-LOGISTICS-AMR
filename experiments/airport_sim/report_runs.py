@@ -327,7 +327,9 @@ def audit_owned_stop(root, evidence, trajectory, policy="slot-stop"):
 def audit_bag_loss(root, require_trace, policy="slot-stop"):
     evidence = json.loads((root / f"{policy}.json").read_text())
     if policy == "one-bag-stop":
-        require(evidence.get("limit") == 1 and evidence.get("owned_follow") is True,
+        require_trace = True  # No legacy one-bag trials predate trajectory and ownership verification.
+        require(type(evidence.get("limit")) is int and evidence["limit"] == 1
+                and evidence.get("owned_follow") is True,
                 "Expected one-bag capacity and owned stop evidence")
     errors = evidence.get("world_errors_m")
     require(isinstance(errors, dict) and set(errors) == {"S4", "G8", "HOME"}
