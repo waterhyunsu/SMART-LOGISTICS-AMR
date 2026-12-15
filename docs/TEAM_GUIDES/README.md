@@ -2,6 +2,8 @@
 
 처음에는 [루트 README](../../README.md)의 클론·개발환경·공통 테스트 절차를 따른다. 작업 범위는 아래 담당 가이드와 [공통 AI 프롬프트](COMMON_AI_PROMPT.md)를 함께 확인한다.
 
+[강의실 주행 전 준비](../../experiments/classroom_prep/README.md)에서 C·D 정지 점검, HOME ↔ S1 계획 양식, E의 무적재 관제 MOCK을 확인할 수 있다.
+
 새 작업은 최신 `main`에서 분기한다. 개인 변경과 진행 중인 커밋은 현재 브랜치에 보존한다. 아래는 C의 새 작업 예시다.
 
 ```bash

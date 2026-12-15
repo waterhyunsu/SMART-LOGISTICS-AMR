@@ -1,0 +1,152 @@
+{
+  "mode": "MOCK",
+  "motion_authorized": false,
+  "examples": [
+    {
+      "request": {
+        "command_id": "A01",
+        "waypoint_id": "S1",
+        "map_revision": "classroom-example-01"
+      },
+      "response": {
+        "rejected": "not_ready"
+      }
+    },
+    {
+      "request": {
+        "command_id": "A02",
+        "waypoint_id": "S1",
+        "map_revision": "map-old"
+      },
+      "response": {
+        "rejected": "unknown_stop_or_map"
+      }
+    },
+    {
+      "request": {
+        "command_id": "A03",
+        "waypoint_id": "S1",
+        "map_revision": "classroom-example-01"
+      },
+      "response": {
+        "command_id": "A03",
+        "waypoint_id": "S1",
+        "map_revision": "classroom-example-01",
+        "goal_uuid": "067c554fd6384688b62cafa184425cb2",
+        "state": "ACCEPTED"
+      }
+    },
+    {
+      "request": {
+        "command_id": "A03",
+        "waypoint_id": "S1",
+        "map_revision": "classroom-example-01"
+      },
+      "response": {
+        "command_id": "A03",
+        "waypoint_id": "S1",
+        "map_revision": "classroom-example-01",
+        "goal_uuid": "067c554fd6384688b62cafa184425cb2",
+        "state": "ACCEPTED"
+      }
+    },
+    {
+      "request": {
+        "command_id": "A03",
+        "waypoint_id": "HOME",
+        "map_revision": "classroom-example-01"
+      },
+      "response": {
+        "rejected": "command_id_conflict"
+      }
+    },
+    {
+      "request": {
+        "command_id": "A04",
+        "waypoint_id": "HOME",
+        "map_revision": "classroom-example-01"
+      },
+      "response": {
+        "rejected": "owner_busy"
+      }
+    },
+    {
+      "example": "오래된 UUID로 도착 수신 후 조회",
+      "response": {
+        "command_id": "A03",
+        "waypoint_id": "S1",
+        "map_revision": "classroom-example-01",
+        "goal_uuid": "067c554fd6384688b62cafa184425cb2",
+        "state": "ACCEPTED"
+      }
+    },
+    {
+      "example": "일치하는 도착 수신 후 조회",
+      "response": {
+        "command_id": "A03",
+        "waypoint_id": "S1",
+        "map_revision": "classroom-example-01",
+        "goal_uuid": "067c554fd6384688b62cafa184425cb2",
+        "state": "ARRIVED"
+      }
+    },
+    {
+      "request": {
+        "command_id": "A05",
+        "waypoint_id": "HOME",
+        "map_revision": "classroom-example-01"
+      },
+      "response": {
+        "command_id": "A05",
+        "waypoint_id": "HOME",
+        "map_revision": "classroom-example-01",
+        "goal_uuid": "6f2dd5eac54145cf825b7f8a919f7b41",
+        "state": "ACCEPTED"
+      }
+    },
+    {
+      "example": "별도 HOME 도착",
+      "response": {
+        "command_id": "A05",
+        "waypoint_id": "HOME",
+        "map_revision": "classroom-example-01",
+        "goal_uuid": "6f2dd5eac54145cf825b7f8a919f7b41",
+        "state": "ARRIVED"
+      }
+    },
+    {
+      "request": {
+        "command_id": "A06",
+        "waypoint_id": "S1",
+        "map_revision": "classroom-example-01"
+      },
+      "response": {
+        "command_id": "A06",
+        "waypoint_id": "S1",
+        "map_revision": "classroom-example-01",
+        "goal_uuid": "50f5faf1b5754b9ea2cefa78df2ab001",
+        "state": "ACCEPTED"
+      }
+    },
+    {
+      "example": "A 모의 재시작 뒤 지연 수신",
+      "response": {
+        "command_id": "A06",
+        "waypoint_id": "S1",
+        "map_revision": "classroom-example-01",
+        "goal_uuid": "50f5faf1b5754b9ea2cefa78df2ab001",
+        "state": "REVIEW"
+      }
+    },
+    {
+      "request": {
+        "command_id": "A07",
+        "waypoint_id": "HOME",
+        "map_revision": "classroom-example-01"
+      },
+      "response": {
+        "rejected": "not_ready"
+      }
+    }
+  ]
+}
