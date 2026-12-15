@@ -1,0 +1,5 @@
+# 현장 좌표를 확인한 후 null을 교체하세요. x와 y는 m, yaw는 rad입니다.
+frame_id: map
+waypoints:
+  HOME: {x: null, y: null, yaw: null}
+  S1: {x: null, y: null, yaw: null}
