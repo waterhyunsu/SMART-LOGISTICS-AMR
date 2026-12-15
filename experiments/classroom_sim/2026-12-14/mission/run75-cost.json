@@ -1,0 +1,207 @@
+{
+  "schema_version": 1,
+  "metadata": {
+    "map": {
+      "maps/board_detour.yaml": "0bf02e710c734923217d8ef883c6e8dce13fa9d08b58a9d9d29d230ecf2713d9",
+      "maps/board_detour.pgm": "0657ca4119f88d17f9a0b0c180e09bec4e132e2fb6abb5433af4f68496a99121",
+      "worlds/board_detour.sdf": "f3b41dce197f7b00780d909b67a129d6547e4336540bc5a1f8dea193416adf0a"
+    },
+    "waypoints": {
+      "HOME": {
+        "x": 2.2,
+        "y": 2.35,
+        "yaw": 0.0
+      },
+      "S1": {
+        "x": 3.45,
+        "y": 2.35,
+        "yaw": 0.0
+      },
+      "S2": {
+        "x": 0.8,
+        "y": 1.95,
+        "yaw": 0.0
+      },
+      "G1": {
+        "x": 4.1,
+        "y": 3.45,
+        "yaw": 0.0
+      },
+      "G2": {
+        "x": 1.4,
+        "y": 0.8,
+        "yaw": 0.0
+      }
+    },
+    "planner": {
+      "GridBased.plugin": "nav2_navfn_planner::NavfnPlanner",
+      "GridBased.use_astar": false,
+      "GridBased.tolerance": 0.5,
+      "GridBased.allow_unknown": true,
+      "use_sim_time": true
+    },
+    "global_costmap": {
+      "update_frequency": 1.0,
+      "publish_frequency": 1.0,
+      "global_frame": "map",
+      "robot_base_frame": "base_link",
+      "robot_radius": 0.22,
+      "resolution": 0.05,
+      "track_unknown_space": true,
+      "plugins": [
+        "static_layer",
+        "obstacle_layer",
+        "inflation_layer"
+      ],
+      "obstacle_layer": {
+        "plugin": "nav2_costmap_2d::ObstacleLayer",
+        "enabled": true,
+        "observation_sources": "scan",
+        "scan": {
+          "topic": "/scan",
+          "max_obstacle_height": 2.0,
+          "clearing": true,
+          "marking": true,
+          "data_type": "LaserScan",
+          "raytrace_max_range": 3.0,
+          "raytrace_min_range": 0.0,
+          "obstacle_max_range": 2.5,
+          "obstacle_min_range": 0.0
+        }
+      },
+      "static_layer": {
+        "plugin": "nav2_costmap_2d::StaticLayer",
+        "map_subscribe_transient_local": true
+      },
+      "inflation_layer": {
+        "plugin": "nav2_costmap_2d::InflationLayer",
+        "cost_scaling_factor": 3.0,
+        "inflation_radius": 0.7
+      },
+      "always_send_full_costmap": true
+    }
+  },
+  "segments": [
+    {
+      "start": "G1",
+      "goal": "G2",
+      "reachable": true,
+      "distance_m": 4.380887946913751
+    },
+    {
+      "start": "G1",
+      "goal": "HOME",
+      "reachable": true,
+      "distance_m": 2.7345966671443374
+    },
+    {
+      "start": "G1",
+      "goal": "S1",
+      "reachable": true,
+      "distance_m": 1.3092902264041089
+    },
+    {
+      "start": "G1",
+      "goal": "S2",
+      "reachable": true,
+      "distance_m": 4.9140515465028045
+    },
+    {
+      "start": "G2",
+      "goal": "G1",
+      "reachable": true,
+      "distance_m": 4.41158567304278
+    },
+    {
+      "start": "G2",
+      "goal": "HOME",
+      "reachable": true,
+      "distance_m": 1.7673665613218683
+    },
+    {
+      "start": "G2",
+      "goal": "S1",
+      "reachable": true,
+      "distance_m": 3.262445877174419
+    },
+    {
+      "start": "G2",
+      "goal": "S2",
+      "reachable": true,
+      "distance_m": 1.3450334285417938
+    },
+    {
+      "start": "HOME",
+      "goal": "G1",
+      "reachable": true,
+      "distance_m": 2.769633688327898
+    },
+    {
+      "start": "HOME",
+      "goal": "G2",
+      "reachable": true,
+      "distance_m": 1.7586590288943278
+    },
+    {
+      "start": "HOME",
+      "goal": "S1",
+      "reachable": true,
+      "distance_m": 2.926207256682584
+    },
+    {
+      "start": "HOME",
+      "goal": "S2",
+      "reachable": true,
+      "distance_m": 1.6813584687812533
+    },
+    {
+      "start": "S1",
+      "goal": "G1",
+      "reachable": true,
+      "distance_m": 1.3163067540713203
+    },
+    {
+      "start": "S1",
+      "goal": "G2",
+      "reachable": true,
+      "distance_m": 3.251186820193508
+    },
+    {
+      "start": "S1",
+      "goal": "HOME",
+      "reachable": true,
+      "distance_m": 2.955954801028685
+    },
+    {
+      "start": "S1",
+      "goal": "S2",
+      "reachable": true,
+      "distance_m": 3.790620337140722
+    },
+    {
+      "start": "S2",
+      "goal": "G1",
+      "reachable": true,
+      "distance_m": 4.921970097333222
+    },
+    {
+      "start": "S2",
+      "goal": "G2",
+      "reachable": true,
+      "distance_m": 1.396269901949588
+    },
+    {
+      "start": "S2",
+      "goal": "HOME",
+      "reachable": true,
+      "distance_m": 1.697465033763175
+    },
+    {
+      "start": "S2",
+      "goal": "S1",
+      "reachable": true,
+      "distance_m": 3.7751721090244037
+    }
+  ],
+  "cost_revision": "nav2-v1-128822a56b12093dca9a710547d44d5cc2cebf0921080741e4459f73eb5e5bc2"
+}

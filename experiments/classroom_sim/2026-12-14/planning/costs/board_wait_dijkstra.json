@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "metadata": {
+    "map": {
+      "id": "board_wait",
+      "frame": "map",
+      "yaml_sha256": "bb91e18dfbf0a0d3dea2b91b145e252d6d1678d7c1bd9579e394cd35d18b16a8",
+      "image_sha256": "ec13aa32ffc810cbd0ec82a99dcc83829e5675a02c6ac373c9ac63d8af035e07"
+    },
+    "waypoints": {
+      "HOME": [
+        2.2,
+        2.35,
+        0.0
+      ],
+      "S1": [
+        3.45,
+        2.35,
+        0.0
+      ],
+      "S2": [
+        0.8,
+        1.95,
+        0.0
+      ],
+      "G1": [
+        4.1,
+        3.45,
+        0.0
+      ],
+      "G2": [
+        1.4,
+        0.8,
+        0.0
+      ]
+    },
+    "planner": {
+      "id": "NavFnDijkstra",
+      "allow_unknown": false,
+      "plugin": "nav2_navfn_planner::NavfnPlanner",
+      "tolerance": 0.0,
+      "use_astar": false
+    },
+    "global_costmap": {
+      "always_send_full_costmap": true,
+      "global_frame": "map",
+      "inflation_layer": {
+        "cost_scaling_factor": 3.0,
+        "inflation_radius": 0.55,
+        "plugin": "nav2_costmap_2d::InflationLayer"
+      },
+      "plugins": [
+        "static_layer",
+        "inflation_layer"
+      ],
+      "publish_frequency": 1.0,
+      "resolution": 0.05,
+      "robot_base_frame": "base_footprint",
+      "robot_radius": 0.22,
+      "static_layer": {
+        "map_subscribe_transient_local": true,
+        "plugin": "nav2_costmap_2d::StaticLayer"
+      },
+      "track_unknown_space": true,
+      "update_frequency": 1.0,
+      "use_sim_time": false
+    }
+  },
+  "segments": [
+    {
+      "start": "G1",
+      "goal": "G2",
+      "reachable": true,
+      "distance_m": 4.233053660325241
+    },
+    {
+      "start": "G1",
+      "goal": "HOME",
+      "reachable": true,
+      "distance_m": 2.9039882291079993
+    },
+    {
+      "start": "G1",
+      "goal": "S1",
+      "reachable": true,
+      "distance_m": 1.6742796337249461
+    },
+    {
+      "start": "G1",
+      "goal": "S2",
+      "reachable": true,
+      "distance_m": 4.363824008152201
+    },
+    {
+      "start": "G2",
+      "goal": "G1",
+      "reachable": true,
+      "distance_m": 4.247985479330708
+    },
+    {
+      "start": "G2",
+      "goal": "HOME",
+      "reachable": true,
+      "distance_m": 1.7613049763132034
+    },
+    {
+      "start": "G2",
+      "goal": "S1",
+      "reachable": true,
+      "distance_m": 2.57628665913606
+    },
+    {
+      "start": "G2",
+      "goal": "S2",
+      "reachable": true,
+      "distance_m": 1.3129183979140788
+    },
+    {
+      "start": "HOME",
+      "goal": "G1",
+      "reachable": true,
+      "distance_m": 2.895939423574421
+    },
+    {
+      "start": "HOME",
+      "goal": "G2",
+      "reachable": true,
+      "distance_m": 1.756056126885241
+    },
+    {
+      "start": "HOME",
+      "goal": "S1",
+      "reachable": true,
+      "distance_m": 1.2499999657273428
+    },
+    {
+      "start": "HOME",
+      "goal": "S2",
+      "reachable": true,
+      "distance_m": 1.524408350427684
+    },
+    {
+      "start": "S1",
+      "goal": "G1",
+      "reachable": true,
+      "distance_m": 1.6835550943542745
+    },
+    {
+      "start": "S1",
+      "goal": "G2",
+      "reachable": true,
+      "distance_m": 2.572492187202251
+    },
+    {
+      "start": "S1",
+      "goal": "HOME",
+      "reachable": true,
+      "distance_m": 1.2500000528991353
+    },
+    {
+      "start": "S1",
+      "goal": "S2",
+      "reachable": true,
+      "distance_m": 2.708010189775621
+    },
+    {
+      "start": "S2",
+      "goal": "G1",
+      "reachable": true,
+      "distance_m": 4.379217716202375
+    },
+    {
+      "start": "S2",
+      "goal": "G2",
+      "reachable": true,
+      "distance_m": 1.3312062946258076
+    },
+    {
+      "start": "S2",
+      "goal": "HOME",
+      "reachable": true,
+      "distance_m": 1.5115802398641887
+    },
+    {
+      "start": "S2",
+      "goal": "S1",
+      "reachable": true,
+      "distance_m": 2.730214519980472
+    }
+  ],
+  "cost_revision": "nav2-v1-1b2eab446284acb05245cc600898241df62d089e25b364f8cab4644495173b2f"
+}

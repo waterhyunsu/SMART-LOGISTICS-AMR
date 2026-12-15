@@ -1,0 +1,11 @@
+run,case,seed,action,trigger,relative,seconds,xy_cm,insert_to_wait,wait_to_open,still_drift_mm,reverse_cm,wait_y,front_gap_cm,min_rear_cm,rear_blocked_scans,rear_clear_scans,scans,backups,cmd_vel_nav_reverse_samples,cmd_vel_reverse_samples,replan_delay_s,behavior_ok,xy25,complete_pass,issues,failed_replans_after_wait,hold_drift_mm
+fixed_6201_clear,clear,6201,SUCCEEDED,2.5,False,12.478,18.288533,0.884,1.632,0.002002,0,2.763382,21.661787,155.124176,0,6,6,0,0,0,2.482,0,1,0,early wait interruption,,
+fixed_6201_hold,hold,6201,SUCCEEDED,2.5,False,19.482,19.663587,0.918,10.03,0.002003,0,2.762836,21.716399,56.908542,48,0,48,0,0,0,1.122,1,1,1,,6,0.002003
+fixed_6201_retreat,retreat,6201,SUCCEEDED,2.5,False,19.108,19.287393,0.748,8.772,0.01024,15.498645,2.755015,22.498513,153.849423,0,42,42,1,26,53,1.054,1,1,1,,2,
+fixed_6202_clear,clear,6202,SUCCEEDED,2.5,False,13.09,23.531359,1.496,1.632,0.004058,3.4e-05,2.823683,15.631708,155.091965,0,5,5,0,0,0,2.414,0,1,0,early wait interruption,,
+fixed_6203_clear,clear,6203,SUCCEEDED,2.5,False,12.852,23.647993,1.632,1.632,0.003016,0,2.821179,15.882068,155.969501,0,6,6,0,0,0,2.38,0,1,0,early wait interruption,,
+wide_6201_clear,clear,6201,SUCCEEDED,2.5,False,10.846,20.533197,0.884,1.632,0.017886,0.000127,2.764075,21.592504,153.881824,0,5,5,0,0,0,1.122,1,1,1,,,
+wide_6201_hold,hold,6201,SUCCEEDED,2.5,False,19.244,17.297965,0.782,10.03,0.002012,0,2.756901,22.309875,56.338,48,0,48,0,0,0,0.85,1,1,1,,7,0.002012
+wide_6201_retreat,retreat,6201,SUCCEEDED,2.5,False,18.904,23.160668,1.87,8.84,0.008159,15.66596,2.84585,13.414983,153.014529,0,42,42,1,31,62,0.68,1,1,1,,3,
+wide_6202_clear,clear,6202,SUCCEEDED,2.5,False,10.812,20.674636,0.782,1.632,0.002004,5e-06,2.747958,23.204157,153.956842,0,6,6,0,0,0,1.122,1,1,1,,,
+wide_6203_clear,clear,6203,SUCCEEDED,2.5,False,10.948,18.023531,0.85,1.632,0.001001,4e-06,2.763713,21.628666,154.550612,0,6,6,0,0,0,1.156,1,1,1,,,

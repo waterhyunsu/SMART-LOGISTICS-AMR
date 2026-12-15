@@ -59,7 +59,7 @@ class OwnedStopDispatcher(Nav2Dispatcher):
             raise ValueError("Owned stop requires a single FollowPath node")
         follows[0].tag = "MoveitOwnedFollow"
         follows[0].set("parent_uuid", ticket.nav_goal_id)
-        for tag in ("Spin", "BackUp"):
+        for tag in ("Spin", "BackUp", "AirportGuardedBackUp"):
             for behavior in tree.iter(tag):
                 behavior.tag = "MoveitOwned" + tag
                 behavior.set("parent_uuid", ticket.nav_goal_id)

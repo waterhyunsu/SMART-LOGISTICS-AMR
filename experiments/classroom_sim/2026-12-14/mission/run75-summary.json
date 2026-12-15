@@ -1,0 +1,60 @@
+{
+  "run": "run75",
+  "completed": true,
+  "jobs": 1,
+  "handoffs": 2,
+  "route": [
+    "S1",
+    "G1",
+    "HOME"
+  ],
+  "version": 1,
+  "cost_revision": "nav2-v1-128822a56b12093dca9a710547d44d5cc2cebf0921080741e4459f73eb5e5bc2",
+  "sim_from_run_response_to_completed_s": 47.595000000000006,
+  "world_distance_m": 7.364911902279126,
+  "trajectory_max_sample_gap_s": 0.034000000000006025,
+  "control_loop_warning_count": 21,
+  "progress_failure_count": 0,
+  "actions": [
+    {
+      "waypoint": "S1",
+      "sim_start_s": 32.123,
+      "sim_success_s": 48.875,
+      "duration_s": 16.752000000000002,
+      "xy_m": [
+        3.6985653834438947,
+        2.3502475239495038
+      ],
+      "error_cm": 24.85655066873035,
+      "drift_cm": 0.0003118905033510908,
+      "handoff_response_s": 50.761,
+      "wait_observed_s": 48.922
+    },
+    {
+      "waypoint": "G1",
+      "sim_start_s": 50.826,
+      "sim_success_s": 60.351,
+      "duration_s": 9.524999999999999,
+      "xy_m": [
+        4.2676624358986235,
+        3.4908857823071973
+      ],
+      "error_cm": 17.25756054786761,
+      "drift_cm": 0.00030796602607159677,
+      "handoff_response_s": 61.945,
+      "wait_observed_s": 60.448
+    },
+    {
+      "waypoint": "HOME",
+      "sim_start_s": 62.027,
+      "sim_success_s": 79.484,
+      "duration_s": 17.456999999999994,
+      "xy_m": [
+        2.369129164082946,
+        2.4270676403649047
+      ],
+      "error_cm": 18.58604189568351,
+      "drift_cm": 0.00031203191058331865
+    }
+  ]
+}

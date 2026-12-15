@@ -1,0 +1,212 @@
+{
+  "source": {
+    "archive": "MOVEIT_classroom_front_r2.zip",
+    "pgm": "classroom_front_r2.pgm",
+    "yaml": "classroom_front_r2.yaml",
+    "pgm_sha256": "3997cc2056395886ca1b057673354e2b623a0e4f1a9f8959ab719cd9aeb086d9"
+  },
+  "map": {
+    "frame": "map",
+    "size_cells": [
+      102,
+      86
+    ],
+    "origin": [
+      -0.1,
+      -0.1,
+      0.0
+    ],
+    "resolution_m": 0.05,
+    "mode": "trinary",
+    "negate": 0,
+    "occupied_thresh": 0.65,
+    "free_thresh": 0.196,
+    "pixel_values": {
+      "occupied": 0,
+      "free": 254,
+      "unknown": 205
+    }
+  },
+  "coordinates": "Metres. Map and Gazebo world share (0,0), +X to the right, +Y up. bounds_m is [min_x,min_y,max_x,max_y]. The floor is z=0.",
+  "room_outline_m": [
+    [
+      0,
+      0
+    ],
+    [
+      2.5,
+      0
+    ],
+    [
+      2.5,
+      0.7
+    ],
+    [
+      4.9,
+      0.7
+    ],
+    [
+      4.9,
+      4.1
+    ],
+    [
+      0,
+      4.1
+    ]
+  ],
+  "assumptions": {
+    "perimeter": "The one-cell band immediately outside the R2 outline is a closed SIM boundary. Wall thickness, height and doorways were not measured.",
+    "height": "Cabinet 0.75 m, Nargo reservation 0.45 m and perimeter 0.50 m are simulation proxy heights.",
+    "boards": "Board length 0.90 m and height 0.20 m. An effective thickness of 0.05 m models a one-cell base footprint; physical thickness and protruding feet have not been measured."
+  },
+  "base_solids": [
+    {
+      "name": "boundary_south",
+      "kind": "perimeter",
+      "bounds_m": [
+        -0.05,
+        -0.05,
+        2.55,
+        0.0
+      ],
+      "height_m": 0.5
+    },
+    {
+      "name": "boundary_step_vertical",
+      "kind": "perimeter",
+      "bounds_m": [
+        2.5,
+        0.0,
+        2.55,
+        0.65
+      ],
+      "height_m": 0.5
+    },
+    {
+      "name": "boundary_step_horizontal",
+      "kind": "perimeter",
+      "bounds_m": [
+        2.5,
+        0.65,
+        4.95,
+        0.7
+      ],
+      "height_m": 0.5
+    },
+    {
+      "name": "boundary_east",
+      "kind": "perimeter",
+      "bounds_m": [
+        4.9,
+        0.7,
+        4.95,
+        4.1
+      ],
+      "height_m": 0.5
+    },
+    {
+      "name": "boundary_north",
+      "kind": "perimeter",
+      "bounds_m": [
+        -0.05,
+        4.1,
+        4.95,
+        4.15
+      ],
+      "height_m": 0.5
+    },
+    {
+      "name": "boundary_west",
+      "kind": "perimeter",
+      "bounds_m": [
+        -0.05,
+        0.0,
+        0.0,
+        4.1
+      ],
+      "height_m": 0.5
+    },
+    {
+      "name": "cabinet",
+      "kind": "cabinet",
+      "bounds_m": [
+        0.0,
+        1.8,
+        0.3,
+        4.1
+      ],
+      "height_m": 0.75
+    },
+    {
+      "name": "nargo_reserved_zone",
+      "kind": "nargo",
+      "bounds_m": [
+        1.0,
+        2.7,
+        1.7,
+        3.7
+      ],
+      "height_m": 0.45
+    }
+  ],
+  "variants": {
+    "r2_reference": {
+      "fixed_boards": []
+    },
+    "board_detour": {
+      "fixed_boards": [
+        {
+          "name": "detour_board",
+          "kind": "board",
+          "bounds_m": [
+            2.8,
+            1.9,
+            2.85,
+            2.8
+          ],
+          "height_m": 0.2
+        }
+      ]
+    },
+    "board_wait": {
+      "fixed_boards": [
+        {
+          "name": "bay_left_board",
+          "kind": "board",
+          "bounds_m": [
+            2.65,
+            3.2,
+            2.7,
+            4.1
+          ],
+          "height_m": 0.2
+        },
+        {
+          "name": "bay_right_board",
+          "kind": "board",
+          "bounds_m": [
+            4.0,
+            3.2,
+            4.05,
+            4.1
+          ],
+          "height_m": 0.2
+        }
+      ]
+    }
+  },
+  "dynamic_gate": {
+    "name": "moveit_wait_gate",
+    "kind": "board",
+    "bounds_m": [
+      2.9,
+      3.2,
+      3.8,
+      3.25
+    ],
+    "height_m": 0.2,
+    "world": "board_wait",
+    "present_at_world_start": false,
+    "painted_in_static_map": false
+  }
+}

@@ -1,0 +1,95 @@
+{
+  "run": "run76",
+  "completed": true,
+  "jobs": 2,
+  "handoffs": 4,
+  "route": [
+    "S1",
+    "G1",
+    "S2",
+    "G2",
+    "HOME"
+  ],
+  "version": 2,
+  "cost_revision": "nav2-v1-0eb0b4e0a2eab868f2bf89e0c0ce188b6fd8c344e559b6a9275dc173e7761c19",
+  "sim_from_run_response_to_completed_s": 77.735,
+  "world_distance_m": 12.811634408931399,
+  "trajectory_max_sample_gap_s": 0.034000000000006025,
+  "control_loop_warning_count": 6,
+  "progress_failure_count": 0,
+  "actions": [
+    {
+      "waypoint": "S1",
+      "sim_start_s": 9.391,
+      "sim_success_s": 26.205,
+      "duration_s": 16.814,
+      "xy_m": [
+        3.7323826401551674,
+        2.3812881868542557
+      ],
+      "error_cm": 28.41107285859326,
+      "drift_cm": 0.00030965333518001315,
+      "handoff_response_s": 28.184,
+      "wait_observed_s": 26.265
+    },
+    {
+      "waypoint": "G1",
+      "sim_start_s": 28.224,
+      "sim_success_s": 37.678,
+      "duration_s": 9.453999999999997,
+      "xy_m": [
+        4.2318546722875645,
+        3.4952468757554382
+      ],
+      "error_cm": 13.940206013430783,
+      "drift_cm": 0.00030849154662902567,
+      "handoff_response_s": 39.818,
+      "wait_observed_s": 37.902
+    },
+    {
+      "waypoint": "S2",
+      "sim_start_s": 39.825,
+      "sim_success_s": 62.38,
+      "duration_s": 22.555,
+      "xy_m": [
+        0.8060862205841248,
+        1.996171919164591
+      ],
+      "error_cm": 4.657132379845087,
+      "drift_cm": 0.0009586556832552821,
+      "handoff_response_s": 64.129,
+      "wait_observed_s": 62.528
+    },
+    {
+      "waypoint": "G2",
+      "sim_start_s": 64.227,
+      "sim_success_s": 73.118,
+      "duration_s": 8.890999999999991,
+      "xy_m": [
+        1.5128132009053958,
+        0.7227827578678434
+      ],
+      "error_cm": 13.670889064364955,
+      "drift_cm": 0.000310154288238851,
+      "handoff_response_s": 74.966,
+      "wait_observed_s": 73.225
+    },
+    {
+      "waypoint": "HOME",
+      "sim_start_s": 75.031,
+      "sim_success_s": 86.078,
+      "duration_s": 11.046999999999997,
+      "xy_m": [
+        2.277429316100278,
+        2.3555726667293104
+      ],
+      "error_cm": 7.762959233586584,
+      "drift_cm": 0.0002052644418445915
+    }
+  ],
+  "second_job_sim_s": 30.897,
+  "deferred_observed_s": 31.133,
+  "G1_handoff_response_s": 39.818,
+  "v2_observed_s": 39.825,
+  "current_goal_preserved": true
+}

@@ -1,0 +1,7 @@
+run,seed,width_cm,open_since_wait_s,wait_duration_s,wait_status,early,open_to_wait_end_s,open_to_forward_cmd_s,scan_n,front_blocked_n,front_min_m,front_max_m
+fixed_6201_clear,6201,90,1.632,4.114,SUCCEEDED,0,2.482,2.55,13,13,0.709946,0.744919
+fixed_6202_clear,6202,90,1.632,4.012,SUCCEEDED,0,2.38,2.516,12,12,0.677932,0.714492
+fixed_6203_clear,6203,90,1.632,4.012,SUCCEEDED,0,2.38,2.482,12,12,0.750462,0.765988
+wide_6201_clear,6201,130,1.632,1.768,CANCELED,1,0.136,1.224,1,0,1.016544,1.016544
+wide_6202_clear,6202,130,1.632,1.802,CANCELED,1,0.17,1.224,1,0,1.060462,1.060462
+wide_6203_clear,6203,130,1.632,1.836,CANCELED,1,0.204,1.224,1,0,1.041082,1.041082

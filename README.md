@@ -40,9 +40,11 @@ cd SMART-LOGISTICS-AMR
 
 **핵심 연구**
 
+[연구 결과 색인](experiments/README.md)에서 공항·강의실 SIM의 비교 조건, 회차별 측정값과 실패 사례를 확인할 수 있다.
+
 - A* vs Dijkstra — 전역 경로 탐색
 - FIFO vs Greedy vs 완전탐색 — 물류 방문 순서 최적화
-- DWB vs Regulated Pure Pursuit — 로컬 주행 제어
+- DWB vs Regulated Pure Pursuit(RPP) vs MPPI — 로컬 주행 제어
 
 계획 경로 비용과 실제 주행 거리는 구분하여 측정·분석한다.
 
@@ -50,7 +52,7 @@ cd SMART-LOGISTICS-AMR
 
 | 담당 | 이름 | 주요 책임 |
 |---|---|---|
-| A | 윤현수 | Mission Manager, 재계획 적용 정책, 시스템 통합 |
+| A | 윤현수 | Mission Manager, 재계획 적용 정책, 시스템 통합, 전방 장애물 대기·주행 재개 기능 개발 및 SIM 검증 |
 | B | 정지호 | A*·Dijkstra 전역 경로 탐색 |
 | C | 이현수 | 방문 순서 최적화, 재계획 계산, 하드웨어·Bringup |
 | D | 홍근태 | Nav2·AMCL, DWB·RPP, 자율주행 |

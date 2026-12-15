@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>moveit_airport_obstacle</name>
+  <version>0.1.0</version>
+  <description>Optional MOVEIT airport simulation obstacle recovery plugins</description>
+  <maintainer email="waterhyunsu@gmail.com">SMART-LOGISTICS AMR</maintainer>
+  <license>TODO</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>behaviortree_cpp</depend>
+  <depend>nav2_behavior_tree</depend>
+  <depend>nav2_behaviors</depend>
+  <depend>nav2_core</depend>
+  <depend>pluginlib</depend>
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <test_depend>nav2_msgs</test_depend>
+  <test_depend>rcl</test_depend>
+  <test_depend>rclcpp_action</test_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

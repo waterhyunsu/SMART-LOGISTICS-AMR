@@ -1,0 +1,7 @@
+layout,method,ordered_waypoints_after_HOME,mission_plan_m,return_to_HOME_m,total_with_HOME_m
+r2_reference,FIFO,S1>G1>S2>G2,7.5986,1.7613,9.3599
+r2_reference,Greedy,S1>G1>S2>G2,7.5986,1.7613,9.3599
+r2_reference,Exhaustive,S2>G2>S1>G1,6.7264,2.202,8.9284
+board_detour,FIFO,S1>G1>S2>G2,9.755,1.7682,11.5232
+board_detour,Greedy,S2>G2>S1>G1,7.1933,2.6747,9.8681
+board_detour,Exhaustive,S2>G2>S1>G1,7.1933,2.6747,9.8681
