@@ -815,3 +815,125 @@ def test_unload_pressed_during_recovery_is_sent_once_with_same_event_after_d_con
         assert gw.accepted[-1] == h["event_id"] and gw.accepted.count(h["event_id"]) == 1
         state = http.get("/api/state").json()["a_state"]
         assert asyncio.run(app.state.svc.sync_with_a(state, min_interval=0)) == 0
+
+
+def test_resume_is_forwarded_once_without_automatic_retry(tmp_path):
+    import json
+    body = {"mission_id": "m", "attempt_id": "old"}
+    sent = []
+
+    def handler(req):
+        if req.method == "GET":
+            return httpx.Response(200, json={"mission_id": "m", "bag_resume": {"slots": [1], "ready": True}})
+        assert req.url.path == "/v1/resume"
+        sent.append(json.loads(req.content))
+        if len(sent) == 1:
+            raise httpx.ReadTimeout("lost")
+        if len(sent) == 2:
+            return httpx.Response(409, json={"error": "recovery_pending"})
+        return httpx.Response(200, json={"outcome": "accepted", "attempt_id": "new"})
+
+    client = HttpMissionClient(transport=httpx.MockTransport(handler))
+    with TestClient(create_app(tmp_path / "sim.db", client, "SIM", False)) as api:
+        url = "/api/mission/resume"
+        assert api.get("/api/state").json()["a_state"]["bag_resume"]["ready"]
+        assert api.post(url, json={"mission_id": "m"}).status_code == 422
+        assert api.post(url, json=dict(body, force=True)).status_code == 422
+        for status in (504, 409, 200):
+            assert api.post(url, json=body).status_code == status
+        assert sent == [body] * 3
+
+
+@pytest.mark.parametrize("reply", [
+    {"outcome": "accepted"},
+    {"outcome": "accepted", "attempt_id": "old"},
+    {"outcome": "accepted", "attempt_id": " "},
+    {"outcome": "accepted", "attempt_id": True},
+    {"outcome": "rejected", "attempt_id": "new"},
+])
+def test_resume_needs_a_new_attempt_receipt(tmp_path, reply):
+    sent = []
+
+    def handler(req):
+        if req.method == "GET":
+            return httpx.Response(200, json={"mission_id": "m"})
+        sent.append(req.url.path)
+        return httpx.Response(200, json=reply)
+
+    client = HttpMissionClient(transport=httpx.MockTransport(handler))
+    with TestClient(create_app(tmp_path / "sim.db", client, "SIM", False)) as api:
+        response = api.post("/api/mission/resume", json={"mission_id": "m", "attempt_id": "old"})
+        assert response.status_code == 504
+        assert sent == ["/v1/resume"]
+
+
+@pytest.mark.parametrize("path", ["manual", "startup", "poll"])
+def test_restored_handoff_waits_for_reapproval_and_keeps_event_id(db_path, gw, path):
+    import asyncio
+    from unittest.mock import patch
+
+    client = HttpMissionClient("http://a", transport=httpx.MockTransport(gw.handle))
+    app = create_app(db_path=db_path, client=client, run_mode="SIM", auto_sync=False, waypoints_file=AIRPORT)
+    with TestClient(app) as http:
+        step = _to_g8_waiting(http, gw)
+        gw.restart_a()
+        body = {"mission_id": gw.mission_id, "step_id": step}
+        held = http.post("/api/handoffs", json=body).json()
+        assert held["status"] == "RECOVERY_PENDING"
+        eid = held["event_id"]
+        gw.d_confirms()
+        pending = dict(gw.state(), handoff_requires_run=True)
+        service = app.state.svc
+        with patch.object(gw, "state", return_value=pending):
+            if path == "manual":
+                http.post(f"/api/handoffs/{eid}/retry").raise_for_status()
+            elif path == "startup":
+                asyncio.run(service.recover())
+            else:
+                asyncio.run(service.sync_with_a(pending, min_interval=0))
+        assert service.get_handoff(eid)["attempts"] == held["attempts"]
+        assert service.get_handoff(eid)["status"] == "RECOVERY_PENDING"
+        assert http.post("/api/mission/run", json={"mission_id": gw.mission_id}).json()["outcome"] == "accepted"
+        asyncio.run(service.sync_with_a(dict(gw.state(), handoff_requires_run=False), min_interval=0))
+        assert service.get_handoff(eid)["status"] == "ACCEPTED"
+        assert gw.accepted.count(eid) == 1
+
+
+@pytest.mark.parametrize("startup", [False, True])
+@pytest.mark.parametrize("older", ["job", "handoff"])
+def test_reapproval_preserves_held_request_before_unconfirmed_order(sim, gw, monkeypatch, startup, older):
+    step = _to_g8_waiting(sim, gw)
+    gw.restart_a()
+    start = len(gw.requests)
+    monkeypatch.setattr("app.requests_service.now", lambda: "01")
+    if older == "job":
+        first = sim.post("/api/job-requests", json={"pickup": "S1", "dropoff": "G5"}).json()
+    else:
+        first = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+    monkeypatch.setattr("app.requests_service.now", lambda: "02")
+    gw.fail_next = True  # 503 before A stores the later order
+    second = sim.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G6"}).json()
+    assert (first["status"], second["status"]) == ("RECOVERY_PENDING", "UNCONFIRMED")
+
+    def writes(begin):
+        return [(p, b) for m, p, b in gw.requests[begin:] if m == "POST" and p != "/v1/run"]
+
+    expected = writes(start)
+    begin = len(gw.requests)
+    gw.d_confirms()
+    state = gw.state
+    monkeypatch.setattr(gw, "state", lambda: dict(state(), handoff_requires_run=not gw.authorized))
+    svc = sim.app.state.svc
+    if startup:
+        asyncio.run(svc.recover())
+    else:
+        asyncio.run(svc.sync_with_a(gw.state(), min_interval=0))
+    # The later order must not pass either a held order or a handoff awaiting approval.
+    replayed = writes(begin)
+    assert replayed == expected[:len(replayed)]
+    if older == "handoff":
+        assert replayed == []
+
+    assert sim.post("/api/mission/run", json={"mission_id": gw.mission_id}).json()["outcome"] == "accepted"
+    asyncio.run(svc.sync_with_a(gw.state(), min_interval=0))
+    assert writes(begin) == expected

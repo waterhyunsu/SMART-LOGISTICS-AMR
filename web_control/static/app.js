@@ -176,10 +176,12 @@ function renderNow(a, j, stale) {
   const slotTxt = j.target ? `${j.target}번 칸 ` : '';
   let html;
   if (j.openEvent) {
-    html = `<p class="small err">${j.openEvent.status === 'RECOVERY_PENDING'
+    html = `<p class="small err">${j.requiresRun
+        ? `${esc(j.block)} 승인 후 같은 요청을 자동으로 다시 보냅니다 (${esc(j.openEvent.event_id)}).`
+        : j.openEvent.status === 'RECOVERY_PENDING'
         ? `A가 복구 확인 중이라 요청 ${esc(j.openEvent.event_id)} 을(를) 아직 처리하지 않았습니다. 복구가 끝나면 같은 요청으로 다시 보냅니다.`
         : `이전 요청 ${esc(j.openEvent.event_id)} 의 결과를 모릅니다 (${esc(KO[j.openEvent.status])}). 같은 요청으로 재전송합니다.`}</p>
-      <button class="confirm wide" data-retry="${esc(j.openEvent.event_id)}">재전송</button>`;
+      <button class="confirm wide" data-retry="${esc(j.openEvent.event_id)}" ${j.requiresRun ? 'disabled' : ''}>재전송</button>`;
   } else {
     const hint = j.block ? `<p class="small err">${esc(j.block)}</p>`
       : j.waitSensor ? `<p class="small">${j.target}번 칸${j.step.kind === 'PICKUP' ? '에 가방을 넣어' : '에서 가방을 꺼내'} 주세요. 센서가 확인되면 버튼이 켜집니다.</p>`

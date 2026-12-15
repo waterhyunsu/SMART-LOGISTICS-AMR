@@ -196,6 +196,12 @@ def test_bag_loss_audit_requires_cancel_completion_before_retry(tmp_path, change
         assert audit_current_trial(tmp_path, "slot-stop") == {**evidence, "arrival_check": "summary_only"}
         with pytest.raises(ValueError):
             audit_current_trial(tmp_path, "slot-stop", require_bag_loss_trace=True)
+        # Only legacy slot-stop recordings may fall back to a summary.
+        for suffix in ("stationary.csv", "d.log"):
+            (tmp_path / f"one-bag-stop.{suffix}").write_bytes((tmp_path / f"slot-stop.{suffix}").read_bytes())
+        (tmp_path / "one-bag-stop.json").write_text(json.dumps(dict(evidence, limit=1, owned_follow=True)))
+        with pytest.raises(ValueError, match="Missing bag loss trajectory"):
+            audit_current_trial(tmp_path, "one-bag-stop")
     else:
         with pytest.raises(ValueError):
             audit_current_trial(tmp_path, "slot-stop")

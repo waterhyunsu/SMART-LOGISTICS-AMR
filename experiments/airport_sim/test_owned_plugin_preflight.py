@@ -6,7 +6,8 @@ import pytest
 import run_case
 
 
-def test_unloadable_motion_plugin_rejected_before_gazebo(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("policy", ["slot-stop", "one-bag-stop"])
+def test_unloadable_motion_plugin_rejected_before_gazebo(tmp_path, monkeypatch, capsys, policy):
     plugin = tmp_path / "libmoveit_sim_identity.so"
     plugin.write_bytes(b"unusable build")
     result = tmp_path / "results"
@@ -14,7 +15,7 @@ def test_unloadable_motion_plugin_rejected_before_gazebo(tmp_path, monkeypatch, 
     monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
     monkeypatch.delenv("ROS_STATIC_PEERS", raising=False)
     monkeypatch.setenv("GZ_PARTITION", "moveit_invalid_plugin")
-    monkeypatch.setattr(sys, "argv", ["run_case.py", "slot-stop", str(result),
+    monkeypatch.setattr(sys, "argv", ["run_case.py", policy, str(result),
                                      "--owned-follow-plugin", str(plugin)])
     monkeypatch.setattr(run_case.subprocess, "Popen", lambda *a, **kw: pytest.fail("started Gazebo"))
     with pytest.raises(SystemExit) as err:

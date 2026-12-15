@@ -51,7 +51,7 @@ class NavigationGoal:
 
 
 class MissionManager(Node):
-    def __init__(self, **kwargs):
+    def __init__(self, *, readiness=None, **kwargs):
         super().__init__('mission_manager', **kwargs)
         mission_id = self.declare_parameter('mission_id', str(uuid4())).value
         database = self.declare_parameter('database_path', ':memory:').value
@@ -61,9 +61,13 @@ class MissionManager(Node):
             raise ValueError('max_payload_bags must be nonnegative')
         monitor = self.declare_parameter(
             'monitor_bag_slots', False, ParameterDescriptor(read_only=True)).value
-        if monitor and self.max_payload_bags != 2:
-            raise ValueError('two-slot monitoring requires max_payload_bags=2')
+        self.readiness = readiness
+        if monitor and self.max_payload_bags not in (1, 2):
+            raise ValueError('two-slot monitoring requires max_payload_bags=1 or 2')
         self.state = PersistentMission(database, mission_id, monitor_bag_slots=monitor)
+        if monitor and self.state.current and not self._fits_capacity([self.state.current]):
+            self.state.close()
+            raise ValueError('stored claim exceeds payload limit')
         self._beams = (None, None)
         self._sample_time = None
         self._sample_step = None
@@ -259,9 +263,15 @@ class MissionManager(Node):
         status = self.slot_status()
         return status is None or status['dispatch_ready']
 
+    def devices_ready(self):
+        return self.readiness is None or self.readiness.ready()
+
+    def motion_ready(self):
+        return self.devices_ready() and self.payload_ready()
+
     def claim_next_goal(self):
         """Commit one logical dispatch before returning it to the D adapter."""
-        if (not self.payload_ready() or self.state.recovery_required
+        if (not self.motion_ready() or self.state.recovery_required
                 or self.current_goal() is not None or self.request is not None):
             return None
         if self.candidate is not None:
@@ -331,7 +341,7 @@ class MissionManager(Node):
 
     def approve_goal_retry(self, check):
         """Authorize a single retry after D rules out the previous execution."""
-        if (not self.payload_ready() or not self.state.recovery_required or self.state.waiting
+        if (not self.motion_ready() or not self.state.recovery_required or self.state.waiting
                 or self._retry_check is None or check != self._retry_check):
             return None
         self.state._commit_recovery_retry(check.attempt_id)

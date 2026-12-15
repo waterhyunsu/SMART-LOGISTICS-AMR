@@ -2,7 +2,6 @@
 import argparse
 import asyncio
 from dataclasses import asdict
-import os
 import sqlite3
 import sys
 from time import monotonic
@@ -13,6 +12,7 @@ from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.utilities import remove_ros_args
 
 from logistics_msgs.msg import TaskStep
+from mission_manager.local_discovery import dedicated_local_domain
 from mission_manager.navigation_services import NavigationServices
 from mission_manager.node import MissionManager
 from mission_manager.persistence import RecoveryPending
@@ -29,12 +29,15 @@ class InputConflict(ValueError):
 
 
 class WebMission:
-    def __init__(self, manager, navigation, revision, waypoints):
+    def __init__(self, manager, navigation, revision, waypoints, *, stop_available=None):
+        self.stop_available = stop_available
         self.manager = manager
         self.navigation = navigation
         self.revision = revision
         self.waypoints = waypoints
         self.authorized = False
+        # Arrival reconciliation clears recovery_required before the operator reauthorizes.
+        self._awaiting_restart_run = manager.state.recovery_required
         self.next_recovery_lookup = 0.0
         if 'HOME' not in waypoints or manager.state.cost_revision not in (None, revision):
             raise ValueError('cost snapshot must contain HOME and match the stored mission')
@@ -85,7 +88,8 @@ class WebMission:
         raise InputConflict('last confirmed waypoint unavailable')
 
     def ready(self):
-        return (self.manager.optimizer.service_is_ready()
+        return ((self.stop_available is None or self.stop_available())
+                and self.manager.devices_ready() and self.manager.optimizer.service_is_ready()
                 and self.navigation.dispatch_client.service_is_ready()
                 and self.navigation.lookup_client.service_is_ready())
 
@@ -97,6 +101,9 @@ class WebMission:
             raise RecoveryPending('external step reconciliation required')
         if self.manager.mission_status == 'completed' or not state.steps:
             reason = 'mission is complete or empty'
+        elif not self.manager.devices_ready():
+            self.authorized = False
+            reason = 'hardware or navigation readiness missing'
         elif not state.waiting and not self.manager.payload_ready():
             reason = 'check both bag sensors before dispatch'
         elif self.authorized:
@@ -110,7 +117,32 @@ class WebMission:
             reason = 'waiting for an approved plan'
         else:
             self.authorized = True
+            self._awaiting_restart_run = False
         return {'outcome': 'rejected' if reason else 'accepted', 'reason': reason}
+
+    def bag_resume(self):
+        if not self.manager.state.recovery_required or not isinstance(self.navigation, NavigationServices):
+            return None
+        status = self.navigation.bag_resume()
+        if status:
+            status['ready'] = status['ready'] and self.ready()
+        return status
+
+    def resume(self, mission_id, attempt_id):
+        self.check_mission(mission_id)
+        goal = self.manager.current_goal()
+        if goal is None or goal.attempt_id != attempt_id:
+            raise InputConflict('refresh the current attempt before resuming')
+        status = self.bag_resume()
+        if not status or not status['ready']:
+            raise RecoveryPending('bag restoration or stop confirmation pending')
+        # The persisted replacement attempt consumes the approval, including on ACK loss.
+        retry = self.navigation.approve_retry(
+            self.navigation.last_report.lookup, explicitly_approved=True)
+        if retry is None:
+            raise RecoveryPending('stop evidence changed')
+        self.authorized = True
+        return {'outcome': 'accepted', 'attempt_id': retry.attempt_id}
 
     def advance(self):
         state = self.manager.state
@@ -123,6 +155,9 @@ class WebMission:
                 self.navigation.lookup()
             return
         if not self.authorized:
+            return
+        if not self.manager.devices_ready():
+            self.authorized = False
             return
         if self.manager.mission_status == 'completed':
             self.authorized = False
@@ -140,8 +175,14 @@ class WebMission:
         if goal is not None:
             self.navigation.dispatch(goal)
 
+    def _handoff_requires_run(self):
+        state = self.manager.state
+        return self._awaiting_restart_run and state.waiting and not state.recovery_required
+
     def handoff(self, mission_id, step_id, event_id):
         self.check_mission(mission_id)
+        if self._handoff_requires_run() and event_id not in self.manager.state.handoff_results:
+            raise RecoveryPending('operator run approval required for the restored handoff')
         return {'outcome': self.manager.handoff(event_id, mission_id, step_id)}
 
     def snapshot(self):
@@ -155,12 +196,14 @@ class WebMission:
         } for step in state.steps.values()]
         return {
             **({'bag_slots': manager.slot_status()} if state.slot_jobs is not None else {}),
+            'bag_resume': self.bag_resume(),
             'source': 'SIM', 'mission_id': state.mission_id, 'mission_status': manager.mission_status,
             'plan_status': manager.plan_status, 'cost_revision': self.revision,
             'active_version': state.active_version, 'recovery_required': state.recovery_required,
             'run_authorized': self.authorized and manager.mission_status not in ('completed', 'recovery_required'),
             'ready': self.ready(), 'current_goal': asdict(goal) if goal else None,
             'waiting_confirmation': state.waiting and not state.recovery_required,
+            'handoff_requires_run': self._handoff_requires_run(),
             'steps': steps, 'order': state.order,
             'jobs': [{'job_id': job, 'status': manager.job_status(job)}
                      for job in dict.fromkeys(s['job_id'] for s in steps)],
@@ -197,13 +240,26 @@ def make_app(bridge):
 
     post('/v1/jobs', bridge.register, ('mission_id', 'job_id', 'pickup', 'dropoff'))
     post('/v1/run', bridge.run, ('mission_id',))
+    post('/v1/resume', bridge.resume, ('mission_id', 'attempt_id'))
     post('/v1/handoffs', bridge.handoff, ('mission_id', 'step_id', 'event_id'))
     return app
 
 
-async def serve(manager, snapshot_path, port):
+async def serve(manager, snapshot_path, port, *, sim_bag_stop=False):
     revision, waypoints, _ = load_snapshot(snapshot_path)
-    bridge = WebMission(manager, NavigationServices(manager), revision, waypoints)
+    stop = available = None
+    if sim_bag_stop:
+        from unique_identifier_msgs.msg import UUID
+        pub = manager.create_publisher(UUID, '/airport_sim/stop_bag_goal', 1)
+
+        def stop(gid):
+            pub.publish(UUID(uuid=list(bytes.fromhex(gid))))
+
+        def available():
+            return pub.get_subscription_count() == 1
+
+    bridge = WebMission(manager, NavigationServices(manager, request_stop=stop),
+                        revision, waypoints, stop_available=available)
     executor = SingleThreadedExecutor(context=manager.context)
     executor.add_node(manager)
     manager.create_timer(0.1, bridge.advance)
@@ -225,18 +281,22 @@ def main(args=None):
     argv = sys.argv if args is None else ['mission_web_gateway', *args]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cost-snapshot', required=True)
+    parser.add_argument('--sim-bag-stop', action='store_true')
     parser.add_argument('--port', type=int, default=8765)
     options = parser.parse_args(remove_ros_args(argv)[1:])
-    if (os.getenv('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST'
-            or not os.getenv('ROS_DOMAIN_ID', '').isdigit()):
-        parser.error('select an isolated SIM ROS_DOMAIN_ID and LOCALHOST discovery')
+    if not dedicated_local_domain():
+        parser.error('SIM requires LOCALHOST, a dedicated domain (not 0 or 3) and no external ROS_STATIC_PEERS')
     rclpy.init(args=argv)
     manager = None
     try:
         manager = MissionManager()
         if not manager.get_parameter('use_sim_time').value:
             parser.error('the airport gateway requires use_sim_time:=true')
-        asyncio.run(serve(manager, options.cost_snapshot, options.port))
+        if options.sim_bag_stop and (manager.state.slot_jobs is None
+                                     or not manager.get_parameter('bag_slot_topic').value):
+            parser.error('SIM stop requires a dedicated domain and monitored bag_slot_topic')
+        asyncio.run(serve(manager, options.cost_snapshot, options.port,
+                          sim_bag_stop=options.sim_bag_stop))
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

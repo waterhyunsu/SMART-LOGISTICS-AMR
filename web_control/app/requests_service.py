@@ -235,7 +235,10 @@ class RequestService:
         if row["status"] != "RECOVERY_PENDING":
             return False
         try:
-            released = _released_mission(await self.client.snapshot())
+            state = await self.client.snapshot()
+            released = _released_mission(state)
+            if "event_id" in row and state.get("handoff_requires_run"):
+                return True
         except Exception:
             return True
         if not released or released != row["mission_id"]:
@@ -249,12 +252,18 @@ class RequestService:
                     return True
         return False
 
-    async def _replay(self, rows, min_interval=None):
+    async def _replay(self, rows, min_interval=None, *, handoff_requires_run=False):
         counts = {"job_requests": 0, "handoffs": 0}
         blocked = set()
         ordered_retries = getattr(self.client, "idempotent_resend", False)
         for row in rows:
             kind, key, mission = row["kind"], row["id"], row["mission_id"]
+            # Keep the held handoff in the queue so a later order cannot pass it.
+            # Existing UNCONFIRMED receipts remain queryable by their own ID.
+            if handoff_requires_run and kind == "handoffs" and row["status"] == "RECOVERY_PENDING":
+                if ordered_retries:
+                    blocked.add(mission)
+                continue
             # An unbound order could belong to any mission in this batch.
             if blocked and (mission is None or None in blocked or mission in blocked):
                 if row["status"] == "PENDING_SEND":
@@ -284,15 +293,17 @@ class RequestService:
     async def recover(self) -> dict:
         """Replay interrupted sends; release held ones only with a matching A snapshot."""
         rows = self._open_requests()
-        released = None
+        state = None
         if any(row["status"] == "RECOVERY_PENDING" for row in rows):
             try:
-                released = _released_mission(await self.client.snapshot())
+                state = await self.client.snapshot()
             except Exception:
                 pass  # Polling will check again; keep held records in SQLite.
+        released = _released_mission(state)
         return await self._replay(
-            row for row in rows if row["status"] != "RECOVERY_PENDING"
-            or (released and row["mission_id"] == released)
+            (row for row in rows if row["status"] != "RECOVERY_PENDING"
+             or (released and row["mission_id"] == released)),
+            handoff_requires_run=bool(state and state.get("handoff_requires_run")),
         )
 
     async def sync_with_a(self, a_state: dict, min_interval: float = 2.0) -> int:
@@ -318,7 +329,8 @@ class RequestService:
             return (row["target"] in a_jobs or (needs_mission and row["mission_id"] is None)
                     or (idempotent and row["mission_id"] == mission))
 
-        counts = await self._replay(filter(due, self._open_requests()), min_interval)
+        counts = await self._replay(filter(due, self._open_requests()), min_interval,
+                                    handoff_requires_run=a_state.get("handoff_requires_run", False))
         return sum(counts.values())
 
     # ------------------------------------------------------------------

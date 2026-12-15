@@ -12,7 +12,10 @@
   <exec_depend>python3-aiohttp</exec_depend>
   <exec_depend>route_optimizer</exec_depend>
   <exec_depend>rclpy</exec_depend>
+  <exec_depend>unique_identifier_msgs</exec_depend>
   <exec_depend>std_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
   <exec_depend>rcl_interfaces</exec_depend>
   <export>
     <build_type>ament_python</build_type>
