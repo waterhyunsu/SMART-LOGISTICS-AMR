@@ -1,0 +1,5 @@
+case,route,version,handoffs,run_response_s,completed_s,duration_s,distance_m,progress_errors,control_loop_warnings,second_job_s,deferred_s,g1_confirm_s,v2_s,cost_revision
+single,S1 G1 HOME,1,2,13.114,104.640,91.526,7.187057,4,2,,,,,nav2-v1-62e7322f2af4cdff104eb897cf5625162807da9e0d2ed6637d8b328cef867949
+added,S1 G1 S2 G2 HOME,2,4,11.814,88.413,76.599,12.739231,0,1,33.572,33.809,42.262,42.269,nav2-v1-d4895f997d4bfefffd69aa9b1bb95fdb415b7043531ec17ba377513aa454103f
+single_obs,S1 G1 HOME,1,2,9.224,58.505,49.281,7.237578,0,2,,,,,nav2-v1-60114e085b98eee861f0e9e9ae355f64fbd82d36bc92e6eedbf0884b3407a5ac
+added_obs,S1 G1 S2 G2 HOME,2,4,10.078,87.143,77.065,12.877959,0,2,32.422,32.661,40.885,40.890,nav2-v1-09a89ade2310c9b95e6aafc4b190ab4be5b4cfa975310a98726bce6087048f6b
