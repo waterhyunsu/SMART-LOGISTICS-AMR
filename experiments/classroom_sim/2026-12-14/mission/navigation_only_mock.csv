@@ -1,0 +1,13 @@
+case,result
+test_concurrent_distinct,ok
+test_concurrent_replay,ok
+test_empty_ledger_cannot_prove_idle,ok
+test_manual_review_cannot_replace_active_command,ok
+test_no_automatic_home_or_reissue,ok
+test_old_or_mismatched_result,ok
+test_only_registered_points_and_current_map,ok
+test_readiness_loss_requires_review,ok
+test_recreate_operator_blocks_unresolved,ok
+test_repeat_and_conflict,ok
+test_single_owner_both_directions,ok
+test_uncertain_termination,ok

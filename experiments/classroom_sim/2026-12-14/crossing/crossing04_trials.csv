@@ -1,0 +1,4 @@
+seed,lane,action,goal_count,duration_s,distance_m,goal_xy_error_cm,feedback_xy_error_cm,obstacle_start_s,obstacle_end_s,min_circle_gap_cm,at_s,min_rect_axis_separation_cm,min_board_circle_gap_cm,full_stops,stop_seconds,nav2_recoveries,progress_fail,waits,wait_seconds,wait_end,first_forward_s_after_wait,backups,successful_plans_after_trigger,successful_plans_after_wait,max_robot_sample_interval_s,max_obstacle_sample_interval_s
+6101,lower,ABORTED,1,33.252,3.290963,31.911498,28.727237,14.892,23.562,-3.873733,21.012,2.645185,36.439452,1,1.802,0,1,0,0,,,0,19,,0.034,0.019
+6102,upper,ABORTED,1,32.912,2.880157,32.16393,26.956862,9.486,18.156,-7.355736,12.07,2.329771,27.896766,1,3.808,1,1,1,2.584,CANCELED,0.102,0,22,19,0.034,0.019
+6103,upper,SUCCEEDED,1,23.698,2.97079,28.926746,23.114637,9.18,17.85,-5.71575,11.662,4.385605,29.41777,1,1.904,0,0,0,0,,,0,16,,0.034,0.019
