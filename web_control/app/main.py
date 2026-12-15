@@ -3,31 +3,37 @@
 실행:  uvicorn app.main:app --host 0.0.0.0 --port 8000      (web_control/ 에서)
 환경변수:
   RUN_MODE        MOCK (기본) — A 테스트 대역 사용
-                  SIM — A HTTP/JSON 게이트웨이 사용 (PR #25 WEB_SIM.md, 공항 단일 주문 SIM)
+                  SIM — A HTTP/JSON 게이트웨이 사용 (WEB_SIM.md, 공항 다중 주문 SIM)
   A_GATEWAY_URL   SIM 에서 A 게이트웨이 주소 (기본 http://127.0.0.1:8765, A와 같은 PC 또는 SSH 터널)
   A_TIMEOUT       SIM 에서 A 응답 대기 초 (기본 3)
   WAYPOINTS_FILE  지점 파일 (.json 또는 .yaml). 기본: MOCK config/waypoints.json, SIM ../experiments/airport_sim/assets/waypoints.yaml (A·C·D 공용 원본)
   MAP_FILE        화면 배경 지도 (Nav2 map yaml + pgm). 기본: SIM ../experiments/airport_sim/assets/airport.yaml (원본), MOCK 없음 ("" 이면 끔)
   DB_PATH         SQLite 경로 (기본 web_control/data/web_control.db)
   MOCK_SPEED      MOCK 로봇 이동 배속 (기본 4)
+  MOCK_BAG_SLOTS  MOCK 가상 적재함 2칸 (기본 1 = 켬, 0 = 센서 미사용·수동 인계)
   START_WAYPOINT  MOCK register_jobs 의 start_waypoint_id (기본 HOME). SIM 에서는 A가 정한다
   COST_REVISION   MOCK register_jobs 의 cost_revision (기본 mock-table). SIM 에서는 A가 정한다
 """
 import asyncio
+import csv
+import io
 import json
 import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .db import Database
 from .mission_client import MissionClient, MissionConflict, MissionInputError, MissionRecoveryPending, MissionTimeout
 from .requests_service import RequestRejected, RequestService
+from .timeline import Timeline
 
+KEEPALIVE_SEC = 2.0   # 바뀐 것이 없어도 이 간격으로 상태를 다시 보낸다 (화면의 연결 끊김 감지용)
 BASE_DIR = Path(__file__).resolve().parent.parent
 # 공항 SIM 지점·지도는 저장소의 원본(main, PR #24)을 그대로 쓴다 — 사본을 두지 않아 어긋날 일이 없다
 AIRPORT_ASSETS = BASE_DIR.parent / "experiments" / "airport_sim" / "assets"
@@ -97,6 +103,11 @@ class MissionRunIn(BaseModel):
     mission_id: str = Field(min_length=1, pattern=r"\S")
 
 
+class BagResumeIn(MissionRunIn):
+    model_config = {"extra": "forbid"}
+    attempt_id: str = Field(min_length=1, pattern=r"\S")
+
+
 class FaultIn(BaseModel):
     drop_next_ack: bool = False
     not_ready: bool = False
@@ -105,6 +116,14 @@ class FaultIn(BaseModel):
 
 class RecoveryIn(BaseModel):
     required: bool
+
+
+class SensorIn(BaseModel):
+    """MOCK 가상 적재함 조작. slot·value 를 주면 그 칸 센서 값을 바꾼다 (value None = 미확인)."""
+    slot: int | None = Field(default=None, ge=1, le=2)
+    value: bool | None = None
+    auto: bool | None = None       # 도착 후 직원이 넣은/꺼낸 것처럼 자동 변경
+    enabled: bool | None = None    # False = 센서 미연동 (bag_slots 없음)
 
 
 def create_app(db_path: str | Path | None = None, client: MissionClient | None = None,
@@ -126,7 +145,8 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             client = HttpMissionClient(os.getenv("A_GATEWAY_URL", DEFAULT_URL), timeout=float(os.getenv("A_TIMEOUT", "3")))
         else:
             from .mock_mission import MockMissionManager
-            client = MockMissionManager(waypoints, speed_scale=float(os.getenv("MOCK_SPEED", "4")))
+            client = MockMissionManager(waypoints, speed_scale=float(os.getenv("MOCK_SPEED", "4")),
+                                        bag_sensors=os.getenv("MOCK_BAG_SLOTS", "1") != "0")
 
     if auto_sync is None:
         auto_sync = os.getenv("AUTO_SYNC", "1") != "0"
@@ -134,6 +154,7 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
     send_lock = asyncio.Lock()
     next_read = published_read = 0
     last_frame = None
+    last_sent = 0.0   # 마지막으로 모든 화면에 보낸 시각 (KEEPALIVE_SEC 재전송 기준)
 
     async def snapshot() -> dict:
         try:
@@ -147,10 +168,11 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             "a_state": a_state,
             "job_requests": svc.list_job_requests(50),
             "handoffs": svc.list_handoffs(50),
+            "events": timeline.recent(40),   # 경고·정지·복구·도착 기록 (E가 A 상태 변화를 본 시점)
         }
 
     async def broadcast(*, joining: WebSocket | None = None, changes_only=False):
-        nonlocal next_read, published_read, last_frame
+        nonlocal next_read, published_read, last_frame, last_sent
         next_read += 1
         read = next_read
         snap = await snapshot()
@@ -160,8 +182,12 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             notify_all = False
             if read > published_read:
                 text = json.dumps(snap, ensure_ascii=False, default=str)
-                notify_all = not changes_only or text != last_frame
+                # 바뀌었을 때 + 바뀐 것이 없어도 KEEPALIVE_SEC 마다 다시 보낸다 — 화면은 일정 시간 소식이 없으면 연결 끊김으로 본다
+                notify_all = (not changes_only or text != last_frame
+                              or time.monotonic() - last_sent >= KEEPALIVE_SEC)
                 published_read, last_frame = read, text
+                if notify_all:
+                    last_sent = time.monotonic()
             else:
                 snap = None
             if joining is not None:
@@ -179,6 +205,7 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
     start_waypoint = os.getenv("START_WAYPOINT", "HOME")
     cost_revision = os.getenv("COST_REVISION", "mock-table")
     db = Database(db_path)
+    timeline = Timeline(db)
     svc = RequestService(db, client, on_change=broadcast,
                          start_waypoint_id=start_waypoint, cost_revision=cost_revision)
 
@@ -191,6 +218,9 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
                     await svc.sync_with_a(snap["a_state"])
                 except Exception:
                     pass   # 동기화 실패는 다음 주기에 다시 시도 (기록은 열린 상태 그대로)
+            # 운행 기록: A 상태가 바뀐 순간을 남기고, 새 기록이 생겼으면 바로 다시 보낸다
+            if snap and timeline.observe(snap):
+                await broadcast(changes_only=True)
             await asyncio.sleep(0.2)
 
     @asynccontextmanager
@@ -207,6 +237,15 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
 
     app = FastAPI(title="SMART-LOGISTICS Web Control (E)", lifespan=lifespan)
     app.state.svc, app.state.client, app.state.db = svc, client, db
+
+    @app.middleware("http")
+    async def no_stale_pages(request, call_next):
+        """화면 파일(HTML·JS·CSS)은 매번 서버에 확인하게 한다 — 수정 후에도 휴대폰·PC가 옛 화면을 쓰지 않도록.
+        no-cache 는 저장은 하되 쓰기 전에 ETag 로 재확인하므로, 바뀌지 않았으면 304 로 끝난다."""
+        response = await call_next(request)
+        if not request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
     # ------------------------------------------------------------ 조회
     @app.get("/api/config")
@@ -232,6 +271,26 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
     @app.get("/api/state")
     async def get_state():
         return await snapshot()
+
+    @app.get("/api/events")
+    def get_events(limit: int = 200):
+        return timeline.recent(max(1, min(limit, 2000)))
+
+    @app.get("/api/events.csv")
+    def get_events_csv():
+        """운행 기록 내려받기: 상태 변화 + 주문 접수 + 인계 요청을 시간순으로 한 표에."""
+        rows = [(e["t"], "상태", e["mission_id"] or "", e["level"], e["text"], e["detail"] or "") for e in timeline.every()]
+        rows += [(r["updated_at"], "주문", r["mission_id"] or "", r["status"], f"{r['pickup']} → {r['dropoff']} {r['job_id'] or ''}".strip(),
+                  r["last_error"] or r["reason"] or "") for r in svc.list_job_requests(100000)]
+        rows += [(h["updated_at"], "인계", h["mission_id"], h["status"], h["step_id"],
+                  "; ".join(filter(None, [f"{h['attempts']}회 전송" if h["attempts"] > 1 else "", h["last_error"] or ""])))
+                 for h in svc.list_handoffs(100000)]
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["시각(UTC)", "구분", "미션", "상태", "내용", "오류·사유"])
+        w.writerows(sorted(rows, key=lambda r: r[0]))
+        return Response("\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="moveit_log.csv"'})
 
     @app.get("/api/recovery")
     def get_recovery():
@@ -290,6 +349,21 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
         await broadcast()
         return {"mission_id": body.mission_id, **result}
 
+    @app.post("/api/mission/resume")
+    async def resume_bag(body: BagResumeIn):
+        if run_mode != "SIM" or not hasattr(client, "resume_bag"):
+            raise HTTPException(409, "재출발 연동이 없습니다")
+        try:
+            result = await client.resume_bag(body.mission_id, body.attempt_id)
+        except MissionInputError as e:
+            raise HTTPException(422, str(e))
+        except (MissionConflict, MissionRecoveryPending) as e:
+            raise HTTPException(409, str(e))
+        except MissionTimeout:
+            raise HTTPException(504, "재출발 결과 미확인 — 상태를 다시 조회하세요")
+        await broadcast()
+        return result
+
     @app.post("/api/handoffs", status_code=201)
     async def create_handoff(body: HandoffIn):
         try:
@@ -326,6 +400,25 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             client.recovery_required = body.required
             await broadcast()
             return body
+
+        @app.post("/api/mock/sensors")
+        async def set_sensors(body: SensorIn):
+            """가상 적재함 센서 (실물 적외선 센서 도착 전 시연용, MOCK 전용)."""
+            if not hasattr(client, "set_sensor"):
+                raise HTTPException(400, "가상 센서를 지원하지 않는 대역입니다")
+            if body.enabled is not None:
+                client.bag_sensors = body.enabled
+            if body.auto is not None:
+                client.sensor_auto = body.auto
+            if body.slot is not None:
+                client.set_sensor(body.slot, body.value)
+            await broadcast()
+            return {"enabled": client.bag_sensors, "auto": client.sensor_auto, "occupied": client.occupied}
+
+    @app.get("/handoff", include_in_schema=False)
+    async def handoff_page():
+        """현장 인계 화면 (로봇에 붙인 휴대폰, 가로). 같은 서버·같은 API를 쓴다."""
+        return FileResponse(BASE_DIR / "static" / "handoff.html")
 
     app.mount("/", StaticFiles(directory=BASE_DIR / "static", html=True), name="static")
     return app
