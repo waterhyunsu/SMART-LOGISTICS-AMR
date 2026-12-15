@@ -1,0 +1,47 @@
+case,goal,wall_elapsed_s,node,event
+single,S1,0.000,bt_navigator,Begin navigating
+single,S1,23.022,controller_server,Failed to make progress
+single,S1,23.023,controller_server,[follow_path] [ActionServer] Aborting handle.
+single,S1,23.041,local_costmap.local_costmap,Received request to clear entirely the local_costmap
+single,S1,33.197,controller_server,Failed to make progress
+single,S1,33.198,controller_server,[follow_path] [ActionServer] Aborting handle.
+single,S1,33.211,local_costmap.local_costmap,Received request to clear entirely the local_costmap
+single,S1,33.211,global_costmap.global_costmap,Received request to clear entirely the global_costmap
+single,S1,44.031,controller_server,Failed to make progress
+single,S1,44.031,controller_server,[follow_path] [ActionServer] Aborting handle.
+single,S1,44.045,local_costmap.local_costmap,Received request to clear entirely the local_costmap
+single,S1,54.152,controller_server,Failed to make progress
+single,S1,54.153,controller_server,[follow_path] [ActionServer] Aborting handle.
+single,S1,54.166,behavior_server,Running spin
+single,S1,56.067,behavior_server,spin completed successfully
+single,S1,62.285,bt_navigator,Goal succeeded
+single,G1,0.000,bt_navigator,Begin navigating
+single,G1,8.251,bt_navigator,Goal succeeded
+single,HOME,0.000,bt_navigator,Begin navigating
+single,HOME,17.390,bt_navigator,Goal succeeded
+added,S1,0.000,bt_navigator,Begin navigating
+added,S1,17.001,bt_navigator,Goal succeeded
+added,G1,0.000,bt_navigator,Begin navigating
+added,G1,9.401,bt_navigator,Goal succeeded
+added,S2,0.000,bt_navigator,Begin navigating
+added,S2,22.335,bt_navigator,Goal succeeded
+added,G2,0.000,bt_navigator,Begin navigating
+added,G2,8.950,bt_navigator,Goal succeeded
+added,HOME,0.000,bt_navigator,Begin navigating
+added,HOME,10.900,bt_navigator,Goal succeeded
+single_obs,S1,0.000,bt_navigator,Begin navigating
+single_obs,S1,17.621,bt_navigator,Goal succeeded
+single_obs,G1,0.000,bt_navigator,Begin navigating
+single_obs,G1,9.581,bt_navigator,Goal succeeded
+single_obs,HOME,0.000,bt_navigator,Begin navigating
+single_obs,HOME,17.812,bt_navigator,Goal succeeded
+added_obs,S1,0.000,bt_navigator,Begin navigating
+added_obs,S1,17.810,bt_navigator,Goal succeeded
+added_obs,G1,0.000,bt_navigator,Begin navigating
+added_obs,G1,9.380,bt_navigator,Goal succeeded
+added_obs,S2,0.000,bt_navigator,Begin navigating
+added_obs,S2,22.316,bt_navigator,Goal succeeded
+added_obs,G2,0.000,bt_navigator,Begin navigating
+added_obs,G2,8.723,bt_navigator,Goal succeeded
+added_obs,HOME,0.000,bt_navigator,Begin navigating
+added_obs,HOME,11.251,bt_navigator,Goal succeeded
