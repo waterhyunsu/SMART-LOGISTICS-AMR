@@ -53,6 +53,27 @@ def test_reapproval_blocks_new_handoff_but_not_same_event(make_client, mock_a, p
         streams[0].send(json.dumps(snap))
         pw.expect(page.locator("#now-action" if pc else "body")).to_contain_text("승인 후 같은 요청")
         pw.expect(button).to_be_disabled()
+        if pc:
+            page.locator("#detail-toggle").click()
+            detail = page.locator('#handoff-table [data-hretry="held"]')
+            pw.expect(detail).to_be_disabled()
+            recent = page.locator('#recent [data-hretry="held"]')
+            pw.expect(recent).to_be_disabled()
+            # 재승인되면 기존 인계 ID로 처리할 수 있어야 한다.
+            state.update(handoff_requires_run=False, run_authorized=True)
+            streams[0].send(json.dumps(snap))
+            pw.expect(recent).to_be_enabled()
+            pw.expect(detail).to_be_enabled()
+            for changed in ({"a_connected": False},
+                            {"a_state": {**state, "recovery_required": True}},
+                            {"a_state": {**state, "mission_id": "different"}}):
+                streams[0].send(json.dumps({**snap, **changed}))
+                pw.expect(recent).to_be_disabled()
+                pw.expect(detail).to_be_disabled()
+                streams[0].send(json.dumps(snap))
+                pw.expect(recent).to_be_enabled()
+                pw.expect(detail).to_be_enabled()
+            state.update(handoff_requires_run=True, run_authorized=False)
         snap["handoffs"] = []
 
         slots = state.pop("bag_slots")
@@ -72,6 +93,9 @@ def test_reapproval_blocks_new_handoff_but_not_same_event(make_client, mock_a, p
         snap["handoffs"] = [record]
         streams[0].send(json.dumps(snap))
         pw.expect(button).to_contain_text("재전송" if pc else "다시 보내기")
+        if pc:
+            pw.expect(page.locator("#recent [data-hretry]")).to_be_enabled()
+            pw.expect(page.locator("#handoff-table [data-hretry]")).to_be_enabled()
         with page.expect_response(f"**/api/handoffs/{record['event_id']}/retry", timeout=3000) as retry:
             button.click()
         assert retry.value.json()["status"] == "ACCEPTED"
