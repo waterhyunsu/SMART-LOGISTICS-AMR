@@ -50,7 +50,7 @@ cd SMART-LOGISTICS-AMR
 
 | 담당 | 이름 | 주요 책임 |
 |---|---|---|
-| A | 윤현수 | Mission Manager, 재계획 적용 정책, 시스템 통합 |
+| A | 윤현수 | Mission Manager, 재계획 적용 정책, 시스템 통합, 전방 장애물 대기·주행 재개 기능 개발 및 SIM 검증 |
 | B | 정지호 | A*·Dijkstra 전역 경로 탐색 |
 | C | 이현수 | 방문 순서 최적화, 재계획 계산, 하드웨어·Bringup |
 | D | 홍근태 | Nav2·AMCL, DWB·RPP, 자율주행 |
