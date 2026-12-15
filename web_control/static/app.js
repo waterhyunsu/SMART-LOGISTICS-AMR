@@ -300,6 +300,17 @@ function handoffWhere(stepId) {
   const route = jobRoute(S.snap, m[1]), pickup = m[2] === 'PICKUP';
   return { kind: pickup ? '적재' : '하역', at: route ? (pickup ? route.pickup : route.dropoff) : '', route, job: m[1] };
 }
+function handoffRetryButton(h, s) {
+  if (!OPEN.includes(h.status)) return '';
+  // 복구 보류만 잠근다. 응답 미확인 건은 같은 ID로 기존 영수증을 조회할 수 있다.
+  const a = s.a_state;
+  const held = h.status === 'RECOVERY_PENDING' && (
+    !S.ws || !s.a_connected || !a?.mission_id || a.mission_id !== h.mission_id ||
+    a.recovery_required !== false || a.handoff_requires_run
+  );
+  const lock = held ? ' disabled title="해당 미션의 복구 및 재승인을 기다립니다"' : '';
+  return `<button class="retry small" data-hretry="${esc(h.event_id)}"${lock}>재전송</button>`;
+}
 function renderRecent(s) {
   const cur = s.a_state?.mission_id || S.lastA?.mission_id;
   const rows = [
@@ -318,7 +329,7 @@ function renderRecent(s) {
         <span><b>${esc(w.at || '-')} ${w.kind} 확인 #${esc(shortJob(String(h.step_id).replace(/-(PICKUP|DROPOFF)$/, '')))}</b> <span class="muted small">${w.route ? `${esc(w.route.pickup)} → ${esc(w.route.dropoff)}` : ''}${other ? ' · 이전 미션' : ''}</span></span>
         ${badge(h.status)}${h.attempts > 1 ? `<span class="small muted">${h.attempts}회 전송</span>` : ''}
         ${h.last_error ? `<span class="small err">${esc(reasonKo(h.last_error))}</span>` : h.status === 'REJECTED' ? '<span class="small err">A가 사유를 주지 않음</span>' : ''}
-        ${OPEN.includes(h.status) ? `<button class="retry small" data-hretry="${esc(h.event_id)}">재전송</button>` : ''}</li>`;
+        ${handoffRetryButton(h, s)}</li>`;
     }
     return `<li><span class="t">${hms(t)}</span><span><b>주문 접수 ${esc(r.pickup)} → ${esc(r.dropoff)}${r.job_id ? ` #${esc(shortJob(r.job_id))}` : ''}</b> <span class="muted small">${esc(r.job_id || '')}</span></span>
       ${badge(r.status)}${r.attempts > 1 ? `<span class="small muted">${r.attempts}회 전송</span>` : ''}
@@ -358,7 +369,7 @@ function renderDetail(a, s) {
     <td>${w.route ? `${esc(w.route.pickup)} → ${esc(w.route.dropoff)}` : '-'}<div class="small muted">${esc(w.job)}${other ? ' · 이전 미션' : ''}</div></td>
     <td>${badge(h.status)}${h.last_error ? `<div class="small muted">${esc(h.last_error)}</div>` : ''}</td>
     <td>${h.attempts}</td><td class="small">${hms(h.updated_at)}</td>
-    <td>${OPEN.includes(h.status) ? `<button class="retry small" data-hretry="${esc(h.event_id)}">재전송</button>` : ''}</td></tr>`;
+    <td>${handoffRetryButton(h, s)}</td></tr>`;
   }).join('') || '<tr><td colspan="7" class="muted">기록 없음</td></tr>';
   $('#jobreq-table tbody').innerHTML = (s.job_requests || []).slice(0, 30).map((r) => `<tr>
     <td class="mono">${esc(r.request_id)}</td><td>${esc(r.pickup)} → ${esc(r.dropoff)}</td>
