@@ -96,6 +96,91 @@ def test_real_gate_and_stop(tmp_path, monkeypatch):
         assert bridge.approve_retry(lookup, explicitly_approved=True).attempt_id != goal.attempt_id
 
 
+@pytest.mark.parametrize('poll_while_stale', [False, True])
+@pytest.mark.parametrize('lost_ack', [False, True])
+def test_gate_expiry_during_uuid_commit_needs_fresh_run(
+        tmp_path, monkeypatch, poll_while_stale, lost_ack):
+    from mission_manager.persistence import RecoveryPending
+    from mission_manager.readiness import Readiness
+
+    now = [0.0]
+    gate = Readiness(clock=lambda: now[0])
+    gate.observe(True, True, now[0])
+    path = tmp_path / 'mission.sqlite'
+    sent, stops = [], []
+    with one_bag(path, readiness=gate) as node:
+        node.observe_slots(False, False)
+        nav = NavigationServices(node, request_stop=stops.append)
+        for client in (node.optimizer, nav.dispatch_client, nav.lookup_client):
+            monkeypatch.setattr(client, 'service_is_ready', lambda: True)
+
+        def send(request):
+            sent.append(request.nav_goal_id)
+            if lost_ack:
+                raise RuntimeError('transport failed after sending')
+            return SimpleNamespace(done=lambda: False)
+
+        monkeypatch.setattr(nav.dispatch_client, 'call_async', send)
+        web = WebMission(node, nav, 'r', {'HOME', 'A'})
+        mid = node.state.mission_id
+        assert web.run(mid)['outcome'] == 'accepted'
+        commit = node.state._commit
+
+        def slow_commit(candidate):
+            commit(candidate)
+            if candidate.nav_goal_id:
+                now[0] += 0.002
+
+        monkeypatch.setattr(node.state, '_commit', slow_commit)
+        now[0] = 0.999
+        web.advance()
+        gid = node.state.nav_goal_id
+        assert gid and not web.authorized and not sent
+        if poll_while_stale:
+            nav._poll()
+        gate.observe(True, True, now[0])
+        nav._poll()
+        web.advance()
+        assert not node.state.recovery_required and not stops and not sent
+        assert not nav.dispatch(node.current_goal())  # plain dispatch cannot release the UUID
+        assert web.run(mid)['outcome'] == 'accepted'
+        web.advance()
+        assert sent == [gid] and nav.boundary.prepared_ticket() is None
+        if lost_ack:
+            assert node.state.recovery_required
+            with pytest.raises(RecoveryPending):
+                web.run(mid)
+            monkeypatch.setattr(nav.lookup_client, 'service_is_ready', lambda: False)
+        else:
+            assert web.run(mid)['outcome'] == 'accepted'
+        for _ in range(3):
+            web.advance()
+            nav._poll()
+        assert sent == [gid]
+
+
+def test_reopen_cannot_recreate_prepared_ticket(tmp_path, monkeypatch):
+    from mission_manager.persistence import RecoveryPending
+
+    path = tmp_path / 'mission.sqlite'
+    with one_bag(path) as node:
+        node.observe_slots(False, False)
+        nav = NavigationServices(node)
+        ticket = nav.boundary.prepare_dispatch(node.claim_next_goal())
+        assert ticket is not None
+    with one_bag(path) as node:
+        node.observe_slots(False, False)
+        nav = NavigationServices(node)
+        monkeypatch.setattr(nav.dispatch_client, 'service_is_ready', lambda: True)
+        monkeypatch.setattr(nav.dispatch_client, 'call_async', lambda _: pytest.fail('sent'))
+        web = WebMission(node, nav, 'r', {'HOME', 'A'})
+        assert node.state.nav_goal_id == ticket.nav_goal_id
+        assert nav.boundary.prepared_ticket() is None
+        with pytest.raises(RecoveryPending):
+            web.run(node.state.mission_id)
+        assert not nav.dispatch(ticket.goal, prepared=ticket)
+
+
 def test_out_of_order_readiness_is_not_a_fresh_pass():
     from mission_manager.readiness import Readiness
     gate = Readiness(clock=lambda: 20.)

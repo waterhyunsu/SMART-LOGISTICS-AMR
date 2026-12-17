@@ -89,12 +89,12 @@ class NavigationServices:
         self._lookup = None
         self.last_report = None
 
-    def dispatch(self, goal):
+    def dispatch(self, goal, *, prepared=None):
         """Send a claimed goal once. True means the ROS request was submitted."""
         if not self.dispatch_client.service_is_ready():
             return False
-        ticket = self.boundary.prepare_dispatch(goal)
-        if ticket is None:
+        ticket = self.boundary.prepare_dispatch(goal) if prepared is None else prepared
+        if not isinstance(ticket, DispatchTicket) or ticket.goal != goal:
             return False
 
         def send(ticket):
@@ -158,7 +158,8 @@ class NavigationServices:
         if self.request_stop is not None:
             state = self.manager.state
             gid = state.nav_goal_id
-            if gid and not state.waiting and (
+            # A locally prepared UUID has not reached D. Restart loses this proof.
+            if gid and not state.waiting and self.boundary.prepared_ticket() is None and (
                     self._stopping == gid or not self.manager.motion_ready()):
                 if self._stopping != gid:
                     # A restart or an unrelated recovery must not become a bag retry.

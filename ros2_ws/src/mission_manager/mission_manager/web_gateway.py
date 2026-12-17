@@ -36,6 +36,7 @@ class WebMission:
         self.revision = revision
         self.waypoints = waypoints
         self.authorized = False
+        self._approved_ticket = None
         # Arrival reconciliation clears recovery_required before the operator reauthorizes.
         self._awaiting_restart_run = manager.state.recovery_required
         self.next_recovery_lookup = 0.0
@@ -104,18 +105,23 @@ class WebMission:
         elif not self.manager.devices_ready():
             self.authorized = False
             reason = 'hardware or navigation readiness missing'
+        elif not self.ready():
+            self.authorized = False
+            reason = 'C or D service is unavailable'
         elif not state.waiting and not self.manager.payload_ready():
             reason = 'check both bag sensors before dispatch'
         elif self.authorized:
             return {'outcome': 'accepted', 'reason': 'already authorized'}
-        elif not self.ready():
-            reason = 'C or D service is unavailable'
         elif self._pending() != set(state.order) and self.manager.candidate is None:
             # A crash or failed optimization can leave an older, partial route.
             if self.manager.request is None:
                 self.manager.request_plan(self._start(), self.revision)
             reason = 'waiting for an approved plan'
         else:
+            # Readiness may have expired while persisting the UUID. A fresh run
+            # can release only the exact ticket still held locally before send.
+            self._approved_ticket = (self.navigation.boundary.prepared_ticket()
+                                     if isinstance(self.navigation, NavigationServices) else None)
             self.authorized = True
             self._awaiting_restart_run = False
         return {'outcome': 'rejected' if reason else 'accepted', 'reason': reason}
@@ -156,24 +162,26 @@ class WebMission:
             return
         if not self.authorized:
             return
-        if not self.manager.devices_ready():
+        if self.manager.mission_status == 'completed' or not self.ready():
             self.authorized = False
             return
-        if self.manager.mission_status == 'completed':
-            self.authorized = False
+        if state.waiting or not self.manager.payload_ready():
             return
-        if (state.waiting or state.nav_goal_id or not self.ready()
-                or not self.manager.payload_ready()):
+        if state.nav_goal_id:
+            ticket, self._approved_ticket = self._approved_ticket, None
+            if ticket is not None and not self.navigation.dispatch(ticket.goal, prepared=ticket):
+                self.authorized = False
             return
         if not state.current and self._pending() != set(state.order):
             if self.manager.request is None:
                 self.authorized = False
             return
         # If D disappeared between discovery and dispatch, the in-process claim
-        # can still be unbound. A bound UUID always takes the recovery path.
+        # can still be unbound.
         goal = self.manager.current_goal() or self.manager.claim_next_goal()
-        if goal is not None:
-            self.navigation.dispatch(goal)
+        if goal is not None and self.navigation.dispatch(goal) is False:
+            # A failed submission must not turn into a timer-driven retry.
+            self.authorized = False
 
     def _handoff_requires_run(self):
         state = self.manager.state

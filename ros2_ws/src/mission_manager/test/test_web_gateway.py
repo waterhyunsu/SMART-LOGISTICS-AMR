@@ -326,3 +326,57 @@ def test_handoff_before_optimizer_reply_waits_for_full_plan(endpoints):
     web.advance()
     assert len(sends) == 2 and sends[-1].plan_version == 2
     assert node.state.order == ['B-PICKUP', 'B-DROPOFF']
+
+
+def ready_bridge():
+    from mission_manager.web_gateway import WebMission
+
+    services = {name: True for name in ('optimizer', 'dispatch', 'lookup', 'stop')}
+    sends = []
+
+    def service(name):
+        return SimpleNamespace(service_is_ready=lambda: services[name])
+
+    state = SimpleNamespace(
+        mission_id='m', cost_revision='r', steps={'s': None}, completed=set(), current=None,
+        order=['s'], waiting=False, nav_goal_id=None, recovery_required=False)
+    manager = SimpleNamespace(
+        state=state, mission_status='active', devices_ready=lambda: True, payload_ready=lambda: True,
+        optimizer=service('optimizer'), current_goal=lambda: None, claim_next_goal=lambda: 'goal')
+    nav = SimpleNamespace(dispatch_client=service('dispatch'), lookup_client=service('lookup'),
+                          dispatch=lambda goal: sends.append(goal) or True)
+    web = WebMission(manager, nav, 'r', {'HOME'}, stop_available=lambda: services['stop'])
+    return web, services, sends
+
+
+@pytest.mark.parametrize('service', ['optimizer', 'dispatch', 'lookup', 'stop'])
+@pytest.mark.parametrize('duplicate_run', [False, True])
+def test_service_lost_before_dispatch_needs_fresh_run(service, duplicate_run):
+    web, services, sends = ready_bridge()
+    assert web.run('m')['outcome'] == 'accepted'
+    assert web.run('m')['outcome'] == 'accepted'
+    services[service] = False
+    if duplicate_run:
+        assert web.run('m')['outcome'] == 'rejected'
+    else:
+        web.advance()
+    services[service] = True
+    web.advance()
+    assert sends == [] and not web.authorized
+    assert web.run('m')['outcome'] == 'accepted'
+    web.advance()
+    assert sends == ['goal']
+
+
+def test_dispatch_refused_before_send_needs_fresh_run():
+    web, _, sends = ready_bridge()
+    assert web.run('m')['outcome'] == 'accepted'
+    dispatch = web.navigation.dispatch
+    web.navigation.dispatch = lambda goal: False
+    web.advance()
+    web.navigation.dispatch = dispatch
+    web.advance()
+    assert sends == [] and not web.authorized
+    assert web.run('m')['outcome'] == 'accepted'
+    web.advance()
+    assert sends == ['goal']
