@@ -20,6 +20,8 @@ python3 experiments/classroom_prep/map/check_map.py "$p/maps/board_detour.yaml" 
 
 `file_check`가 `OK`이면 B와 지도 YAML, PGM, 지점 YAML의 SHA-256 세 개를 대조한다. `motion_authorized`는 항상 `false`다. 지점별로 중심이 놓이는 셀만 검사한다. 차체 여유, 지점 사이의 연결, 위치 추정과 현장 정지 수단은 미확인이다.
 
+Windows에서 YAML 두 개만 해시가 다르면 먼저 줄바꿈을 확인한다. 이 저장소의 SIM 입력은 YAML을 LF로 고정하고 PGM은 변환하지 않는다. 기존 체크아웃에 CRLF가 남으면 작업 파일을 보존하고 새 체크아웃에서 세 파일을 다시 검사한다. 현장 원본은 임의 변환하지 않는다.
+
 ## B · 양방향 입력과 빈 결과표 생성
 
 ```bash
