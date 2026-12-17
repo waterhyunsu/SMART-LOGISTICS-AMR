@@ -2,6 +2,7 @@
 
 from itertools import pairwise, permutations
 from math import isfinite
+from sys import float_info
 
 
 class RouteUnavailable(ValueError):
@@ -10,7 +11,7 @@ class RouteUnavailable(ValueError):
 
 def segment_cost(costs, start, end):
     distance = costs.get((start, end))
-    if distance is None or not isfinite(distance) or distance < 0:
+    if type(distance) not in (int, float) or not 0 <= distance <= float_info.max:
         raise RouteUnavailable(f"Missing cost: {start} -> {end}")
     return distance
 
@@ -19,14 +20,20 @@ def total_distance(order, waypoints, costs, start, end=None):
     route = [start, *(waypoints[step] for step in order)]
     if end is not None:
         route.append(end)
-    return sum(segment_cost(costs, a, b) for a, b in pairwise(route))
+    distance = sum((segment_cost(costs, a, b) for a, b in pairwise(route)), 0.0)
+    if not isfinite(distance):
+        raise RouteUnavailable("Non-finite route distance")
+    return distance
 
 
 def valid_orders(waypoints, prerequisites, satisfied=()):
-    for order in permutations(waypoints):
-        seen = set(satisfied)
+    # The completed history is common to all permutations and can be large.
+    completed = set(satisfied)
+    remaining = {step: set(prerequisites.get(step, ())) - completed for step in waypoints}
+    for order in permutations(remaining):
+        seen = set()
         for step in order:
-            if not seen.issuperset(prerequisites.get(step, ())):
+            if not seen.issuperset(remaining[step]):
                 break
             seen.add(step)
         else:
@@ -77,7 +84,7 @@ def find_best_order(
     order_allowed=None,
 ):
     best = None
-    for order in valid_orders(waypoints, prerequisites, tuple(satisfied)):
+    for order in valid_orders(waypoints, prerequisites, satisfied):
         if order_allowed is not None and not order_allowed(order):
             continue
 
