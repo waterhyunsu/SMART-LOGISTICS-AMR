@@ -44,7 +44,7 @@ def make_capacity_check(pending_steps, satisfied, limit):
 
     def fits(order):
         loaded = onboard.copy()
-        if len(loaded) > limit:
+        if limit and len(loaded) > limit:
             return False
 
         for step_id in order:
@@ -52,7 +52,7 @@ def make_capacity_check(pending_steps, satisfied, limit):
             job = step.job_id
 
             if step.kind == TaskStep.PICKUP:
-                if job in loaded or len(loaded) >= limit:
+                if job in loaded or (limit and len(loaded) >= limit):
                     return False
                 loaded.add(job)
             else:
@@ -111,11 +111,10 @@ def optimize_route(
     }
 
     try:
-        order_allowed = None
-        if max_payload_bags:
-            order_allowed = make_capacity_check(
-                request.pending_steps, satisfied, max_payload_bags
-            )
+        # Pickup and delivery still apply when the capacity limit is disabled.
+        order_allowed = make_capacity_check(
+            request.pending_steps, satisfied, max_payload_bags
+        )
 
         order, distance = find_best_order(
             waypoints,

@@ -13,6 +13,28 @@ class CostSnapshotTest(unittest.TestCase):
         self.metadata = document["metadata"]
         self.results = document["results"]
 
+    def test_bad_point_cannot_become_a_zero_length_path(self):
+        from route_optimizer.cost_snapshot import path_length
+
+        for point in ([], [1], [1, 2, 3], [False, 0], [10**309, 0], None):
+            with self.subTest(point=point), self.assertRaises(ValueError):
+                path_length([point])
+        self.assertEqual(path_length([[1, 2]]), 0.0)
+
+    def test_oversized_integer_in_snapshot_is_invalid(self):
+        from tempfile import TemporaryDirectory
+        from route_optimizer.cost_snapshot import load_snapshot, snapshot_revision
+
+        snapshot = build_snapshot(self.metadata, self.results)
+        del snapshot["cost_revision"]
+        snapshot["segments"][0]["distance_m"] = 10**309
+        snapshot["cost_revision"] = snapshot_revision(snapshot)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "snapshot.json"
+            path.write_text(json.dumps(snapshot))
+            with self.assertRaises(ValueError):
+                load_snapshot(path)
+
     def test_directions_have_independent_costs(self):
         segments = build_snapshot(self.metadata, self.results)["segments"]
         self.assertEqual(
@@ -67,3 +89,25 @@ class CostSnapshotTest(unittest.TestCase):
         updated = build_snapshot(self.metadata, self.results)
         self.assertEqual(updated["metadata"]["waypoints"]["A"][0], 1.0)
         self.assertNotEqual(updated["cost_revision"], original_revision)
+
+    def test_failed_recording_must_not_become_reachable_through_truthiness(self):
+        for key, value in (("succeeded", "false"), ("error_code", False)):
+            with self.subTest(key=key):
+                results = deepcopy(self.results)
+                results[0][key] = value
+                with self.assertRaises(ValueError):
+                    build_snapshot(self.metadata, results)
+
+    def test_malformed_reachability_cannot_supply_a_planner_cost(self):
+        from tempfile import TemporaryDirectory
+        from route_optimizer.cost_snapshot import load_snapshot, snapshot_revision
+
+        snapshot = build_snapshot(self.metadata, self.results)
+        del snapshot["cost_revision"]
+        snapshot["segments"][0]["reachable"] = "false"
+        snapshot["cost_revision"] = snapshot_revision(snapshot)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "snapshot.json"
+            path.write_text(json.dumps(snapshot))
+            with self.assertRaises(ValueError):
+                load_snapshot(path)

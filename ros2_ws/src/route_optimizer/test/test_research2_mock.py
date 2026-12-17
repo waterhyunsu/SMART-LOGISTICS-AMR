@@ -130,3 +130,12 @@ class Research2MockTest(unittest.TestCase):
         del costs["HOME", "B"]
         with self.assertRaisesRegex(planner.RouteUnavailable, "No reachable route"):
             build_order(greedy=True, costs=costs)
+
+    def test_completed_history_applies_to_every_permutation(self):
+        pending = {"drop1": "A", "drop2": "B"}
+        prerequisites = {"drop1": ["pick1"], "drop2": ["pick2"]}
+        completed = iter(("pick1", "pick2"))
+        self.assertEqual(
+            list(planner.valid_orders(iter(pending), prerequisites, completed)),
+            [("drop1", "drop2"), ("drop2", "drop1")],
+        )

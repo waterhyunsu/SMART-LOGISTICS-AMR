@@ -7,17 +7,22 @@ from itertools import pairwise, permutations
 import json
 from math import hypot, isfinite
 from pathlib import Path
+from sys import float_info
 
 
 def path_length(poses):
     """Sum the distances between consecutive XY positions in meters."""
     if not poses:
         raise ValueError("Empty path")
-    if any(not isfinite(value) for point in poses for value in point):
-        raise ValueError("Non-finite path coordinate")
+    for point in poses:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise ValueError("Expected an XY point")
+        if any(type(v) not in (int, float) or not -float_info.max <= v <= float_info.max
+               for v in point):
+            raise ValueError("Non-finite path coordinate")
 
     length = sum(
-        hypot(x2 - x1, y2 - y1)
+        hypot(float(x2) - x1, float(y2) - y1)
         for (x1, y1), (x2, y2) in pairwise(poses)
     )
     if not isfinite(length):
@@ -45,6 +50,10 @@ def build_snapshot(metadata, results):
             "distance_m": None,
         }
 
+        if type(result["succeeded"]) is not bool or (
+            result["succeeded"] and type(result["error_code"]) is not int
+        ):
+            raise ValueError(f"Invalid planner status for directed pair: {pair}")
         succeeded = result["succeeded"] and result["error_code"] == 0
         if succeeded and result["poses"]:
             segment["distance_m"] = path_length(result["poses"])
@@ -100,12 +109,13 @@ def load_snapshot(path):
             raise ValueError(f"Unexpected or duplicate directed pair: {pair}")
         seen.add(pair)
 
+        if type(segment["reachable"]) is not bool:
+            raise ValueError(f"Invalid reachability flag for directed pair: {pair}")
         if segment["reachable"]:
             distance = segment["distance_m"]
             if (
                 type(distance) not in (int, float)
-                or not isfinite(distance)
-                or distance < 0
+                or not 0 <= distance <= float_info.max
             ):
                 raise ValueError(f"Invalid distance for directed pair: {pair}")
             costs[pair] = distance
