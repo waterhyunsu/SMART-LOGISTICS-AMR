@@ -74,9 +74,16 @@ def command(value, label, replacements):
     return value
 
 
+def unique_keys(items):
+    settings = dict(items)
+    if len(settings) != len(items):
+        raise ValueError('duplicate config key')
+    return settings
+
+
 def load_config(path):
     path = path.resolve()
-    settings = json.loads(path.read_text())
+    settings = json.loads(path.read_text(), object_pairs_hook=unique_keys)
     if not isinstance(settings, dict):
         raise ValueError('config must be a JSON object')
     domain = settings['ros_domain_id']
@@ -101,8 +108,9 @@ def load_config(path):
     if d_command is not None:
         d_command = command(d_command, 'd_command', replacements)
     base_frame = settings.get('base_frame', 'base_link')
-    if not isinstance(base_frame, str) or not base_frame or base_frame.startswith('/'):
-        raise ValueError('base_frame must be a nonempty TF frame without a leading slash')
+    if (not isinstance(base_frame, str) or not base_frame or base_frame.startswith('/')
+            or base_frame == 'map' or base_frame != base_frame.strip()):
+        raise ValueError('base_frame must identify a robot TF frame distinct from map, without a leading slash')
     start = pose(settings['initial_pose'], 'initial_pose')
     target = pose(waypoint['pose'], 'waypoint.pose')
     tolerance = positive(settings.get('tolerance_m', 0.25), 'tolerance_m')
@@ -115,10 +123,11 @@ def load_config(path):
 
 
 def verify_evidence(evidence, waypoint_id, expected_pose, tolerance):
-    sends = [line for line in evidence.d_log.splitlines() if '[SEND]' in line]
-    if len(sends) != 1:
-        raise ValueError(f'expected exactly one D [SEND], observed {len(sends)}')
-    match = SEND_LINE.search(sends[0])
+    count = evidence.d_log.count('[SEND]')
+    if count != 1:
+        raise ValueError(f'expected exactly one D [SEND], observed {count}')
+    line = next(line for line in evidence.d_log.splitlines() if '[SEND]' in line)
+    match = SEND_LINE.search(line)
     if not match or match[1] != evidence.a_uuid:
         raise ValueError('D [SEND] UUID is missing, invalid or different from A')
     sent_pose = tuple(float(part) for part in match[3].split(','))
@@ -128,9 +137,12 @@ def verify_evidence(evidence, waypoint_id, expected_pose, tolerance):
         raise ValueError('D sent a different Waypoint ID or pose')
     if evidence.nav2_statuses != {evidence.a_uuid: NAV2_SUCCEEDED}:
         raise ValueError(f'Nav2 expected only A UUID with SUCCEEDED, got {evidence.nav2_statuses}')
-    if not evidence.waiting_confirmation:
+    if evidence.waiting_confirmation is not True:
         raise ValueError('A did not keep the dispatched TaskStep in waiting_confirmation')
-    error = hypot(*(a - b for a, b in zip(evidence.final_position, expected_pose[:2])))
+    if not isinstance(evidence.final_position, (tuple, list)) or len(evidence.final_position) != 2:
+        raise ValueError('final position requires both map coordinates')
+    x, y = (number(v, 'final position') for v in evidence.final_position)
+    error = hypot(x - expected_pose[0], y - expected_pose[1])
     if not isfinite(error) or error > tolerance:
         raise ValueError(f'final map position outside goal tolerance ({error:.3f} m)')
     return error
