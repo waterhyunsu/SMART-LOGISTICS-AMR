@@ -34,6 +34,7 @@ class NavigationDispatchBoundary:
     def __init__(self, manager):
         self.manager = manager
         self._prepared = None
+        self._submitted = None
         self._lookup = None
         self._absence = None
 
@@ -70,6 +71,7 @@ class NavigationDispatchBoundary:
                 or not self.manager.motion_ready()):
             return False
         self._prepared = None
+        self._submitted = ticket
         try:
             sender(ticket)
         except Exception:
@@ -84,8 +86,8 @@ class NavigationDispatchBoundary:
         return self.manager.require_dispatch_recovery(ticket.goal, ticket.nav_goal_id)
 
     def observe(self, ticket, observation):
-        """Ignore any result not matching the current attempt AND Nav2 UUID."""
-        if (not isinstance(ticket, DispatchTicket)
+        """UUID persistence alone is not evidence that this boundary sent the goal."""
+        if (not isinstance(ticket, DispatchTicket) or ticket != self._submitted
                 or ticket.goal != self.manager.current_goal()
                 or self.manager.state.recovery_required
                 or self.manager.state.nav_goal_id != ticket.nav_goal_id):

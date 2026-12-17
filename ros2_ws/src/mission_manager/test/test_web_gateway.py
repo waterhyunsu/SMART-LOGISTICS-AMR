@@ -470,3 +470,46 @@ def test_uuid_write_failure_never_sends_before_new_run(endpoints, monkeypatch):
     web.advance()
     web.advance()
     assert node.state.nav_goal_id and sent == [node.state.nav_goal_id]
+
+
+@pytest.mark.parametrize('already_moving', [False, True])
+def test_registration_retries_after_request_write_failure(endpoints, already_moving):
+    import sqlite3
+
+    node, server, executor, optimizer = endpoints
+    sends = []
+    web = airport_bridge(node, sends)
+    mid = node.state.mission_id
+    if already_moving:
+        web.register(mid, 'A', 'S1', 'G2')
+        until(lambda: node.plan_status == 'applied', executor, optimizer)
+        assert web.run(mid)['outcome'] == 'accepted'
+        web.advance()
+        web.register(mid, 'B', 'S2', 'G1')
+        until(lambda: node.plan_status == 'deferred', executor, optimizer)
+
+    goal = node.current_goal()
+    issued = node.state.latest_request_id
+    node.state.db.execute("""
+        CREATE TRIGGER fail_request BEFORE UPDATE ON mission
+        WHEN json_extract(NEW.snapshot, '$.latest_request_id') >
+             json_extract(OLD.snapshot, '$.latest_request_id')
+        BEGIN SELECT RAISE(ABORT, 'request not saved'); END
+    """)
+    with pytest.raises(sqlite3.DatabaseError, match='request not saved'):
+        web.register(mid, 'C', 'S1', 'G1')
+    node.state.db.execute('DROP TRIGGER fail_request')
+
+    # Retrying the same unconfirmed order must actually schedule a full route.
+    assert web.register(mid, 'C', 'S1', 'G1')['outcome'] == 'accepted'
+    assert node.request is not None and node.request.request_id == issued + 1
+    assert node.current_goal() == goal
+    assert web.register(mid, 'C', 'S1', 'G1')['outcome'] == 'accepted'
+    until(lambda: node.plan_status == ('deferred' if goal else 'applied'), executor, optimizer)
+    assert len(server.requests) == issued + 1
+    if goal:
+        assert node.arrive(goal.step_id)
+        assert web.handoff(mid, goal.step_id, 'loaded')['outcome'] == 'accepted'
+        assert sends == [goal]
+    assert set(node.state.order) == web._pending()
+    assert node.state.order[-2:] == ['C-PICKUP', 'C-DROPOFF']

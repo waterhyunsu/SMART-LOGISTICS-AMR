@@ -124,6 +124,33 @@ def test_corrupt_snapshot_is_rejected_without_rewrite(tmp_path, change):
         assert db.execute('SELECT snapshot FROM mission').fetchone()[0] == snapshot
 
 
+@pytest.mark.parametrize('corruption', ['two_acceptances', 'delivery_before_pickup'])
+def test_corrupt_handoff_history_is_rejected_without_rewrite(tmp_path, corruption):
+    import json
+
+    path = tmp_path / 'history.sqlite'
+    state = waiting(path)
+    assert state.handoff('load', 'mission', 'one-p') == 'accepted'
+    assert state.handoff('again', 'mission', 'one-p') == 'rejected'
+    assert state.start_next() == 'one-d' and state.arrive('one-d')
+    assert state.handoff('deliver', 'mission', 'one-d') == 'accepted'
+    state.close()
+
+    with sqlite3.connect(path) as db:
+        values = json.loads(db.execute('SELECT snapshot FROM mission').fetchone()[0])
+        events = values['handoff_results']
+        if corruption == 'two_acceptances':
+            events['again'][1] = 'accepted'
+        else:
+            events['load'] = events.pop('load')
+        snapshot = json.dumps(values)
+        db.execute('UPDATE mission SET snapshot=?', (snapshot,))
+    with pytest.raises(ValueError, match='invalid mission snapshot'):
+        PersistentMission(path, 'ignored')
+    with sqlite3.connect(path) as db:
+        assert db.execute('SELECT snapshot FROM mission').fetchone()[0] == snapshot
+
+
 def test_recovery_keyword_replay_and_guard(tmp_path):
     path = tmp_path / 'mission.sqlite'
     state = waiting(path)
@@ -173,3 +200,36 @@ def test_locked_database_never_acknowledges(tmp_path):
         other.rollback()
         other.close()
         state.close()
+
+
+@pytest.mark.parametrize('phase', ['away', 'returning', 'home'])
+def test_finished_work_cannot_be_reopened_by_direct_registration(tmp_path, phase):
+    path = tmp_path / 'closed.sqlite'
+    state = PersistentMission(path, 'mission')
+    steps = job('one')
+    if phase != 'home':
+        steps[-1].waypoint_id = 'B'
+    state.add_steps(steps)
+    assert state.apply(mock_optimizer(state.request('HOME', 'r1')))
+    for step in steps:
+        assert state.start_next() == step.step_id
+        assert state.arrive(step.step_id)
+        assert state.handoff(step.step_id, 'mission', step.step_id) == 'accepted'
+    if phase == 'returning':
+        assert state.start_home_return()
+        assert state.bind_nav_goal(state.attempt_id, 'a' * 32)
+    revision = state.revision
+    try:
+        with pytest.raises(ValueError, match='HOME'):
+            state.add_steps(job('two'))
+        assert state.revision == revision
+    finally:
+        state.close()
+    restored = PersistentMission(path, 'ignored')
+    try:
+        assert restored.home_status == phase and restored.work_completed
+        assert restored.recovery_required == (phase == 'returning')
+        if phase == 'returning':
+            assert restored.nav_goal_id == 'a' * 32
+    finally:
+        restored.close()

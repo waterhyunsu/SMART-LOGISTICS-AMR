@@ -66,7 +66,7 @@ class MissionManager(Node):
         if monitor and self.max_payload_bags not in (1, 2):
             raise ValueError('two-slot monitoring requires max_payload_bags=1 or 2')
         self.state = PersistentMission(database, mission_id, monitor_bag_slots=monitor)
-        if monitor and self.state.current and not self._fits_capacity([self.state.current]):
+        if self.state.current and not self._fits_capacity([self.state.current]):
             self.state.close()
             raise ValueError('stored claim exceeds payload limit')
         self._beams = (None, None)
@@ -108,13 +108,15 @@ class MissionManager(Node):
             start_waypoint_id = self.state.steps[self.state.current].waypoint_id
         if not start_waypoint_id.strip() or not cost_revision.strip():
             raise ValueError('missing start waypoint or cost revision')
-        self.state.add_steps(steps)
-        return self.request_plan(start_waypoint_id, cost_revision)
+        request = self.state.register_and_request(steps, start_waypoint_id, cost_revision)
+        return self._schedule_plan(request)
 
     def request_plan(self, start_waypoint_id, cost_revision):
         if self.state.work_completed:
             raise ValueError('all delivery steps are complete')
-        request = self.state.request(start_waypoint_id, cost_revision)
+        return self._schedule_plan(self.state.request(start_waypoint_id, cost_revision))
+
+    def _schedule_plan(self, request):
         self._stop_call()
         self.request = request
         self.candidate = None

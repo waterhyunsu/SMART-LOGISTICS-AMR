@@ -334,3 +334,33 @@ def test_indeterminate_send_can_recover_in_same_process(tmp_path, home, ambiguou
         assert node.current_goal() is None
         if home:
             assert node.mission_status == 'completed'
+
+
+@pytest.mark.parametrize('home', [False, True])
+@pytest.mark.parametrize('bound', [False, True])
+def test_unsent_ticket_cannot_apply_arrival(tmp_path, home, bound):
+    with manager(tmp_path / 'unsent.sqlite') as node:
+        steps = job('one')
+        if home:
+            steps[-1].waypoint_id = 'B'
+        state = node.state
+        state.add_steps(steps)
+        assert state.apply(mock_optimizer(state.request('HOME', 'r1')))
+        if home:
+            for _ in steps:
+                complete_goal(node, FakeWeb(node), node.claim_next_goal())
+        goal = node.claim_next_goal()
+        bridge = NavigationDispatchBoundary(node)
+        ticket = bridge.prepare_dispatch(goal) if bound else DispatchTicket(goal, None)
+        revision = state.revision
+        assert not bridge.observe(ticket, NavigationObservation.ARRIVED)
+        assert state.revision == revision and not state.waiting
+        assert node.current_goal() == goal and node.mission_status != 'completed'
+        if not bound:
+            ticket = bridge.prepare_dispatch(goal)
+        sent = []
+        assert bridge.submit_once(ticket, sent.append)
+        assert sent == [ticket]
+        assert bridge.observe(ticket, NavigationObservation.ARRIVED)
+        assert node.mission_status == ('completed' if home else 'active')
+        assert state.waiting is not home

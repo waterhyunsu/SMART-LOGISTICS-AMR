@@ -119,11 +119,19 @@ class PersistentMission:
         events = values['handoff_results']
         if not isinstance(events, dict):
             raise ValueError('invalid event ledger')
-        for event_id, result in events.items():
+        # Undo accepted events newest first. A step can complete only once,
+        # and its prerequisites must still be complete at that point.
+        remaining = completed.copy()
+        for event_id, result in reversed(events.items()):
             if (not event_id.strip() or not isinstance(result, list) or len(result) != 2
-                    or not isinstance(result[0], str) or result[1] not in ('accepted', 'rejected')
-                    or (result[1] == 'accepted' and result[0] not in completed)):
+                    or not isinstance(result[0], str) or result[1] not in ('accepted', 'rejected')):
                 raise ValueError('invalid event result')
+            if result[1] == 'accepted':
+                step = result[0]
+                if (step not in remaining
+                        or not remaining.issuperset(state.steps[step].prerequisite_ids)):
+                    raise ValueError('inconsistent handoff history')
+                remaining.remove(step)
         values['steps'] = state.steps
         values['completed'] = completed
         state.__dict__.update(values)
@@ -168,6 +176,16 @@ class PersistentMission:
             return transition
         value = getattr(self._state, name)
         return value if callable(value) else deepcopy(value)
+
+    def register_and_request(self, steps, start_waypoint_id, cost_revision):
+        """An order retry must not find a job whose plan request was never saved."""
+        if self.recovery_required:
+            raise RecoveryPending('external step reconciliation required after restart')
+        candidate = deepcopy(self._state)
+        candidate.add_steps(steps)
+        request = candidate.request(start_waypoint_id, cost_revision)
+        self._commit(candidate)
+        return request
 
     def set_slot_alarm(self, active):
         """Persist edges only, including while D reconciliation is pending."""
