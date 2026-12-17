@@ -4,6 +4,7 @@ import argparse
 from dataclasses import dataclass
 from enum import Enum, auto
 from math import isfinite
+import sqlite3
 import sys
 from time import monotonic
 from uuid import uuid4
@@ -134,6 +135,15 @@ class MissionManager(Node):
         self.get_logger().warning(f'Optimization {status}: {reason}')
 
     def _poll(self):
+        try:
+            self._poll_optimizer()
+        except sqlite3.Error as error:
+            # A timer has no caller to retry a failed write. Keep the executor
+            # alive so it can process a new request when storage recovers.
+            self.plan_status = 'failed'
+            self.get_logger().error(f'Could not persist optimization result: {error}')
+
+    def _poll_optimizer(self):
         if self.request is None:
             return
         if monotonic() >= self.deadline:
@@ -173,8 +183,14 @@ class MissionManager(Node):
             self.candidate = None
             self._reject('rejected', 'candidate exceeds the payload capacity')
             return
-        accepted = self.state.apply(self.candidate)
-        self.candidate = None
+        # The handoff may already be durable. A failed plan write must not
+        # leave a deferred candidate blocking a fresh request from that stop.
+        candidate, self.candidate = self.candidate, None
+        try:
+            accepted = self.state.apply(candidate)
+        except sqlite3.Error:
+            self.plan_status = 'failed'
+            raise
         self.plan_status = 'applied' if accepted else 'rejected'
         self.get_logger().info(f'Plan {self.plan_status}, version {self.state.active_version}')
 

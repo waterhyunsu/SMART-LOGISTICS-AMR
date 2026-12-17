@@ -176,12 +176,15 @@ class WebMission:
             if self.manager.request is None:
                 self.authorized = False
             return
-        # If D disappeared between discovery and dispatch, the in-process claim
-        # can still be unbound.
-        goal = self.manager.current_goal() or self.manager.claim_next_goal()
-        if goal is not None and self.navigation.dispatch(goal) is False:
-            # A failed submission must not turn into a timer-driven retry.
+        # The step and its UUID must both be durable before sending to D.
+        try:
+            goal = self.manager.current_goal() or self.manager.claim_next_goal()
+            if goal is not None and self.navigation.dispatch(goal) is False:
+                self.authorized = False
+        except sqlite3.Error as error:
+            # A timer must not retry the operation when storage comes back.
             self.authorized = False
+            self.manager.get_logger().error(f'Could not persist dispatch: {error}')
 
     def _handoff_requires_run(self):
         state = self.manager.state

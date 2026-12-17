@@ -380,3 +380,93 @@ def test_dispatch_refused_before_send_needs_fresh_run():
     assert web.run('m')['outcome'] == 'accepted'
     web.advance()
     assert sends == ['goal']
+
+
+def test_replan_commit_failure_retries_from_durable_handoff(endpoints):
+    import sqlite3
+
+    node, server, executor, optimizer = endpoints
+    sends = []
+    web = airport_bridge(node, sends)
+    mid = node.state.mission_id
+    web.register(mid, 'A', 'S1', 'G2')
+    until(lambda: node.plan_status == 'applied', executor, optimizer)
+    assert web.run(mid)['outcome'] == 'accepted'
+    web.advance()
+    web.register(mid, 'B', 'S2', 'G1')
+    until(lambda: node.plan_status == 'deferred', executor, optimizer)
+    assert node.arrive('A-PICKUP')
+
+    # Fail only the new plan write, after the operator event is committed.
+    node.state.db.execute("""
+        CREATE TRIGGER fail_plan BEFORE UPDATE ON mission
+        WHEN json_extract(NEW.snapshot, '$.active_version') = 2
+        BEGIN SELECT RAISE(ABORT, 'plan not saved'); END
+    """)
+    with pytest.raises(sqlite3.DatabaseError, match='plan not saved'):
+        web.handoff(mid, 'A-PICKUP', 'loaded')
+    node.state.db.execute('DROP TRIGGER fail_plan')
+    assert web.handoff(mid, 'A-PICKUP', 'loaded')['outcome'] == 'accepted'
+    assert node.state.completed == {'A-PICKUP'} and node.state.active_version == 1
+    web.advance()
+    assert len(sends) == 1 and not web.authorized
+    assert web.run(mid)['outcome'] == 'rejected'
+    until(lambda: node.plan_status == 'applied', executor, optimizer)
+    assert server.requests[-1].start_waypoint_id == 'S1'
+    assert server.requests[-1].completed_step_ids == ['A-PICKUP']
+    assert web.run(mid)['outcome'] == 'accepted'
+    web.advance()
+    assert len(sends) == 2 and sends[-1].plan_version == 2
+    assert sends[-1].step_id == 'A-DROPOFF' and node.state.order == ['B-PICKUP', 'B-DROPOFF']
+
+
+def test_claim_write_failure_revokes_run_until_operator_retries(endpoints):
+    node, _, executor, optimizer = endpoints
+    sends = []
+    web = airport_bridge(node, sends)
+    mid = node.state.mission_id
+    web.register(mid, 'A', 'S1', 'G2')
+    until(lambda: node.plan_status == 'applied', executor, optimizer)
+    assert web.run(mid)['outcome'] == 'accepted'
+    node.state.db.execute('PRAGMA query_only=ON')
+    web.advance()
+    assert not web.authorized and not sends and node.current_goal() is None
+
+    node.state.db.execute('PRAGMA query_only=OFF')
+    web.advance()
+    assert not sends
+    assert web.run(mid)['outcome'] == 'accepted'
+    web.advance()
+    assert len(sends) == 1 and sends[0].step_id == 'A-PICKUP'
+
+
+def test_uuid_write_failure_never_sends_before_new_run(endpoints, monkeypatch):
+    from mission_manager.navigation_services import NavigationServices
+    from mission_manager.web_gateway import WebMission
+
+    node, _, executor, optimizer = endpoints
+    nav = NavigationServices(node)
+    sent = []
+    for client in (nav.dispatch_client, nav.lookup_client):
+        monkeypatch.setattr(client, 'service_is_ready', lambda: True)
+    monkeypatch.setattr(nav.dispatch_client, 'call_async', lambda req: sent.append(req.nav_goal_id))
+    web = WebMission(node, nav, 'r1', {'HOME', 'S1', 'G2'})
+    mid = node.state.mission_id
+    web.register(mid, 'A', 'S1', 'G2')
+    until(lambda: node.plan_status == 'applied', executor, optimizer)
+    assert web.run(mid)['outcome'] == 'accepted'
+    node.state.db.execute("""
+        CREATE TRIGGER fail_bind BEFORE UPDATE ON mission
+        WHEN json_extract(NEW.snapshot, '$.nav_goal_id') IS NOT NULL
+        BEGIN SELECT RAISE(ABORT, 'UUID not saved'); END
+    """)
+    web.advance()
+    assert not web.authorized and not sent
+    assert node.state.current == 'A-PICKUP' and node.state.nav_goal_id is None
+    node.state.db.execute('DROP TRIGGER fail_bind')
+    web.advance()
+    assert not sent
+    assert web.run(mid)['outcome'] == 'accepted'
+    web.advance()
+    web.advance()
+    assert node.state.nav_goal_id and sent == [node.state.nav_goal_id]
