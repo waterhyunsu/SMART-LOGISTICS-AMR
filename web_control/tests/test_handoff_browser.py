@@ -426,3 +426,16 @@ def test_unapproved_claim_is_not_evidence_of_motion(make_client, mock_a, path):
         state["handoff_requires_run"] = False
         streams[0].send(json.dumps(snap))
         pw.expect(button).to_be_enabled()
+
+
+def test_sim_dashboard_does_not_assume_airport(db_path, mock_a, tmp_path):
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+
+    points = tmp_path / "waypoints.yaml"
+    points.write_text("waypoints:\n  HOME: {x: 0, y: 0}\n  S1: {x: 1, y: 0}\n  G1: {x: 2, y: 0}\n")
+    app = create_app(db_path, mock_a, run_mode="SIM", waypoints_file=points, map_file="", auto_sync=False)
+    with TestClient(app) as http, dashboard(http, "/", None) as (page, _, _):
+        pw.expect(page.locator("#wp-count")).to_have_text("3개 지점")
+        assert page.locator("#mode-badge").inner_text() == "SIM"
+        assert page.locator(".area-map h2").inner_text().startswith("운행 지도")

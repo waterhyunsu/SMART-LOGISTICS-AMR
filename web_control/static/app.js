@@ -685,8 +685,7 @@ $('#sensor-enabled').onclick = () => api('/api/mock/sensors', { method: 'POST', 
     }
   }
   S.config.waypoints.forEach((w) => { S.wps[w.id] = w; });
-  const sim = S.config.run_mode === 'SIM';
-  $('#mode-badge').textContent = sim ? '공항 SIM' : S.config.run_mode;
+  $('#mode-badge').textContent = S.config.run_mode;
   $('#wp-count').textContent = `${S.config.waypoints.length}개 지점`;
   $('#mock-tools').hidden = S.config.run_mode !== 'MOCK';
   if (!$('#mock-tools').hidden) { $('#sensor-auto').classList.add('on'); $('#sensor-auto').textContent = '자동 변경 켜짐'; }
