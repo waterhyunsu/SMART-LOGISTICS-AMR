@@ -345,3 +345,43 @@ def test_reconnect_delayed_first_frame_cannot_undo_new_socket_refresh(
         streams[-1].send(http.get("/api/state").text)
         page.wait_for_function(f"{screen}.ws")
         assert mock_a.handoff_accept_count[step] == 1
+
+
+def test_dashboard_distinguishes_registered_order_from_movement(make_client, mock_a):
+    http = make_client(mock_a)
+    assert http.post("/api/job-requests", json={"pickup": "PICKUP_1", "dropoff": "DROP_1"}).status_code == 201
+    snap = http.get("/api/state").json()
+    assert snap["a_state"]["mission_status"] == "active"
+    with dashboard(http, "/", snap) as (page, streams, _):
+        status = page.locator("#mission-status")
+        pw.expect(page.locator("#run-btn")).to_be_enabled()
+        assert status.inner_text() == "대기"
+        assert page.locator("#run-state").inner_text() == "실행 요청 전"
+        assert not mock_a.run_authorized
+
+        with page.expect_response("**/api/mission/run"):
+            page.locator("#run-btn").click()
+        streams[0].send(http.get("/api/state").text)
+        pw.expect(page.locator("#run-state")).to_have_text("승인됨")
+        assert status.inner_text() == "대기"
+        goal = mock_a.claim_next_goal()
+        streams[0].send(http.get("/api/state").text)
+        pw.expect(status).to_have_text("운행 중")
+        assert mock_a.arrive(goal["step_id"])
+        streams[0].send(http.get("/api/state").text)
+        pw.expect(status).to_have_text("인계 대기")
+
+
+def test_dashboard_handoff_guidance_follows_sensors(make_client, mock_a):
+    mock_a.bag_sensors = False
+    http = make_client(mock_a)
+    waiting_step(http, mock_a)
+    with dashboard(http, "/", http.get("/api/state").json()) as (page, streams, button):
+        pw.expect(button).to_be_enabled()
+        hint = page.locator("#run-btn + p")
+        assert "현장 인계 화면" not in hint.inner_text()
+        assert "PC 관제 화면에서만" in hint.inner_text()
+        mock_a.bag_sensors = True
+        streams[0].send(http.get("/api/state").text)
+        pw.expect(hint).to_contain_text("현장 인계 화면")
+        pw.expect(button).to_be_disabled()

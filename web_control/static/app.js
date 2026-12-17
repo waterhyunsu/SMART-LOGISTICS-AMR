@@ -227,6 +227,9 @@ async function retryHandoff(id, btn) {
 function renderSlots(a) {
   const tiles = slotTiles(a);
   $('#slot-summary').textContent = slotSummary(tiles);
+  $('#handoff-hint').textContent = tiles
+    ? '센서 확인 후 현장 인계 화면에서도 적재·하역을 확인할 수 있습니다.'
+    : '센서 미사용 시 적재·하역은 PC 관제 화면에서만 확인합니다.';
   if (!tiles) {
     $('#slots').innerHTML = '<div class="slot none">센서 미사용 — 적재·하역은 버튼으로 수동 확인합니다</div>';
     return;
@@ -243,7 +246,12 @@ function renderSlots(a) {
 // ------------------------------------------------------------------ 운행 승인
 function renderRun(a) {
   // 미션 상태 (#mission-status: PR #32 slot_lab verify_browser.py 가 '완료'를 확인한다)
-  $('#mission-status').innerHTML = a.mission_id ? badge(a.recovery_required ? 'recovery_required' : a.mission_status) : '';
+  // A의 active는 주문 등록 직후부터 인계 대기까지 포함한다.
+  const status = a.recovery_required ? 'recovery_required'
+    : a.mission_status === 'active' && a.waiting_confirmation ? 'waiting_confirmation'
+    : a.mission_status === 'active' && !a.current_goal ? 'pending'
+    : a.mission_status;
+  $('#mission-status').innerHTML = a.mission_id ? badge(status) : '';
   $('#run-state').innerHTML = a.mission_id && a.mission_status !== 'completed' && !a.recovery_required
     ? badge(a.run_authorized ? 'run_on' : 'run_off') : '';
   $('#plan-line').innerHTML = a.mission_id
