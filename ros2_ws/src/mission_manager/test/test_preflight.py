@@ -341,3 +341,64 @@ def test_readiness_does_not_revive_without_a_new_observation(invalid_time):
     assert not gate.ready()
     gate.observe(True, True, now[0])
     assert gate.ready()
+
+
+@pytest.mark.parametrize('phase', ['claim', 'uuid'])
+@pytest.mark.parametrize('service', ['optimizer', 'dispatch', 'lookup', 'stop'])
+def test_service_lost_during_dispatch_commit_needs_fresh_run(
+        tmp_path, monkeypatch, phase, service):
+    from logistics_msgs.srv import DispatchGoal, ReportGoalEvent
+    from rclpy.task import Future
+
+    sent, stops = [], []
+    available = dict.fromkeys(('optimizer', 'dispatch', 'lookup', 'stop'), True)
+    with one_bag(tmp_path / 'mission.sqlite') as node:
+        node.observe_slots(False, False)
+        nav = NavigationServices(node, request_stop=stops.append)
+        web = WebMission(node, nav, 'r', {'HOME', 'A'}, stop_available=lambda: available['stop'])
+        for name, client in [('optimizer', node.optimizer), ('dispatch', nav.dispatch_client),
+                             ('lookup', nav.lookup_client)]:
+            monkeypatch.setattr(client, 'service_is_ready', lambda name=name: available[name])
+
+        def send(request):
+            sent.append(request)
+            receipt = Future()
+            receipt.set_result(DispatchGoal.Response(
+                attempt_id=request.attempt_id, nav_goal_id=request.nav_goal_id,
+                result=DispatchGoal.Response.RESULT_ACCEPTED, goal_state=DispatchGoal.Response.STATE_SENT))
+            return receipt
+
+        monkeypatch.setattr(nav.dispatch_client, 'call_async', send)
+        mid = node.state.mission_id
+        assert web.run(mid)['outcome'] == 'accepted'
+        commit = node.state._commit
+
+        def lose_service(candidate):
+            commit(candidate)
+            if bool(candidate.nav_goal_id) == (phase == 'uuid'):
+                available[service] = False
+
+        with monkeypatch.context() as fault:
+            fault.setattr(node.state, '_commit', lose_service)
+            web.advance()
+        assert not web.ready() and not sent and not web.authorized
+        goal, gid = node.current_goal(), node.state.nav_goal_id
+        assert goal and (gid is not None) == (phase == 'uuid')
+        available[service] = True
+        nav._poll()
+        web.advance()
+        assert not sent and not stops and not node.state.recovery_required
+
+        assert web.run(mid)['outcome'] == 'accepted'
+        web.advance()
+        web.advance()
+        request, = sent
+        assert node.current_goal() == goal
+        assert request.nav_goal_id == node.state.nav_goal_id and (not gid or request.nav_goal_id == gid)
+        context = {k: getattr(request, k) for k in request.get_fields_and_field_types()}
+        event = ReportGoalEvent.Request
+        for seq, kind in enumerate((event.EVENT_ACCEPTED, event.EVENT_SUCCEEDED), 1):
+            msg = event(**context, event=kind, event_seq=seq)
+            assert nav._report_event(msg, ReportGoalEvent.Response()).handled
+        node.observe_slots(True, False)
+        assert web.handoff(mid, goal.step_id, 'load')['outcome'] == 'accepted'

@@ -179,7 +179,17 @@ class WebMission:
         # The step and its UUID must both be durable before sending to D.
         try:
             goal = self.manager.current_goal() or self.manager.claim_next_goal()
-            if goal is not None and self.navigation.dispatch(goal) is False:
+            if goal is None:
+                return
+            # Service discovery may change during either SQLite commit.
+            if not self.ready():
+                self.authorized = False
+            elif isinstance(self.navigation, NavigationServices):
+                ticket = self.navigation.boundary.prepare_dispatch(goal)
+                if (ticket is None or not self.ready()
+                        or not self.navigation.dispatch(goal, prepared=ticket)):
+                    self.authorized = False
+            elif self.navigation.dispatch(goal) is False:
                 self.authorized = False
         except sqlite3.Error as error:
             # A timer must not retry the operation when storage comes back.
