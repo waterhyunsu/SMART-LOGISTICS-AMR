@@ -1,0 +1,275 @@
+openapi: 3.1.0
+info:
+  title: MOVEIT 강의실 무적재 이동
+  version: 1.0.0
+  description: |
+    E FastAPI → A Mission Manager의 단일 목적지 계약. 현재는 로컬 MOCK 전용이다.
+    이 문서는 실차 구동을 승인하지 않는다. 기존 물류 GET /v1/state는 변경하지 않는다.
+    버튼 동작, 재연결 및 복구 규칙은 REAL_NAVIGATION_API.md를 참조한다.
+paths:
+  /v1/navigation/context:
+    get:
+      operationId: getNavigationContext
+      summary: 현재 위치, 지도 버전, 허용 지점과 조작 가능 여부
+      responses:
+        '200':
+          description: 미준비 상태를 포함한 최신 스냅샷
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Context'
+              examples:
+                idle:
+                  value:
+                    mode: MOCK
+                    map_revision: classroom-example-01
+                    waypoints: [S1, HOME]
+                    current_pose: {frame_id: map, x_m: 2.2, y_m: 2.35, yaw_rad: 0.0}
+                    ready: true
+                    blocked_reason: null
+                    active_command_id: null
+                    can_cancel: false
+                busy:
+                  value:
+                    mode: MOCK
+                    map_revision: classroom-example-01
+                    waypoints: [S1, HOME]
+                    current_pose: {frame_id: map, x_m: 2.45, y_m: 2.35, yaw_rad: 0.02}
+                    ready: false
+                    blocked_reason: owner_busy
+                    active_command_id: A03
+                    can_cancel: true
+                unavailable:
+                  value:
+                    mode: MOCK
+                    map_revision: null
+                    waypoints: []
+                    current_pose: null
+                    ready: false
+                    blocked_reason: not_ready
+                    active_command_id: null
+                    can_cancel: false
+        '503':
+          $ref: '#/components/responses/Unknown'
+  /v1/navigation/commands:
+    post:
+      operationId: submitNavigationCommand
+      summary: 지점 한 곳으로 이동 요청
+      description: 동일 ID와 내용은 최신 영수증 또는 저장된 거절을 돌려준다. HOME도 새 사용자 조작으로 요청한다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Command'
+            example: {command_id: A03, waypoint_id: S1, map_revision: classroom-example-01}
+      responses:
+        '200':
+          $ref: '#/components/responses/ReceiptResult'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '503':
+          $ref: '#/components/responses/Unknown'
+  /v1/navigation/commands/{command_id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      operationId: getNavigationCommand
+      summary: 같은 ID의 영수증 또는 저장된 거절 조회
+      responses:
+        '200':
+          $ref: '#/components/responses/ReceiptResult'
+        '404':
+          $ref: '#/components/responses/Missing'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '503':
+          $ref: '#/components/responses/Unknown'
+  /v1/navigation/commands/{command_id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      operationId: cancelNavigationCommand
+      summary: 지정한 명령에 한해 취소 요청
+      description: 취소 처리 중이거나 이미 종료된 경우 기존 영수증을 반환한다. 이 응답으로 정지를 확정하지 않는다.
+      responses:
+        '200':
+          $ref: '#/components/responses/ReceiptResult'
+        '404':
+          $ref: '#/components/responses/Missing'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '503':
+          $ref: '#/components/responses/Unknown'
+components:
+  parameters:
+    Id:
+      name: command_id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/CommandId'
+  schemas:
+    CommandId:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[a-zA-Z0-9_-]+$'
+    Code:
+      type: string
+      minLength: 1
+      pattern: '\S'
+    Command:
+      type: object
+      additionalProperties: false
+      required: [command_id, waypoint_id, map_revision]
+      properties:
+        command_id:
+          $ref: '#/components/schemas/CommandId'
+        waypoint_id:
+          $ref: '#/components/schemas/Code'
+        map_revision:
+          $ref: '#/components/schemas/Code'
+    Pose:
+      type: object
+      required: [frame_id, x_m, y_m, yaw_rad]
+      properties:
+        frame_id: {type: string, const: map}
+        x_m: {type: number}
+        y_m: {type: number}
+        yaw_rad: {type: number}
+    Context:
+      type: object
+      required: [mode, map_revision, waypoints, current_pose, ready, blocked_reason, active_command_id, can_cancel]
+      properties:
+        mode:
+          type: string
+          enum: [MOCK, REAL]
+          description: REAL은 향후 검증된 배포용이다. 현재 예제는 모두 MOCK이다.
+        map_revision:
+          oneOf:
+            - $ref: '#/components/schemas/Code'
+            - type: 'null'
+        waypoints:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Code'
+        current_pose:
+          oneOf:
+            - $ref: '#/components/schemas/Pose'
+            - type: 'null'
+        ready: {type: boolean}
+        blocked_reason:
+          enum: [null, not_ready, owner_busy, review]
+        active_command_id:
+          oneOf:
+            - $ref: '#/components/schemas/CommandId'
+            - type: 'null'
+        can_cancel: {type: boolean}
+      allOf:
+        - if:
+            properties:
+              ready: {const: true}
+          then:
+            properties:
+              current_pose: {type: object}
+              map_revision: {type: string}
+              waypoints: {minItems: 1}
+              blocked_reason: {type: 'null'}
+              active_command_id: {type: 'null'}
+              can_cancel: {const: false}
+          else:
+            properties:
+              blocked_reason: {type: string}
+        - if:
+            properties:
+              can_cancel: {const: true}
+          then:
+            properties:
+              active_command_id: {type: string}
+              blocked_reason: {const: owner_busy}
+    Receipt:
+      type: object
+      required: [command_id, waypoint_id, map_revision, goal_uuid, state, revision]
+      properties:
+        command_id:
+          $ref: '#/components/schemas/CommandId'
+        waypoint_id:
+          $ref: '#/components/schemas/Code'
+        map_revision:
+          $ref: '#/components/schemas/Code'
+        goal_uuid:
+          type: string
+          minLength: 32
+          maxLength: 32
+          pattern: '^[a-f0-9]{32}$'
+        state:
+          type: string
+          enum: [ACCEPTED, NAVIGATING, WAITING_OBSTACLE, CANCELING, ARRIVED, FAILED, CANCELED, REVIEW, CLOSED_UNCONFIRMED]
+        revision:
+          type: integer
+          minimum: 1
+          description: 같은 명령 내 상태 변경 순번
+  responses:
+    ReceiptResult:
+      description: 지정한 이동 요청의 최신 영수증
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Receipt'
+          examples:
+            accepted:
+              value: {command_id: A03, waypoint_id: S1, map_revision: classroom-example-01, goal_uuid: 067c554fd6384688b62cafa184425cb2, state: ACCEPTED, revision: 1}
+            arrived:
+              value: {command_id: A03, waypoint_id: S1, map_revision: classroom-example-01, goal_uuid: 067c554fd6384688b62cafa184425cb2, state: ARRIVED, revision: 3}
+    Conflict:
+      description: 요청 충돌 또는 진행 불가
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error, reason]
+            properties:
+              error: {const: conflict}
+              reason: {enum: [not_ready, owner_busy, unknown_stop_or_map, command_id_conflict, cancel_unavailable, retired_command]}
+          example: {error: conflict, reason: unknown_stop_or_map}
+    Missing:
+      description: ID를 확인할 수 없다. 자동 재발급 금지.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error, reason]
+            properties:
+              error: {const: not_found}
+              reason: {const: unknown_command}
+          example: {error: not_found, reason: unknown_command}
+    Invalid:
+      description: 잘못된 입력
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error, reason]
+            properties:
+              error: {const: invalid_input}
+              reason: {enum: [invalid_request, invalid_id]}
+          example: {error: invalid_input, reason: invalid_request}
+    Unknown:
+      description: 결과 미확인. 기존 ID를 먼저 조회한다.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error, reason]
+            properties:
+              error: {const: unconfirmed}
+              reason: {const: result_unknown}
+          example: {error: unconfirmed, reason: result_unknown}

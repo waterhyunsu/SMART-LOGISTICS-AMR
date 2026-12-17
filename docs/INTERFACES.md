@@ -592,6 +592,8 @@ A가 관리하는 다음 정보를 제공한다.
 
 공항 SIM 주문 한 건에는 E의 FastAPI 백엔드가 A의 로컬 HTTP/JSON 게이트웨이를 호출한다. A가 같은 실행기에서 ROS2 서비스와 SQLite를 관리한다. E는 기존 웹 API로 주문과 사람의 인계를 받고 A 상태를 화면에 표시한다. 네 가지 호출과 응답, 재전송, 실행 조건은 [A↔E SIM 계약](../ros2_ws/src/mission_manager/WEB_SIM.md)을 따른다. 실차 배포와 센서 데이터 전송은 별도 결정 대상이다.
 
+강의실 순정 기체의 단일 목적지 요청은 [무적재 이동 API v1](REAL_NAVIGATION_API.md)과 [OpenAPI](real_navigation.openapi.yaml)를 참고한다. A·E 연동을 위한 문서이며 현재는 로컬 MOCK만 사용한다.
+
 ### 11.4. DB와 상태 관리
 
 E의 SQLite는 주문·이력·실험 결과 저장에 사용할 수 있다.
