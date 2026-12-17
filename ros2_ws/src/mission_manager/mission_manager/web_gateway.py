@@ -15,6 +15,7 @@ from logistics_msgs.msg import TaskStep
 from mission_manager.local_discovery import dedicated_local_domain
 from mission_manager.navigation_services import NavigationServices
 from mission_manager.node import MissionManager
+from mission_manager.robot_owner import LogisticsOwner
 from mission_manager.persistence import RecoveryPending
 from route_optimizer.cost_snapshot import load_snapshot
 
@@ -29,7 +30,12 @@ class InputConflict(ValueError):
 
 
 class WebMission:
-    def __init__(self, manager, navigation, revision, waypoints, *, stop_available=None):
+    def __init__(self, manager, navigation, revision, waypoints, *, stop_available=None, commands=None):
+        # The paired MOCK binds both routes to the same ledger. The dedicated
+        # airport SIM gateway exposes no standalone navigation routes.
+        self.commands = commands
+        self._owner = (LogisticsOwner(commands, manager.state.mission_id)
+                       if commands is not None else None)
         self.stop_available = stop_available
         self.manager = manager
         self.navigation = navigation
@@ -96,6 +102,11 @@ class WebMission:
 
     def run(self, mission_id):
         self.check_mission(mission_id)
+        if self._owner is not None:
+            return self._owner.run(self._authorize)
+        return self._authorize()
+
+    def _authorize(self):
         state = self.manager.state
         reason = ''
         if state.recovery_required:
@@ -136,6 +147,8 @@ class WebMission:
 
     def resume(self, mission_id, attempt_id):
         self.check_mission(mission_id)
+        if self._owner is not None and not self._owner.held():
+            raise RecoveryPending('logistics ownership not confirmed')
         goal = self.manager.current_goal()
         if goal is None or goal.attempt_id != attempt_id:
             raise InputConflict('refresh the current attempt before resuming')
@@ -151,6 +164,19 @@ class WebMission:
         return {'outcome': 'accepted', 'attempt_id': retry.attempt_id}
 
     def advance(self):
+        if self._owner is not None:
+            try:
+                if self.manager.mission_status == 'completed':
+                    self.authorized = False
+                    self._owner.complete()
+                    return
+                if not self._owner.held():
+                    self.authorized = False
+                    return
+            except sqlite3.Error as error:
+                self.authorized = False
+                self.manager.get_logger().error(f'Could not verify logistics ownership: {error}')
+                return
         state = self.manager.state
         if state.recovery_required:
             self.authorized = False
@@ -232,7 +258,11 @@ class WebMission:
 
 
 def make_app(bridge):
-    app = web.Application(client_max_size=16 * 1024)
+    if bridge.commands is None:
+        app = web.Application(client_max_size=16 * 1024)
+    else:
+        from mission_manager.navigation_http import make_app as navigation_app
+        app = navigation_app(bridge.commands)
 
     async def snapshot(request):
         return web.json_response(bridge.snapshot())

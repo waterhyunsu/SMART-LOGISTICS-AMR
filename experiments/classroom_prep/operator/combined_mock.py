@@ -1,0 +1,131 @@
+"""A-1 loopback fixture. Run from the repo root with
+
+PYTHONPATH=ros2_ws/src/mission_manager:web_control python3 \
+  experiments/classroom_prep/operator/combined_mock.py --database /tmp/test.sqlite
+
+Use one fresh, dedicated DB per trial. Logistics simulation is volatile; an
+interrupted run leaves its durable ownership blocked until offline review.
+"""
+import argparse
+import asyncio
+from contextlib import suppress
+import json
+import logging
+from pathlib import Path
+
+from aiohttp import web
+
+from app.mission_client import MissionInputError, MissionRecoveryPending, job_steps
+from app.mock_mission import MockMissionManager
+from mission_manager.navigation_commands import NavigationError
+from mission_manager.navigation_mock import create_app as navigation_app
+from mission_manager.robot_owner import LogisticsOwner
+
+
+WAYPOINTS = Path(__file__).resolve().parents[3] / 'web_control/config/waypoints.json'
+
+
+def _fields(pairs):
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError('duplicate key')
+    return values
+
+
+def create_app(database, scenario='arrive', *, interval=1.0, speed_scale=4.0):
+    waypoints = {w['id']: w for w in json.loads(WAYPOINTS.read_text(encoding='utf-8'))['waypoints']}
+    # Only the guarded loop below may tick. Never start the independent E runner.
+    mock = MockMissionManager(waypoints, speed_scale=speed_scale, auto_run=False, bag_sensors=True)
+
+    def configure(app, commands):
+        owner = LogisticsOwner(commands, mock.mission_id)
+
+        def finish():
+            if mock.mission_status == 'completed' and owner.held():
+                owner.complete()
+                mock.run_authorized = False
+
+        async def tick():
+            while True:
+                await asyncio.sleep(.05)
+                if not mock.run_authorized:
+                    continue
+                try:
+                    if not owner.held():
+                        raise RuntimeError('missing logistics owner')
+                    mock.tick()
+                    finish()
+                except Exception:
+                    # Do not let a failed tick drop ownership or retry a dispatch.
+                    mock.run_authorized = False
+                    mock.recovery_required = True
+                    mock.ready = False
+                    logging.getLogger(__name__).exception('MOCK logistics requires review')
+
+        async def simulation(app):
+            task = asyncio.create_task(tick())
+            try:
+                yield
+            finally:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+        app.cleanup_ctx.append(simulation)
+
+        async def state(request):
+            return web.json_response(await mock.snapshot(), headers={'Cache-Control': 'no-store'})
+
+        def register(job_id, pickup, dropoff):
+            if pickup == dropoff or not {pickup, dropoff} <= waypoints.keys():
+                raise NavigationError(422, 'invalid_waypoint')
+            steps = job_steps(job_id, pickup, dropoff)
+            if steps[0]['step_id'] in mock.steps:
+                if any(mock.steps.get(s['step_id']) != s for s in steps):
+                    raise NavigationError(409, 'job_id_conflict')
+            else:
+                mock._register_jobs(steps, 'HOME', 'mock-table')
+            return dict(outcome='accepted', mission_id=mock.mission_id, job_id=job_id)
+
+        def run():
+            return owner.run(lambda: mock._request_mission_run(mock.mission_id))
+
+        def handoff(event_id, step_id):
+            outcome = mock._handoff(event_id, mock.mission_id, step_id)
+            finish()
+            return {'outcome': outcome}
+
+        def post(path, fields, action):
+            async def handle(request):
+                try:
+                    if request.content_type != 'application/json':
+                        raise ValueError('expected JSON')
+                    data = json.loads((await request.read()).decode('utf-8'), object_pairs_hook=_fields)
+                    if (not isinstance(data, dict) or set(data) != fields | {'mission_id'}
+                            or not all(isinstance(v, str) and v.strip() for v in data.values())):
+                        raise ValueError('invalid fields')
+                    if data.pop('mission_id') != mock.mission_id:
+                        raise NavigationError(409, 'mission_id_conflict')
+                    return web.json_response(action(**data), headers={'Cache-Control': 'no-store'})
+                except (MissionInputError, ValueError, RecursionError) as exc:
+                    raise NavigationError(422, 'invalid_request') from exc
+                except MissionRecoveryPending:
+                    return web.json_response({'error': 'recovery_pending'}, status=409)
+            app.router.add_post(path, handle)
+
+        app.router.add_get('/v1/state', state, allow_head=False)
+        post('/v1/jobs', {'job_id', 'pickup', 'dropoff'}, register)
+        post('/v1/run', set(), run)
+        post('/v1/handoffs', {'event_id', 'step_id'}, handoff)
+
+    return navigation_app(database, scenario, interval=interval, configure=configure)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--database', required=True)
+    parser.add_argument('--scenario', choices=['arrive', 'hold', 'obstacle', 'not-ready', 'busy'],
+                        default='arrive')
+    parser.add_argument('--port', type=int, default=18766)
+    args = parser.parse_args()
+    web.run_app(create_app(args.database, args.scenario), host='127.0.0.1', port=args.port)

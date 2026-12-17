@@ -1,5 +1,7 @@
 # MOVEIT · 강의실 무적재 이동 API v1
 
+> [A-1 통합 MOCK 실행과 재현](../experiments/classroom_prep/operator/A1_MOCK.md) · 무적재 점유 중 물류 `POST /v1/run`은 HTTP 200과 `outcome=rejected`, `reason=owner_busy`를 반환한다. 물류 점유 중 유효한 새 무적재 요청은 HTTP 409와 `reason=owner_busy`로 거절한다. 주문 등록만으로는 점유하지 않는다.
+
 **A 윤현수 → E 강연주 구현 기준 · 2026-12-17 · [초안-팀합의필요]**
 
 [OpenAPI 3.1 파일](real_navigation.openapi.yaml) · [기존 요청 예제 13건](../experiments/classroom_prep/operator/examples.json) · [실차 검증 순서](SIM_TO_REAL.md)
