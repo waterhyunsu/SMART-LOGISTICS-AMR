@@ -48,7 +48,60 @@ def run_d(node):
     rclpy.spin(node)
 
 
+def write_poses(path, poses):
+    with path.open("x", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("stamp_ns", "x_m", "y_m", "yaw_rad"))
+        writer.writerows((stamp, *pose) for stamp, pose in poses)
+
+
+def write_actions(path, changes):
+    with path.open("x", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("received_steady", "observed_sim_ns", "action", "uuid", "status"))
+        writer.writerows(changes)
+
+
+def confirm_stop(node, bridge, poses, goal_id, previous=None):
+    """Poll D only while settling. A previous report never authorizes a fresh send."""
+    deadline = monotonic() + 15
+    while True:
+        lookup = bridge.lookup()
+        check(lookup is not None and lookup.nav_goal_id == goal_id and lookup != previous,
+              'Missing fresh lookup for canceled parent')
+        wait(node, lambda: bridge.last_report is not None, 8, 'Stop evidence lookup missing')
+        report = bridge.last_report
+        check(report.lookup == lookup, 'Unexpected stop lookup ID')
+        if report.observation != NavigationObservation.UNKNOWN:
+            break
+        check(monotonic() < deadline, 'D stop confirmation timeout')
+        stamp = poses[-1][0]
+        wait(node, lambda: poses[-1][0] >= stamp + 300_000_000, 4, 'No settling odometry')
+    check(report.observation == NavigationObservation.NO_ACTIVE_GOAL and report.no_pending_dispatch,
+          'D did not confirm absence')
+    if previous is not None:
+        resume = bridge.bag_resume()
+        check(resume and resume['ready'], 'Bag restoration or fresh stop evidence missing')
+    return lookup
+
+
 def trial(node, snapshot, output):
+    poses, motion_changes = [], []
+    try:
+        _trial(node, snapshot, output, poses, motion_changes)
+    except BaseException as failure:
+        # Only observed samples, including the approach to S4. Never infer a stop.
+        for suffix, write, rows in ((".failed.trajectory.csv", write_poses, poses),
+                                    (".failed.actions.csv", write_actions, motion_changes)):
+            if rows:
+                try:
+                    write(output.with_suffix(suffix), rows)
+                except Exception as error:
+                    failure.add_note(f"Could not preserve {output.stem}{suffix}: {error}")
+        raise
+
+
+def _trial(node, snapshot, output, poses, motion_changes):
     state = node.state
     stop = node.create_publisher(UUID, CANCEL, 1)
     bridge = NavigationServices(node, request_stop=lambda gid: stop.publish(
@@ -56,17 +109,19 @@ def trial(node, snapshot, output):
     publish = make_publisher(node)
     beams = [False, False]
     node.create_timer(.05, lambda: publish(beams))
-    poses, statuses, ids = [], {}, []
+    statuses, ids = {}, []
 
     def track(msg):
         poses.append((Time.from_msg(msg.header.stamp).nanoseconds, planar_pose(msg.pose.pose)))
 
     def status(msg):
+        if not owned:
+            motion_status("navigate_to_pose", msg)
         for entry in msg.status_list:
             statuses[bytes(entry.goal_info.goal_id.uuid).hex()] = entry.status
 
     owned = (output.parent / "follow-ownership" / "base.xml").is_file()
-    motion_changes, last_motion = [], {}
+    last_motion = {}
 
     def motion_status(action, message):
         for entry in message.status_list:
@@ -130,9 +185,9 @@ def trial(node, snapshot, output):
     send('S4')
     arrive('S4')
     handoff(True)
-    start = poses[-1][1][:2]
+    departure_stamp, start_pose = poses[-1]
     original = send('G8')
-    wait(node, lambda: math.dist(start, poses[-1][1][:2]) >= .5, 45, 'No motion')
+    wait(node, lambda: math.dist(start_pose[:2], poses[-1][1][:2]) >= .5, 45, 'No motion')
     check(statuses.get(ids[1]) == GoalStatus.STATUS_EXECUTING, 'G8 not active')
     beams[0] = False
     loss = poses[-1]
@@ -141,28 +196,16 @@ def trial(node, snapshot, output):
     check(state.slot_jobs == ['job-1', None] and not state.waiting, 'Unexpected unload')
     # Action status can precede D's terminal result callback.
     wait(node, lambda: poses[-1][0] >= loss[0] + 2_000_000_000, 10, 'No settling data')
-    lookup = bridge.lookup()
-    wait(node, lambda: bridge.last_report is not None, 8, 'Lookup missing')
-    report = bridge.last_report
-    deadline = time.monotonic() + 15
-    while report.observation == NavigationObservation.UNKNOWN and time.monotonic() < deadline:
-        stamp = poses[-1][0]
-        wait(node, lambda: poses[-1][0] >= stamp + 300_000_000, 4, 'No settling odometry')
-        lookup = bridge.lookup()
-        wait(node, lambda: bridge.last_report is not None, 5, 'Stop evidence lookup missing')
-        report = bridge.last_report
-    check(report.observation == NavigationObservation.NO_ACTIVE_GOAL and report.no_pending_dispatch
-          and report.lookup == lookup, 'D did not confirm absence')
+    lookup = confirm_stop(node, bridge, poses, ids[1])
     check(bridge.approve_retry(lookup, explicitly_approved=True) is None, 'Missing bag bypass')
     index = len(poses) - 1
     beams[0] = True
     wait(node, lambda: node.payload_ready() and poses[-1][0] >= poses[index][0] + 2_000_000_000,
          10, 'No stationary window')
+    # The first lookup can expire while we collect the two-second window.
+    # Apply the same bag-resume freshness check as the web gateway before approval.
+    lookup = confirm_stop(node, bridge, poses, ids[1], previous=lookup)
     stationary = poses[index:]
-    with output.with_suffix(".stationary.csv").open("x", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(("stamp_ns", "x_m", "y_m", "yaw_rad"))
-        writer.writerows((stamp, *pose) for stamp, pose in stationary)
     window = stationary_window(stationary)
     check(set(statuses) == set(ids) and node.claim_next_goal() is None
           and bridge.approve_retry(lookup) is None, 'Resumed without approval')
@@ -175,18 +218,15 @@ def trial(node, snapshot, output):
     arrive('HOME')
     check(len(set(ids)) == 4 and set(statuses) == set(ids) and node.mission_status == 'completed'
           and not any(state.slot_jobs) and len(state.completed) == 2, 'Incomplete mission')
-    with output.with_suffix(".trajectory.csv").open("x", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(("stamp_ns", "x_m", "y_m", "yaw_rad"))
-        writer.writerows((stamp, *pose) for stamp, pose in poses
-                         if arrival_stamps["S4"] <= stamp <= arrival_stamps["HOME"])
+    write_poses(output.with_suffix(".stationary.csv"), stationary)
+    write_poses(output.with_suffix(".trajectory.csv"),
+                ((stamp, pose) for stamp, pose in poses
+                 if arrival_stamps["S4"] <= stamp <= arrival_stamps["HOME"]))
     if owned:
-        with output.with_suffix(".actions.csv").open("x", newline="") as stream:
-            writer = csv.writer(stream)
-            writer.writerow(("received_steady", "observed_sim_ns", "action", "uuid", "status"))
-            writer.writerows(motion_changes)
+        write_actions(output.with_suffix(".actions.csv"), motion_changes)
     output.write_text(json.dumps(dict(limit=node.max_payload_bags, owned_follow=owned, cost_revision=revision, arrival_stamps_ns=arrival_stamps,
-                                      loss_stamp_ns=loss[0], ids=ids, canceled=ids[1], max_drift_m=window["max_drift_m"],
+                                      departure_stamp_ns=departure_stamp, loss_stamp_ns=loss[0],
+                                      ids=ids, canceled=ids[1], max_drift_m=window["max_drift_m"],
                                       stationary_window=window,
                                       world_errors_m=errors, handoffs=2, home=state.home_status), indent=2) + '\n')
 

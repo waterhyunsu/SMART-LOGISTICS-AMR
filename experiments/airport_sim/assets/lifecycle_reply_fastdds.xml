@@ -8,6 +8,22 @@
       </reliability>
     </qos>
   </publisher>
+  <publisher profile_name="rr/controller_server/change_stateReply">
+    <qos>
+      <reliability>
+        <kind>RELIABLE</kind>
+        <max_blocking_time><sec>0</sec><nanosec>500000000</nanosec></max_blocking_time>
+      </reliability>
+    </qos>
+  </publisher>
+  <publisher profile_name="rr/smoother_server/change_stateReply">
+    <qos>
+      <reliability>
+        <kind>RELIABLE</kind>
+        <max_blocking_time><sec>0</sec><nanosec>500000000</nanosec></max_blocking_time>
+      </reliability>
+    </qos>
+  </publisher>
   <publisher profile_name="rr/waypoint_follower/change_stateReply">
     <qos>
       <reliability>

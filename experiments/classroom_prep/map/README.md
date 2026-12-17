@@ -20,6 +20,8 @@ python3 experiments/classroom_prep/map/check_map.py "$p/maps/board_detour.yaml" 
 
 `file_check`가 `OK`이면 B와 지도 YAML, PGM, 지점 YAML의 SHA-256 세 개를 대조한다. `motion_authorized`는 항상 `false`다. 지점별로 중심이 놓이는 셀만 검사한다. 차체 여유, 지점 사이의 연결, 위치 추정과 현장 정지 수단은 미확인이다.
 
+Windows에서 YAML 두 개만 해시가 다르면 먼저 줄바꿈을 확인한다. 이 저장소의 SIM 입력은 YAML을 LF로 고정하고 PGM은 변환하지 않는다. 기존 체크아웃에 CRLF가 남으면 작업 파일을 보존하고 새 체크아웃에서 세 파일을 다시 검사한다. 현장 원본은 임의 변환하지 않는다.
+
 ## B · 양방향 입력과 빈 결과표 생성
 
 ```bash
@@ -54,6 +56,7 @@ python3 -m experiments.classroom_prep.map.prepare_pair --files "$dir/map.yaml" "
 ```
 
 - 지도 YAML의 `image`에는 같은 폴더의 일반 PGM 파일명만 쓴다. 8비트 회색조, trinary, 양의 해상도, 회전 없는 원점만 지원한다.
-- 지점은 `frame_id: map` 기준이다. 중복 키, 같은 셀, 지도 밖, 미확인·점유 셀은 보류한다. 셀 번호는 입력 수치의 십진값으로 계산하고 위·오른쪽 외곽선은 지도 밖으로 본다. 셀 경계에 놓인 지점은 실제 비용지도에서도 확인한다.
+- 지점은 `frame_id: map` 기준이다. 중복 키, 같은 셀, 지도 밖, 미확인·점유 셀은 보류한다. 표의 셀 번호는 십진값 기준이며 위·오른쪽 외곽선은 지도 밖으로 본다.
+- ROS 지도 메시지의 해상도는 float32여서 셀 경계에서는 다른 칸을 가리킬 수 있다. 두 계산 중 하나라도 점유·미확인·범위 이탈·지점 중복이면 보류한다. ② SIM의 0.05 m를 float32로 변환해 계산하면 HOME은 (45, 37), S1은 (70, 37)이다. 두 기준 모두 빈 셀이다. 실측 지점은 D가 실제 비용지도에서도 다시 확인한다.
 - B의 지도 버전과 세 파일 해시는 사본 대조용이다. 현장 지도 버전과 C의 비용표 버전을 별도로 기록한다. 현장 파일과 사본이 든 출력 폴더는 공개 저장소에 올리지 않는다.
 - 회귀 검사는 저장소 루트에서 `python3 -m pytest -q experiments/classroom_prep/map experiments/path_planner/tests`로 실행한다.

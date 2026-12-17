@@ -20,6 +20,12 @@ struct Scenario {
   unsigned plans = 0;
   unsigned drives = 0;
   unsigned waits = 0;
+  bool backup_possible = false;
+  bool cancel_backup = false;
+  bool lose_rear = false;
+  unsigned blocked_plans = 0;
+  unsigned backups = 0;
+  unsigned backup_halts = 0;
 };
 
 class ControlledWait : public BT::StatefulActionNode {
@@ -37,6 +43,24 @@ private:
   Scenario& scenario_;
 };
 
+class ControlledBackup : public BT::StatefulActionNode {
+public:
+  ControlledBackup(const std::string& name, const BT::NodeConfig& config, Scenario& scenario)
+  : StatefulActionNode(name, config), scenario_(scenario) {}
+  static BT::PortsList providedPorts() {
+    return {BT::InputPort<double>("backup_dist"), BT::InputPort<double>("backup_speed"),
+            BT::InputPort<double>("time_allowance")};
+  }
+private:
+  NodeStatus onStart() override {
+    if (++scenario_.backups > 1) throw std::runtime_error("Reused the one backup for this goal");
+    return NodeStatus::RUNNING;
+  }
+  NodeStatus onRunning() override { return NodeStatus::FAILURE; }
+  void onHalted() override { ++scenario_.backup_halts; }
+  Scenario& scenario_;
+};
+
 static void check(const std::string& xml, Scenario s, NodeStatus expected,
                   unsigned expected_drives, unsigned expected_waits) {
   BT::BehaviorTreeFactory factory;
@@ -48,6 +72,10 @@ static void check(const std::string& xml, Scenario s, NodeStatus expected,
       return NodeStatus::FAILURE;  // Nav2 goal acknowledgement timed out without a result.
     }
     uint16_t error = s.waits > 0 ? s.replan_error : 0;
+    if (s.backup_possible && s.waits > s.blocked_plans) {
+      ++s.blocked_plans;
+      error = 208;  // Each stopped replan initially fails, the next poll opens the route.
+    }
     node.setOutput("error_code_id", error);
     return error ? NodeStatus::FAILURE : NodeStatus::SUCCESS;
   }, {BT::InputPort<std::string>("goal"), BT::OutputPort<std::string>("path"),
@@ -63,20 +91,23 @@ static void check(const std::string& xml, Scenario s, NodeStatus expected,
   }, {BT::InputPort<std::string>("path"), BT::InputPort<std::string>("controller_id"),
       BT::OutputPort<uint16_t>("error_code_id"), BT::InputPort<int>("server_timeout")});
   factory.registerSimpleCondition("AirportScan", [&](BT::TreeNode& node) {
-    return s.obstruction && node.getInput<std::string>("require").value() == "front_blocked"
+    const auto require = node.getInput<std::string>("require").value();
+    if (require == "rear_clear" && s.backup_possible && !(s.lose_rear && s.backups))
+      return NodeStatus::SUCCESS;
+    return s.obstruction && require == "front_blocked"
       ? NodeStatus::SUCCESS : NodeStatus::FAILURE;
   }, {BT::InputPort<std::string>("require")});
   factory.registerNodeType<ControlledWait>("Wait", std::ref(s));
-  factory.registerSimpleAction("AirportGuardedBackUp", [](BT::TreeNode&) -> NodeStatus {
-    throw std::runtime_error("Unexpected backup in repeated-obstruction test");
-  }, {BT::InputPort<double>("backup_dist"), BT::InputPort<double>("backup_speed"),
-      BT::InputPort<double>("time_allowance")});
+  factory.registerNodeType<ControlledBackup>("AirportGuardedBackUp", std::ref(s));
   auto tree = factory.createTreeFromFile(xml);
   auto status = NodeStatus::RUNNING;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
   while (status == NodeStatus::RUNNING && std::chrono::steady_clock::now() < deadline) {
     status = tree.tickExactlyOnce();
-    if (status == NodeStatus::RUNNING && s.cancel_at_wait && s.waits == s.cancel_at_wait) {
+    if (status == NodeStatus::RUNNING && s.cancel_backup && s.backups) {
+      tree.haltTree();
+      status = tree.rootNode()->status();
+    } else if (status == NodeStatus::RUNNING && s.cancel_at_wait && s.waits == s.cancel_at_wait) {
       tree.haltTree();
       if (s.halts != 1) throw std::runtime_error("Goal cancellation did not halt the pending wait");
       status = tree.rootNode()->status();
@@ -85,6 +116,8 @@ static void check(const std::string& xml, Scenario s, NodeStatus expected,
     }
   }
   std::cout << BT::toStr(status) << ": drives=" << s.drives << " waits=" << s.waits << '\n';
+  if (s.backups != unsigned(s.backup_possible) || s.backup_halts != unsigned(s.lose_rear || s.cancel_backup))
+    throw std::runtime_error("Unexpected backup attempt or halt count");
   if (status != expected || s.drives != expected_drives || s.waits != expected_waits) {
     throw std::runtime_error("Unexpected mission result or retry count");
   }
@@ -116,6 +149,16 @@ int main(int argc, char** argv) {
   Scenario clear = repeated;
   clear.obstruction = false;
   check(argv[1], clear, NodeStatus::FAILURE, 1, 0);
+
+  Scenario backup;
+  backup.failures = 2;
+  backup.backup_possible = true;
+  check(argv[1], backup, NodeStatus::SUCCESS, 3, 2);
+  backup.lose_rear = true;
+  check(argv[1], backup, NodeStatus::SUCCESS, 3, 2);
+  backup.lose_rear = false;
+  backup.cancel_backup = true;
+  check(argv[1], backup, NodeStatus::IDLE, 1, 1);
 
   Scenario planner_timeout = repeated;
   planner_timeout.replan_error = 207;

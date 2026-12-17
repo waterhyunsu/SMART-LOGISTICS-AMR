@@ -10,8 +10,10 @@ enum class View { unknown, clear, blocked };
 inline View sector(const std::vector<float>& ranges, double first, double step,
                    double minimum, double maximum, bool rear) {
   const int half = rear ? 90 : 35;
-  const double distance = rear ? .60 : .95;
-  if (!(step > 0 && step <= .035 && minimum >= 0 && minimum < distance && maximum > distance))
+  // LaserScan uses float32. Comparing .95f to a double .95 treats equality as blocked.
+  const float distance = rear ? .60f : .95f;
+  if (!std::isfinite(maximum) || !(step > 0 && step <= .035 && minimum >= 0 &&
+                                    minimum < distance && maximum > distance))
     return View::unknown;
   std::vector<bool> seen(half + 1);
   bool invalid = false;

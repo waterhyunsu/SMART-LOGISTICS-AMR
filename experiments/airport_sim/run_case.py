@@ -23,6 +23,22 @@ from sim_environment import require_airport_sim
 HERE = Path(__file__).resolve().parent
 
 
+def dispatch_environment(environment):
+    """Give only the SIM D server more time to match its dispatch response reader."""
+    child = environment.copy()
+    if (child.get("FASTRTPS_DEFAULT_PROFILES_FILE") or child.get("FASTDDS_DEFAULT_PROFILES_FILE")
+            or child.get("SKIP_DEFAULT_XML") == "1" or Path("DEFAULT_FASTRTPS_PROFILES.xml").exists()
+            or Path("DEFAULT_FASTDDS_PROFILES.xml").exists()):
+        return child
+    middleware = child.get("RMW_IMPLEMENTATION")
+    if not middleware:
+        from rclpy.utilities import get_rmw_implementation_identifier
+        middleware = get_rmw_implementation_identifier()
+    if middleware == "rmw_fastrtps_cpp":
+        child["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(HERE / "assets" / "dispatch_reply_fastdds.xml")
+    return child
+
+
 def stop(group):
     # Only signal process groups started by this trial.
     try:
@@ -90,12 +106,17 @@ def reserve_costs(snapshot):
 def validate_cached_costs(snapshot):
     from ament_index_python.packages import get_package_share_directory
     from verify_airport import ASSETS, digest
-    from route_optimizer.cost_snapshot import load_snapshot
+    from route_optimizer.cost_snapshot import build_snapshot, load_snapshot
     import yaml
 
-    _, waypoint_ids, costs = load_snapshot(snapshot)
+    revision, waypoint_ids, costs = load_snapshot(snapshot)
     if len(costs) != len(waypoint_ids) ** 2:
         raise ValueError("Airport cost snapshot contains unreachable directed pairs")
+    recordings = snapshot.with_suffix(".recordings.json")
+    if recordings.is_file():
+        raw = json.loads(recordings.read_text())
+        if build_snapshot(raw["metadata"], raw["results"])["cost_revision"] != revision:
+            raise ValueError("Cached airport costs differ from the Nav2 recordings")
     meta = json.loads(snapshot.read_text())["metadata"]
     waypoints = yaml.safe_load((ASSETS / "waypoints.yaml").read_text())["waypoints"]
     stock_params = Path(get_package_share_directory("nav2_bringup")) / "params" / "nav2_params.yaml"
@@ -200,15 +221,26 @@ def main():
         except ValueError as exc:
             parser.error(str(exc))
         root.mkdir(parents=True, exist_ok=True)
+        # Require fresh output paths for this policy. FIFO and optimized
+        # trials may still share a directory and a common cost snapshot.
+        outputs = [result_path.with_suffix(suffix) for suffix in
+                   (".json", ".log", ".trajectory.csv", ".audit.json")]
+        if stopping:
+            outputs.extend(result_path.with_suffix(suffix) for suffix in (
+                ".stationary.csv", ".actions.csv", ".failed.trajectory.csv", ".failed.actions.csv"))
+        outputs.extend(root / f"{prefix}.{stage}.log" for stage in ("launch", "init", "shutdown", "c", "d"))
+        for path in outputs:
+            if path.exists() or path.is_symlink():
+                raise FileExistsError(f"Existing trial output: {path}")
 
         if args.owned_follow_plugin:
             ledger = root / "follow-ownership"
             ledger.mkdir(mode=0o700)
             child_env["MOVEIT_SIM_LEDGER"] = str(ledger)
 
-        def start(owner, cmd, log):
+        def start(owner, cmd, log, *, env=child_env):
             stream = owner.enter_context((root / log).open("x"))
-            proc = subprocess.Popen(cmd, env=child_env, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+            proc = subprocess.Popen(cmd, env=env, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
             owner.callback(stop, proc)
             return proc
 
@@ -254,7 +286,8 @@ def main():
             d_cmd = [check[-1], "d"]
         start(services, [sys.executable, *d_cmd, "--ros-args",
                "-p", "use_sim_time:=true", "-p", "wait_for_nav2_before_dispatch:=true",
-               "-p", f"waypoints_file:={HERE / 'assets' / 'waypoints.yaml'}"], prefix + ".d.log")
+               "-p", f"waypoints_file:={HERE / 'assets' / 'waypoints.yaml'}"], prefix + ".d.log",
+              env=dispatch_environment(child_env))
         scenario = args.policy if limit else "multi"
         with (root / (args.policy + ".log")).open("x") as stream:
             subprocess.run([*check, "mission", scenario, str(snapshot), str(result_path)],
@@ -279,8 +312,11 @@ def save_trip_audit(root, policy):
     from report_runs import audit_current_trial
 
     evidence = audit_current_trial(root, policy, require_bag_loss_trace=True)
-    if policy in ("slot-stop", "one-bag-stop") and "max_yaw_drift_rad" not in evidence["stationary_window"]:
-        raise ValueError("Missing world heading in current stop evidence")
+    if policy in ("slot-stop", "one-bag-stop"):
+        if "max_yaw_drift_rad" not in evidence["stationary_window"]:
+            raise ValueError("Missing world heading in current stop evidence")
+        if "departure_stamp_ns" not in evidence:
+            raise ValueError("Missing G8 departure sample in current stop evidence")
     with (root / f"{policy}.audit.json").open("x") as stream:
         json.dump(evidence, stream, indent=2)
         stream.write("\n")

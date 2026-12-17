@@ -283,3 +283,68 @@ def test_canceled_result_can_include_stop_uncertainty(tmp_path):
     path.write_text(f'[RESULT] {gid} → SUCCEEDED controller stop unconfirmed\n')
     with pytest.raises(ValueError, match='Unrecognized'):
         dispatch_events(path)
+
+
+@pytest.mark.parametrize("violation", ["delivery_before_pickup", "over_capacity"])
+def test_unexecuted_initial_suffix_still_requires_a_feasible_plan(tmp_path, violation):
+    names = ["fifo.json", "fifo.trajectory.csv", "cost_snapshot.json", "fifo.d.log"]
+    with ZipFile(ARCHIVE) as archive:
+        for name in names:
+            (tmp_path / name).write_bytes(archive.read(name))
+    paths = [tmp_path / name for name in names]
+    assert audit(*paths, limit=1)["peak_bags"] == 1
+    doc = json.loads(paths[0].read_text())
+    initial = doc["initial_order"]
+    # The replacement was applied after the first two steps, so the rest
+    # of the original route can be impossible while the executed route is valid.
+    index = 2 if violation == "delivery_before_pickup" else 3
+    initial[index], initial[index+1] = initial[index+1], initial[index]
+    paths[0].write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match="Initial plan"):
+        audit(*paths, limit=1)
+
+
+def test_world_trace_cannot_extend_past_the_claimed_home_arrival(files):
+    summary, trace, _, _ = files
+    doc = json.loads(summary.read_text())
+    with trace.open("a", newline="") as stream:
+        csv.writer(stream).writerow([doc["goals"][-1]["end_ns"] + 30_000_000, 1.0, 0.0])
+    doc["world_samples"] += 1
+    summary.write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match="HOME"):
+        audit(*files)
+
+
+def test_bag_loss_before_half_meter_of_travel_cannot_pass(tmp_path):
+    from report_runs import audit_current_trial
+
+    with ZipFile(ARCHIVE.with_name("slot_stop_inputs.zip")) as archive:
+        for name in ("slot-stop.json", "slot-stop.trajectory.csv", "slot-stop.stationary.csv",
+                     "cost_snapshot.json", "slot-stop.d.log"):
+            (tmp_path / name).write_bytes(archive.read(name))
+    summary = tmp_path / "slot-stop.json"
+    event = json.loads(summary.read_text())
+    assert audit_current_trial(tmp_path, "slot-stop")["arrival_check"] == "world_trajectory"
+    event["departure_stamp_ns"] = event["arrival_stamps_ns"]["S4"]
+    with (tmp_path / "slot-stop.trajectory.csv").open() as stream:
+        event["loss_stamp_ns"] = int(list(csv.DictReader(stream))[1]["stamp_ns"])
+    summary.write_text(json.dumps(event))
+    with pytest.raises(ValueError, match="displacement"):
+        audit_current_trial(tmp_path, "slot-stop")
+
+
+def test_new_stop_audit_needs_the_departure_sample_but_legacy_replay_remains_readable(tmp_path):
+    from report_runs import audit_current_trial
+    from run_case import save_trip_audit
+
+    with ZipFile(ARCHIVE.with_name("owned_release_inputs.zip")) as archive:
+        archive.extractall(tmp_path)
+    assert audit_current_trial(tmp_path, "slot-stop")["arrival_check"] == "world_trajectory"
+    with pytest.raises(ValueError, match="departure"):
+        save_trip_audit(tmp_path, "slot-stop")
+    summary = tmp_path / "slot-stop.json"
+    event = json.loads(summary.read_text())
+    event["departure_stamp_ns"] = event["arrival_stamps_ns"]["S4"]
+    summary.write_text(json.dumps(event))
+    save_trip_audit(tmp_path, "slot-stop")
+    assert (tmp_path / "slot-stop.audit.json").is_file()

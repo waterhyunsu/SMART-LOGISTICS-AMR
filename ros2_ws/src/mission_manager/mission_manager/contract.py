@@ -17,10 +17,10 @@ class MissionState:
         self.steps = {}
         self.pending_request_id = None
         self.handoff_results = {}
+        self.completed = set()
         self.add_steps(steps)
         self.slot_jobs = None
         self.slot_alarm = False
-        self.completed = set()
         self.current = None
         self.waiting = False
         self.active_version = 0
@@ -33,6 +33,8 @@ class MissionState:
 
     def add_steps(self, steps):
         """Register complete pickup/dropoff pairs atomically at order intake."""
+        if self.work_completed:
+            raise ValueError('mission has reached its HOME return or completion phase')
         additions = {}
         jobs = {}
         known_jobs = {s.job_id for s in self.steps.values()}

@@ -1,0 +1,4 @@
+# The SIM handoff compares the exact source bytes on Windows and Linux.
+waypoints.yaml text eol=lf
+maps/*.yaml text eol=lf
+maps/*.pgm -text

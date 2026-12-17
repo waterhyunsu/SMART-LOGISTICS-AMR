@@ -6,6 +6,7 @@
   <maintainer email="waterhyunsu@gmail.com">SMART-LOGISTICS AMR</maintainer>
   <license>TODO</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>action_msgs</depend>
   <depend>behaviortree_cpp</depend>
   <depend>nav2_behavior_tree</depend>
   <depend>nav2_behaviors</depend>

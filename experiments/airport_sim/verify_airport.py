@@ -41,11 +41,17 @@ STARTUP_TIMEOUT = 45
 
 
 def wait(node, predicate, timeout, detail):
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("Wait timeout must be finite and positive")
     deadline = monotonic() + timeout
-    while not predicate():
-        if monotonic() >= deadline:
+    while True:
+        ready = predicate()
+        remaining = deadline - monotonic()
+        if remaining <= 0:
             raise TimeoutError(detail)
-        rclpy.spin_once(node, timeout_sec=0.05)
+        if ready:
+            return
+        rclpy.spin_once(node, timeout_sec=min(.05, remaining))
 
 
 def wait_plan(manager, ready, phase):
@@ -467,6 +473,8 @@ def main():
     mission.add_argument("result", type=Path)
     mission.add_argument("--goal-timeout", type=float, default=240)
     args = parser.parse_args()
+    if args.mode == "mission" and (not math.isfinite(args.goal_timeout) or args.goal_timeout <= 0):
+        parser.error("--goal-timeout must be finite and positive")
     try:
         require_airport_sim()
     except ValueError as exc:

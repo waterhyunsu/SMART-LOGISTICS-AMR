@@ -1,5 +1,6 @@
 #pragma once
 #include "backup_permit.hpp"
+#include <action_msgs/msg/goal_status.hpp>
 #include <behaviortree_cpp/action_node.h>
 
 namespace airport_backup {
@@ -11,15 +12,25 @@ public:
   using Base::Base;
 
   BT::NodeStatus tick() override {
-    const auto status = Base::tick();
-    if (status != BT::NodeStatus::RUNNING) {
+    using Goal = action_msgs::msg::GoalStatus;
+    try {
+      const auto status = Base::tick();
+      if (status != BT::NodeStatus::RUNNING || this->future_goal_handle_ || !this->goal_handle_) {
+        permit_.revoke();
+        return status;
+      }
+      const auto state = this->goal_handle_->get_status();
+      if (state != Goal::STATUS_ACCEPTED && state != Goal::STATUS_EXECUTING) {
+        permit_.revoke();
+      } else if (!permit_.renew(this->goal_handle_->get_goal_id())) {
+        halt();
+        return BT::NodeStatus::FAILURE;
+      }
+      return status;
+    } catch (...) {
       permit_.revoke();
-    } else if (!this->future_goal_handle_ && this->goal_handle_ &&
-               !permit_.renew(this->goal_handle_->get_goal_id())) {
-      halt();
-      return BT::NodeStatus::FAILURE;
+      throw;
     }
-    return status;
   }
 
   void halt() override {

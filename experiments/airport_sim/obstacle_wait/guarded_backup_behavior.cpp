@@ -30,15 +30,13 @@ public:
     const auto now = std::chrono::steady_clock::now();
     CycleLock lock(/* nonblocking = */ true);
     if (authorized(lock, id_)) {
-      if (!scan_->permits_backup()) {
-        stopRobot();
-        return {Status::FAILED, BackUpActionResult::COLLISION_AHEAD};
-      }
-      awaiting_permit_ = false;
-      deadline_ = now + heartbeat_limit;
-      // Includes the native costmap prediction, timeout and velocity publication.
-      return checked_motion([this] { return BackUp::onCycleUpdate(); },
-                            [this] { stopRobot(); });
+      return checked_motion([this, now]() -> Result {
+        if (!scan_->permits_backup()) return {Status::FAILED, BackUpActionResult::COLLISION_AHEAD};
+        awaiting_permit_ = false;
+        deadline_ = now + heartbeat_limit;
+        // Includes the native costmap prediction, timeout and velocity publication.
+        return BackUp::onCycleUpdate();
+      }, [this] { stopRobot(); });
     }
     if (!awaiting_permit_) stopRobot();
     // A paused permit owner must never pin the velocity thread at flock().

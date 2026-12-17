@@ -172,3 +172,32 @@ def test_handoff_transition_reports_only_new_durable_completion(database):
         assert state.handoff_transition(*args) == ('accepted', True)
         assert state.handoff_transition(*args) == ('accepted', False)
         assert state.handoff_transition('done', state.mission_id, 'one-d') == ('conflict', False)
+
+
+def test_restart_checks_current_pickup_against_lower_limit_without_sensors(tmp_path):
+    path = tmp_path / 'capacity.sqlite'
+    with manager(path) as node:
+        state = node.state
+        state.add_steps(job('one') + job('two'))
+        result = mock_optimizer(state.request('HOME', 'r1'))
+        result.ordered_step_ids = ['one-p', 'two-p', 'one-d', 'two-d']
+        assert state.apply(result)
+        assert node.claim_next_goal().step_id == 'one-p'
+        assert node.arrive('one-p')
+        assert FakeWeb(node).send('loaded') == 'accepted'
+        claim = node.claim_next_goal()
+        assert claim.step_id == 'two-p'
+
+    context = Context()
+    context.init(args=[])
+    try:
+        with pytest.raises(ValueError, match='stored claim exceeds payload limit'):
+            restored = MissionManager(context=context, parameter_overrides=[
+                Parameter('database_path', value=str(path)), Parameter('max_payload_bags', value=1)])
+            restored.destroy_node()
+    finally:
+        context.shutdown()
+
+    with manager(path) as node:
+        assert node.current_goal() == claim and node.state.recovery_required
+        assert node.state.onboard_jobs() == {'one'}

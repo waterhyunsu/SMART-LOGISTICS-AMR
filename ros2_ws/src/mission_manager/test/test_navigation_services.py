@@ -160,6 +160,19 @@ def test_gate1_separate_processes(tmp_path, monkeypatch, mode, result_error, d_a
                 until(executor, lambda: adapter.lookup_client.service_is_ready())
                 lookup = adapter.lookup()
                 until(executor, lambda: adapter.last_report is not None)
+                # Discovery can precede matching the new D response writer.
+                # The gateway polls recovery read-only. On a lost first reply,
+                # require a hold, then verify UNKNOWN with a fresh check ID.
+                if adapter.last_report.observation is NavigationObservation.TIMEOUT:
+                    assert adapter.last_report.lookup == lookup
+                    assert node.state.recovery_required and node.state.nav_goal_id == goal_id
+                    assert adapter.approve_retry(lookup, explicitly_approved=True) is None
+                    assert not adapter.dispatch(node.current_goal())
+                    first, lookup = lookup, adapter.lookup()
+                    assert lookup.nav_goal_id == goal_id
+                    assert lookup.check.check_id != first.check.check_id
+                    until(executor, lambda: adapter.last_report is not None)
+                assert adapter.last_report.lookup == lookup
                 assert adapter.last_report.observation is NavigationObservation.UNKNOWN
                 assert adapter.approve_retry(lookup, explicitly_approved=True) is None
                 assert not adapter.dispatch(node.current_goal())

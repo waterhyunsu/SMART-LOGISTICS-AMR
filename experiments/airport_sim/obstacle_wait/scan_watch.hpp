@@ -9,7 +9,8 @@ namespace airport_backup {
 using Scan = sensor_msgs::msg::LaserScan;
 
 inline View scan_sector(const Scan* scan, const rclcpp::Time& now, bool rear) {
-  if (!scan || scan->header.frame_id != "base_scan" || scan->header.stamp.sec < 0)
+  if (!scan || scan->header.frame_id != "base_scan" ||
+      scan->header.stamp.sec < 0 || scan->header.stamp.nanosec >= 1000000000U)
     return View::unknown;
   const auto age = now - rclcpp::Time(scan->header.stamp, now.get_clock_type());
   if (age.nanoseconds() < 0 || age.seconds() > .65) return View::unknown;

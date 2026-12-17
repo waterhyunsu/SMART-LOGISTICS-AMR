@@ -81,6 +81,17 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'exactly one'):
             self.check(log=SEND + '\n' + SEND)
 
+    def test_rejects_duplicate_sends_joined_by_log_buffering(self):
+        with self.assertRaisesRegex(ValueError, 'exactly one'):
+            self.check(log=SEND + SEND)
+
+    def test_incomplete_or_mistyped_evidence_cannot_prove_arrival(self):
+        for position in ((), (1.,), (1., -.5, .0), (True, -.5)):
+            with self.subTest(position=position), self.assertRaisesRegex(ValueError, 'position'):
+                self.check(position=position)
+        with self.assertRaisesRegex(ValueError, 'waiting_confirmation'):
+            self.check(waiting='false')
+
     def test_rejects_missing_or_mismatched_d_uuid(self):
         with self.assertRaisesRegex(ValueError, 'exactly one'):
             self.check(log='')
@@ -138,6 +149,18 @@ class ConfigureTests(unittest.TestCase):
                     load_config(self.write())
                 finally:
                     self.config = original
+
+    def test_map_to_itself_is_not_a_robot_position(self):
+        for frame in ('map', ' ', ' base_link'):
+            self.config['base_frame'] = frame
+            with self.subTest(frame=frame), self.assertRaisesRegex(ValueError, 'base_frame'):
+                load_config(self.write())
+
+    def test_ambiguous_settings_do_not_pass_configuration_check(self):
+        path = self.write()
+        path.write_text('{"waypoint":{"id":"OTHER","pose":[1,2,3]},' + path.read_text()[1:])
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            load_config(path)
 
     def test_default_execution_only_validates_configuration(self):
         self.config['sim_command'][0] = 'this-executable-does-not-exist'

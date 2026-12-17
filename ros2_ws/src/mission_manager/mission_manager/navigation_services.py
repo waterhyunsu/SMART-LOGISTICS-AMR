@@ -5,6 +5,7 @@ start a dispatch or explicitly approve a retry.
 """
 from dataclasses import dataclass
 from math import isfinite
+import sqlite3
 from time import monotonic
 from uuid import uuid4
 
@@ -42,7 +43,7 @@ def _response(future):
 class _PendingLookup:
     request: object
     future: object
-    deadline: float
+    started_at: float
 
     def matched_response(self, context):
         response = _response(self.future)
@@ -56,8 +57,9 @@ class _PendingLookup:
 class _Dispatch:
     ticket: DispatchTicket
     receipt: object
-    deadline: float
+    started_at: float
     accepted: bool = False
+    pending_arrival: bool = False
     event_seq: int = 0
     next_lookup_at: float = 0.0
     lookup: _PendingLookup | None = None
@@ -89,19 +91,20 @@ class NavigationServices:
         self._lookup = None
         self.last_report = None
 
-    def dispatch(self, goal):
+    def dispatch(self, goal, *, prepared=None):
         """Send a claimed goal once. True means the ROS request was submitted."""
         if not self.dispatch_client.service_is_ready():
             return False
-        ticket = self.boundary.prepare_dispatch(goal)
-        if ticket is None:
+        ticket = self.boundary.prepare_dispatch(goal) if prepared is None else prepared
+        if not isinstance(ticket, DispatchTicket) or ticket.goal != goal:
             return False
 
         def send(ticket):
             self._refused_before_send = None
             request = DispatchGoal.Request(**_execution_context(ticket.goal, ticket.nav_goal_id))
+            started_at = monotonic()
             future = self.dispatch_client.call_async(request)
-            self._dispatch = _Dispatch(ticket, future, monotonic() + self.timeout)
+            self._dispatch = _Dispatch(ticket, future, started_at)
 
         try:
             return self.boundary.submit_once(ticket, send)
@@ -129,11 +132,12 @@ class NavigationServices:
         if not self.lookup_client.service_is_ready():
             return None
         request = LookupGoal.Request(check_id=check_id, **context)
+        started_at = monotonic()
         try:
             future = self.lookup_client.call_async(request)
         except Exception:
             return None
-        return _PendingLookup(request, future, monotonic() + self.timeout)
+        return _PendingLookup(request, future, started_at)
 
     def approve_retry(self, lookup, *, explicitly_approved=False):
         """Approve one new attempt after a matching absence report, without sending."""
@@ -158,7 +162,8 @@ class NavigationServices:
         if self.request_stop is not None:
             state = self.manager.state
             gid = state.nav_goal_id
-            if gid and not state.waiting and (
+            # A locally prepared UUID has not reached D. Restart loses this proof.
+            if gid and not state.waiting and self.boundary.prepared_ticket() is None and (
                     self._stopping == gid or not self.manager.motion_ready()):
                 if self._stopping != gid:
                     # A restart or an unrelated recovery must not become a bag retry.
@@ -200,7 +205,7 @@ class NavigationServices:
             if active.lookup is None:
                 self._hold_after_active_lookup(active, 'lookup unavailable')
             return
-        if now >= pending.deadline:
+        if not 0 <= now - pending.started_at < self.timeout:
             self._hold_after_active_lookup(active, 'lookup timed out')
             return
         if not pending.future.done():
@@ -226,7 +231,7 @@ class NavigationServices:
         if active is None:
             return
         awaiting_acceptance = active.receipt is not None or not active.accepted
-        if ((awaiting_acceptance and monotonic() >= active.deadline)
+        if ((awaiting_acceptance and not 0 <= monotonic() - active.started_at < self.timeout)
                 or (not self.dispatch_client.service_is_ready()
                     and not self.lookup_client.service_is_ready())):
             self._hold_dispatch(active)
@@ -244,8 +249,22 @@ class NavigationServices:
                 self._refused_before_send = active.ticket
             if (response.result not in (DispatchGoal.Response.RESULT_ACCEPTED,
                                         DispatchGoal.Response.RESULT_DUPLICATE)
-                    or response.goal_state == DispatchGoal.Response.STATE_UNCERTAIN):
+                    or response.goal_state not in (DispatchGoal.Response.STATE_SENT,
+                                                   DispatchGoal.Response.STATE_ACTIVE,
+                                                   DispatchGoal.Response.STATE_SUCCEEDED)):
                 self._hold_dispatch(active)
+            elif active.pending_arrival:
+                self._apply_arrival(active)
+
+    def _apply_arrival(self, active):
+        try:
+            if self.boundary.observe(active.ticket, NavigationObservation.ARRIVED):
+                self._finish_dispatch(active)
+                return True
+        except sqlite3.Error as error:
+            self.manager.get_logger().error(f'Could not store arrival: {error}')
+        self._hold_dispatch(active)
+        return False
 
     def _finish_dispatch(self, active):
         if active.receipt is not None:
@@ -261,6 +280,10 @@ class NavigationServices:
     def _report_event(self, request, response):
         self._check_stop()
         self._poll_dispatch()
+        # A ready or expired lookup may be waiting for its timer tick. Consume
+        # it before accepting an arrival, without issuing another lookup here.
+        if self._dispatch is not None and self._dispatch.lookup is not None:
+            self._poll_active_lookup()
         active = self._dispatch
         goal = self.manager.current_goal()
         if (active is None or goal != active.ticket.goal
@@ -275,10 +298,16 @@ class NavigationServices:
         if event == request.EVENT_ACCEPTED:
             active.accepted = True
         elif event == request.EVENT_SUCCEEDED:
-            if not self.boundary.observe(active.ticket, NavigationObservation.ARRIVED):
+            if not active.accepted or request.nav2_error_code != 0:
+                self._hold_dispatch(active)
+                response.reason = 'unconfirmed acceptance or inconsistent navigation result'
+                return response
+            if active.receipt is not None:
+                # The event and the dispatch receipt travel over different services.
+                active.pending_arrival = True
+            elif not self._apply_arrival(active):
                 response.reason = 'arrival did not apply'
                 return response
-            self._finish_dispatch(active)
         elif event in (request.EVENT_REJECTED, request.EVENT_ABORTED,
                        request.EVENT_CANCELED, request.EVENT_UNCERTAIN):
             self._hold_dispatch(active)
@@ -293,7 +322,7 @@ class NavigationServices:
         if self._lookup is None:
             return
         lookup, pending = self._lookup
-        if monotonic() >= pending.deadline:
+        if not 0 <= monotonic() - pending.started_at < self.timeout:
             self.lookup_client.remove_pending_request(pending.future)
             self._record_lookup(lookup, NavigationObservation.TIMEOUT)
         elif pending.future.done():
@@ -316,10 +345,15 @@ class NavigationServices:
 
     def _record_lookup(self, lookup, observation, no_pending_dispatch=False):
         # Bound the age from the request, including time spent awaiting D.
-        self._lookup_started = self._lookup[1].deadline - self.timeout if self._lookup else monotonic()
+        self._lookup_started = self._lookup[1].started_at if self._lookup else monotonic()
         self._lookup = None
         if observation is NavigationObservation.NO_ACTIVE_GOAL and not no_pending_dispatch:
             observation = NavigationObservation.UNKNOWN
         report = RecoveryReport(lookup, observation, no_pending_dispatch)
-        self.boundary.handle_recovery_report(report)
+        try:
+            self.boundary.handle_recovery_report(report)
+        except sqlite3.Error as error:
+            self.manager.get_logger().error(f'Could not store recovery observation: {error}')
+            report = RecoveryReport(lookup, NavigationObservation.UNKNOWN)
+            self.boundary.handle_recovery_report(report)
         self.last_report = report

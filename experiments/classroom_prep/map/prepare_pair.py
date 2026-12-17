@@ -21,7 +21,10 @@ def make_scenario(waypoints, map_name):
     points = {}
     for name in ("HOME", "S1"):
         pose = waypoints[name]
-        points[name] = [pose["x"], pose["y"], math.degrees(pose["yaw"])]
+        yaw_deg = math.degrees(pose["yaw"])
+        if not math.isfinite(yaw_deg):
+            raise ValueError(f"{name}의 방향을 도 단위로 변환할 수 없습니다")
+        points[name] = [pose["x"], pose["y"], yaw_deg]
     return {
         "scenario_set": "classroom_home_s1",
         "map": {"name": map_name, "yaml": "map.yaml", "frame_id": "map"},

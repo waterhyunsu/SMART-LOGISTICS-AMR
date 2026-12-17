@@ -195,3 +195,19 @@ def test_capacity_blocks_previously_approved_unsafe_plan_at_claim(endpoints):
     assert manager.state.apply(response)
     assert manager.claim_next_goal() is None
     assert manager.state.current is None and manager.state.active_version == 1
+
+
+@pytest.mark.parametrize('success', [True, False])
+def test_optimizer_timer_survives_sqlite_write_failure(endpoints, success):
+    manager, server, client, remote = endpoints
+    server.overrides = {'success': success}
+    initial = manager.register_jobs(job('one'), 'HOME', 'r1')
+    manager.state.db.execute('PRAGMA query_only=ON')
+    until(lambda: manager.plan_status == 'failed', client, remote)
+    assert manager.state.active_version == 0 and manager.claim_next_goal() is None
+
+    manager.state.db.execute('PRAGMA query_only=OFF')
+    server.overrides.clear()
+    assert manager.request_plan('HOME', 'r1') > initial
+    until(lambda: manager.plan_status == 'applied', client, remote)
+    assert manager.claim_next_goal().step_id == 'one-p'

@@ -172,3 +172,77 @@ def test_occupied_stop_does_not_generate_pair(maps, tmp_path):
         main(["--files", *map(str, maps), str(out)])
     assert exc.value.code != 0
     assert not out.exists()
+
+
+@pytest.mark.parametrize(("s1", "cell", "shade", "reason"), [
+    ("x: 0.10, y: 0.075", 1, 205, "미확인"),  # x: column 2 -> 1
+    ("x: 0.125, y: 0.05", 5, 0, "점유"),    # y: row 0 -> 1
+])
+def test_float32_resolution_can_select_another_cell(maps, tmp_path, s1, cell, shade, reason):
+    from .prepare_pair import main
+
+    meta, stops = maps
+    replace(meta, "0.5", "0.05")
+    replace(meta, "[-1, -1, 0]", "[0, 0, 0]")
+    replace(stops, "x: -0.75, y: -0.75", "x: 0.025, y: 0.025")
+    replace(stops, "x: 0.25, y: -0.25", s1)
+    raster = bytearray([254] * 6)
+    raster[cell] = shade
+    meta.with_suffix(".pgm").write_bytes(b"P5\n3 2\n255\n" + raster)
+    with pytest.raises(ValueError, match=f"float32.*S1.*{reason}"):
+        check(*maps)
+    out = tmp_path / "pair"
+    with pytest.raises(SystemExit) as exc:
+        main(["--files", *map(str, maps), str(out)])
+    assert exc.value.code != 0
+    assert not out.exists()
+
+
+def test_separate_cells_may_coincide_after_float32_rounding(maps):
+    meta, stops = maps
+    replace(meta, "0.5", "0.05")
+    replace(meta, "[-1, -1, 0]", "[0, 0, 0]")
+    replace(stops, "x: -0.75, y: -0.75", "x: 0.075, y: 0.025")
+    replace(stops, "x: 0.25, y: -0.25", "x: 0.10, y: 0.025")
+    with pytest.raises(ValueError, match="float32.*같은 셀"):
+        check(*maps)
+
+
+@pytest.mark.parametrize("raster", [
+    # The extra LF becomes the first pixel and can shift an occupied S1 to a free cell.
+    b"P5\r\n3 2\r\n255\r\n" + bytes([254, 254, 254, 254, 0, 254]),
+    b"P5\n3 2\n100\n" + bytes([254] * 6),
+    b"P2\n3 2\n255\n254 254 254 254 254 254 0\n",
+])
+def test_inconsistent_pgm_cannot_certify_a_waypoint(maps, tmp_path, raster):
+    from .prepare_pair import main
+
+    meta, stops = maps
+    replace(stops, "x: 0.25, y: -0.25", "x: -0.25, y: -0.75")
+    meta.with_suffix(".pgm").write_bytes(raster)
+    with pytest.raises(ValueError, match="PGM"):
+        check(meta, stops)
+    out = tmp_path / "pair"
+    with pytest.raises(SystemExit):
+        main(["--files", *map(str, maps), str(out)])
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("raster", [
+    b"P5\n# comment\n3 2\n255\n" + bytes([10, 32, 254, 254, 0, 254]),
+    b"P2\n3 2\n255\n10 32 254\n# bottom\n254 0 254\n",
+])
+def test_pgm_header_ends_before_the_first_pixel(maps, raster):
+    meta, stops = maps
+    meta.with_suffix(".pgm").write_bytes(raster)
+    assert check(meta, stops)["pixel_from_top_left"]["S1"] == (2, 0)
+
+
+def test_unrepresentable_degree_conversion_leaves_no_partial_output(maps, tmp_path):
+    from .prepare_pair import main
+
+    replace(maps[1], "yaw: 0", "yaw: 1.0e+308")
+    out = tmp_path / "pair"
+    with pytest.raises(SystemExit):
+        main(["--files", *map(str, maps), str(out)])
+    assert not out.exists()

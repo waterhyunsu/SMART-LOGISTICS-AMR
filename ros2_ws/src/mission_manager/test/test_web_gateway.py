@@ -326,3 +326,190 @@ def test_handoff_before_optimizer_reply_waits_for_full_plan(endpoints):
     web.advance()
     assert len(sends) == 2 and sends[-1].plan_version == 2
     assert node.state.order == ['B-PICKUP', 'B-DROPOFF']
+
+
+def ready_bridge():
+    from mission_manager.web_gateway import WebMission
+
+    services = {name: True for name in ('optimizer', 'dispatch', 'lookup', 'stop')}
+    sends = []
+
+    def service(name):
+        return SimpleNamespace(service_is_ready=lambda: services[name])
+
+    state = SimpleNamespace(
+        mission_id='m', cost_revision='r', steps={'s': None}, completed=set(), current=None,
+        order=['s'], waiting=False, nav_goal_id=None, recovery_required=False)
+    manager = SimpleNamespace(
+        state=state, mission_status='active', devices_ready=lambda: True, payload_ready=lambda: True,
+        optimizer=service('optimizer'), current_goal=lambda: None, claim_next_goal=lambda: 'goal')
+    nav = SimpleNamespace(dispatch_client=service('dispatch'), lookup_client=service('lookup'),
+                          dispatch=lambda goal: sends.append(goal) or True)
+    web = WebMission(manager, nav, 'r', {'HOME'}, stop_available=lambda: services['stop'])
+    return web, services, sends
+
+
+@pytest.mark.parametrize('service', ['optimizer', 'dispatch', 'lookup', 'stop'])
+@pytest.mark.parametrize('duplicate_run', [False, True])
+def test_service_lost_before_dispatch_needs_fresh_run(service, duplicate_run):
+    web, services, sends = ready_bridge()
+    assert web.run('m')['outcome'] == 'accepted'
+    assert web.run('m')['outcome'] == 'accepted'
+    services[service] = False
+    if duplicate_run:
+        assert web.run('m')['outcome'] == 'rejected'
+    else:
+        web.advance()
+    services[service] = True
+    web.advance()
+    assert sends == [] and not web.authorized
+    assert web.run('m')['outcome'] == 'accepted'
+    web.advance()
+    assert sends == ['goal']
+
+
+def test_dispatch_refused_before_send_needs_fresh_run():
+    web, _, sends = ready_bridge()
+    assert web.run('m')['outcome'] == 'accepted'
+    dispatch = web.navigation.dispatch
+    web.navigation.dispatch = lambda goal: False
+    web.advance()
+    web.navigation.dispatch = dispatch
+    web.advance()
+    assert sends == [] and not web.authorized
+    assert web.run('m')['outcome'] == 'accepted'
+    web.advance()
+    assert sends == ['goal']
+
+
+def test_replan_commit_failure_retries_from_durable_handoff(endpoints):
+    import sqlite3
+
+    node, server, executor, optimizer = endpoints
+    sends = []
+    web = airport_bridge(node, sends)
+    mid = node.state.mission_id
+    web.register(mid, 'A', 'S1', 'G2')
+    until(lambda: node.plan_status == 'applied', executor, optimizer)
+    assert web.run(mid)['outcome'] == 'accepted'
+    web.advance()
+    web.register(mid, 'B', 'S2', 'G1')
+    until(lambda: node.plan_status == 'deferred', executor, optimizer)
+    assert node.arrive('A-PICKUP')
+
+    # Fail only the new plan write, after the operator event is committed.
+    node.state.db.execute("""
+        CREATE TRIGGER fail_plan BEFORE UPDATE ON mission
+        WHEN json_extract(NEW.snapshot, '$.active_version') = 2
+        BEGIN SELECT RAISE(ABORT, 'plan not saved'); END
+    """)
+    with pytest.raises(sqlite3.DatabaseError, match='plan not saved'):
+        web.handoff(mid, 'A-PICKUP', 'loaded')
+    node.state.db.execute('DROP TRIGGER fail_plan')
+    assert web.handoff(mid, 'A-PICKUP', 'loaded')['outcome'] == 'accepted'
+    assert node.state.completed == {'A-PICKUP'} and node.state.active_version == 1
+    web.advance()
+    assert len(sends) == 1 and not web.authorized
+    assert web.run(mid)['outcome'] == 'rejected'
+    until(lambda: node.plan_status == 'applied', executor, optimizer)
+    assert server.requests[-1].start_waypoint_id == 'S1'
+    assert server.requests[-1].completed_step_ids == ['A-PICKUP']
+    assert web.run(mid)['outcome'] == 'accepted'
+    web.advance()
+    assert len(sends) == 2 and sends[-1].plan_version == 2
+    assert sends[-1].step_id == 'A-DROPOFF' and node.state.order == ['B-PICKUP', 'B-DROPOFF']
+
+
+def test_claim_write_failure_revokes_run_until_operator_retries(endpoints):
+    node, _, executor, optimizer = endpoints
+    sends = []
+    web = airport_bridge(node, sends)
+    mid = node.state.mission_id
+    web.register(mid, 'A', 'S1', 'G2')
+    until(lambda: node.plan_status == 'applied', executor, optimizer)
+    assert web.run(mid)['outcome'] == 'accepted'
+    node.state.db.execute('PRAGMA query_only=ON')
+    web.advance()
+    assert not web.authorized and not sends and node.current_goal() is None
+
+    node.state.db.execute('PRAGMA query_only=OFF')
+    web.advance()
+    assert not sends
+    assert web.run(mid)['outcome'] == 'accepted'
+    web.advance()
+    assert len(sends) == 1 and sends[0].step_id == 'A-PICKUP'
+
+
+def test_uuid_write_failure_never_sends_before_new_run(endpoints, monkeypatch):
+    from mission_manager.navigation_services import NavigationServices
+    from mission_manager.web_gateway import WebMission
+
+    node, _, executor, optimizer = endpoints
+    nav = NavigationServices(node)
+    sent = []
+    for client in (nav.dispatch_client, nav.lookup_client):
+        monkeypatch.setattr(client, 'service_is_ready', lambda: True)
+    monkeypatch.setattr(nav.dispatch_client, 'call_async', lambda req: sent.append(req.nav_goal_id))
+    web = WebMission(node, nav, 'r1', {'HOME', 'S1', 'G2'})
+    mid = node.state.mission_id
+    web.register(mid, 'A', 'S1', 'G2')
+    until(lambda: node.plan_status == 'applied', executor, optimizer)
+    assert web.run(mid)['outcome'] == 'accepted'
+    node.state.db.execute("""
+        CREATE TRIGGER fail_bind BEFORE UPDATE ON mission
+        WHEN json_extract(NEW.snapshot, '$.nav_goal_id') IS NOT NULL
+        BEGIN SELECT RAISE(ABORT, 'UUID not saved'); END
+    """)
+    web.advance()
+    assert not web.authorized and not sent
+    assert node.state.current == 'A-PICKUP' and node.state.nav_goal_id is None
+    node.state.db.execute('DROP TRIGGER fail_bind')
+    web.advance()
+    assert not sent
+    assert web.run(mid)['outcome'] == 'accepted'
+    web.advance()
+    web.advance()
+    assert node.state.nav_goal_id and sent == [node.state.nav_goal_id]
+
+
+@pytest.mark.parametrize('already_moving', [False, True])
+def test_registration_retries_after_request_write_failure(endpoints, already_moving):
+    import sqlite3
+
+    node, server, executor, optimizer = endpoints
+    sends = []
+    web = airport_bridge(node, sends)
+    mid = node.state.mission_id
+    if already_moving:
+        web.register(mid, 'A', 'S1', 'G2')
+        until(lambda: node.plan_status == 'applied', executor, optimizer)
+        assert web.run(mid)['outcome'] == 'accepted'
+        web.advance()
+        web.register(mid, 'B', 'S2', 'G1')
+        until(lambda: node.plan_status == 'deferred', executor, optimizer)
+
+    goal = node.current_goal()
+    issued = node.state.latest_request_id
+    node.state.db.execute("""
+        CREATE TRIGGER fail_request BEFORE UPDATE ON mission
+        WHEN json_extract(NEW.snapshot, '$.latest_request_id') >
+             json_extract(OLD.snapshot, '$.latest_request_id')
+        BEGIN SELECT RAISE(ABORT, 'request not saved'); END
+    """)
+    with pytest.raises(sqlite3.DatabaseError, match='request not saved'):
+        web.register(mid, 'C', 'S1', 'G1')
+    node.state.db.execute('DROP TRIGGER fail_request')
+
+    # Retrying the same unconfirmed order must actually schedule a full route.
+    assert web.register(mid, 'C', 'S1', 'G1')['outcome'] == 'accepted'
+    assert node.request is not None and node.request.request_id == issued + 1
+    assert node.current_goal() == goal
+    assert web.register(mid, 'C', 'S1', 'G1')['outcome'] == 'accepted'
+    until(lambda: node.plan_status == ('deferred' if goal else 'applied'), executor, optimizer)
+    assert len(server.requests) == issued + 1
+    if goal:
+        assert node.arrive(goal.step_id)
+        assert web.handoff(mid, goal.step_id, 'loaded')['outcome'] == 'accepted'
+        assert sends == [goal]
+    assert set(node.state.order) == web._pending()
+    assert node.state.order[-2:] == ['C-PICKUP', 'C-DROPOFF']

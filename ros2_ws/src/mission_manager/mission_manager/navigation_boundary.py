@@ -33,7 +33,8 @@ class NavigationDispatchBoundary:
 
     def __init__(self, manager):
         self.manager = manager
-        self._prepared = set()
+        self._prepared = None
+        self._submitted = None
         self._lookup = None
         self._absence = None
 
@@ -47,8 +48,18 @@ class NavigationDispatchBoundary:
             return None
         nav_goal_id = uuid4().hex
         state.bind_nav_goal(goal.attempt_id, nav_goal_id)
-        self._prepared.add(nav_goal_id)
-        return DispatchTicket(goal, nav_goal_id)
+        self._prepared = DispatchTicket(goal, nav_goal_id)
+        return self._prepared
+
+    def prepared_ticket(self):
+        """Only this live boundary can prove that its current UUID was never sent."""
+        ticket = self._prepared
+        state = self.manager.state
+        if (ticket is None or state.recovery_required or state.waiting
+                or ticket.nav_goal_id != state.nav_goal_id
+                or ticket.goal != self.manager.current_goal()):
+            return None
+        return ticket
 
     def submit_once(self, ticket, sender):
         """Invoke the D sender once; invocation does NOT prove Nav2 accepted it.
@@ -56,14 +67,11 @@ class NavigationDispatchBoundary:
         Even if sending throws, do not automatically retry the same ticket.
         Reconcile with D before authorizing a new execution attempt.
         """
-        if (not isinstance(ticket, DispatchTicket)
-                or ticket.nav_goal_id not in self._prepared
-                or not self.manager.motion_ready()
-                or self.manager.state.recovery_required
-                or ticket.goal != self.manager.current_goal()
-                or self.manager.state.nav_goal_id != ticket.nav_goal_id):
+        if (not isinstance(ticket, DispatchTicket) or ticket != self.prepared_ticket()
+                or not self.manager.motion_ready()):
             return False
-        self._prepared.remove(ticket.nav_goal_id)
+        self._prepared = None
+        self._submitted = ticket
         try:
             sender(ticket)
         except Exception:
@@ -73,13 +81,13 @@ class NavigationDispatchBoundary:
 
     def report_dispatch_uncertain(self, ticket):
         """Hold the current attempt after send failure or an inconclusive acceptance."""
-        if not isinstance(ticket, DispatchTicket) or ticket.nav_goal_id in self._prepared:
+        if not isinstance(ticket, DispatchTicket) or ticket == self._prepared:
             return False
         return self.manager.require_dispatch_recovery(ticket.goal, ticket.nav_goal_id)
 
     def observe(self, ticket, observation):
-        """Ignore any result not matching the current attempt AND Nav2 UUID."""
-        if (not isinstance(ticket, DispatchTicket)
+        """UUID persistence alone is not evidence that this boundary sent the goal."""
+        if (not isinstance(ticket, DispatchTicket) or ticket != self._submitted
                 or ticket.goal != self.manager.current_goal()
                 or self.manager.state.recovery_required
                 or self.manager.state.nav_goal_id != ticket.nav_goal_id):

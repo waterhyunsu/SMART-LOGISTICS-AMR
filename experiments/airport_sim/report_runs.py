@@ -85,12 +85,23 @@ def audit(summary, trace, snapshot, dispatch_log, expected_steps=None, *,
     start = goals[0]["start_ns"]
     require(start in positions and math.dist(positions[start], (home["x"], home["y"])) <= 0.25,
             "First measured leg must start at HOME")
+    require(stamps[-1] == goals[-1]["end_ns"], "World trace extends beyond the final HOME goal")
     previous, onboard = "HOME", set()
     peak = 0
     values = {k: 0.0 for k in ("planned_m", "planned_empty_m", "sim_driven_m", "sim_empty_m")}
     first_delivery = next(i for i, g in enumerate(goals) if g["step"].endswith("-drop"))
     initial = run["initial_order"]
     require(Counter(initial) == Counter(required_steps[:-2]), "Initial plan does not cover initial orders")
+    # Also check the suffix that was replaced at the first delivery.
+    initial_load = set()
+    for step in initial:
+        job, kind = step.rsplit("-", 1)
+        if kind == "pickup":
+            require(len(initial_load) < limit, "Initial plan exceeds bag capacity")
+            initial_load.add(job)
+        else:
+            require(job in initial_load, "Initial plan delivers before pickup")
+            initial_load.remove(job)
     if expected_initial is not None:
         require(initial == expected_initial, "Initial plan differs from the cost-table comparison")
     require(initial[:first_delivery + 1] == steps[:first_delivery + 1],
@@ -251,6 +262,13 @@ def bag_loss_motion(root, evidence, stationary, trace):
     positions = dict(samples)
     require(all(type(s) is int and s in positions for s in (*arrivals.values(), loss)),
             "Missing bag loss or arrival sample")
+    # Current recordings mark the exact post-handoff sample used to trigger loss.
+    if "departure_stamp_ns" in evidence:
+        departure = evidence["departure_stamp_ns"]
+        require(type(departure) is int and departure in positions and arrivals["S4"] <= departure < loss,
+                "Invalid G8 departure sample")
+        require(math.dist(positions[departure][:2], positions[loss][:2]) >= .5,
+                "Insufficient displacement before bag loss")
     begin, end = stationary[0][0], stationary[-1][0]
     require(samples[0][0] == arrivals["S4"] < loss and begin - loss >= 2_000_000_000
             and end < arrivals["G8"] < arrivals["HOME"] == samples[-1][0],
