@@ -305,3 +305,43 @@ def test_previous_mission_run_result_cannot_announce_approval_in_new_mission(mak
             page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
         assert "허용됨" not in page.locator("#form-msg").inner_text()
         assert page.locator("#run-btn").is_enabled()
+
+
+@pytest.mark.parametrize("path,screen", [("/", "S"), ("/handoff", "H")])
+def test_reconnect_delayed_first_frame_cannot_undo_new_socket_refresh(
+        make_client, mock_a, path, screen):
+    mock_a.bag_sensors = True
+    http = make_client(mock_a)
+    mission, step = waiting_step(http, mock_a)
+    mock_a.set_sensor(1, True)
+    old = {**http.get("/api/state").json(), "read_id": 1000}
+    with dashboard(http, path, None, clock=True) as (page, streams, button):
+        page.wait_for_function(f"{screen}.sock?.readyState === 1")
+        streams[0].send(json.dumps(old))
+        pending = []
+        page.route("**/api/handoffs", lambda route: pending.append(route))
+        with page.expect_request("**/api/handoffs"):
+            button.click()
+        streams[0].close()
+        page.wait_for_function(f"!{screen}.ws")
+        page.clock.run_for(2200)
+        page.wait_for_function(f"{screen}.sock?.readyState === 1")
+
+        # 재시작한 E의 첫 방송이 지연되는 동안 인계와 새 연결의 HTTP 조회가 끝난다.
+        with http.websocket_connect("/ws") as other:
+            delayed = other.receive_json()
+        rec = http.post("/api/handoffs", json={"mission_id": mission, "step_id": step}).json()
+        assert rec["status"] == "ACCEPTED"
+        pending[0].fulfill(json=rec)
+        page.wait_for_function(f"!{screen}.submitting")
+        assert not page.evaluate(f"{screen}.snap.a_state.waiting_confirmation")
+        assert delayed["read_id"] < page.evaluate(f"{screen}.snap.read_id") < old["read_id"]
+
+        page.evaluate(f"{screen}.sock.addEventListener('message', () => window.replayed = true)")
+        streams[-1].send(json.dumps(delayed))
+        page.wait_for_function("window.replayed")
+        assert not button.is_visible() or button.is_disabled()
+        assert not page.evaluate(f"{screen}.snap.a_state.waiting_confirmation")
+        streams[-1].send(http.get("/api/state").text)
+        page.wait_for_function(f"{screen}.ws")
+        assert mock_a.handoff_accept_count[step] == 1

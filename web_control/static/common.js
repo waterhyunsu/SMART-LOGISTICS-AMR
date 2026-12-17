@@ -74,9 +74,10 @@ async function api(path, opts = {}) {
 }
 
 // HTTP 조회보다 먼저 읽은 방송이 늦게 도착해도 완료된 인계를 다시 열지 않는다.
-// 재연결 첫 방송은 서버 재시작으로 조회 번호가 작아졌어도 받는다.
+// 조회 번호는 같은 연결 안에서만 비교한다. 재연결 뒤 첫 방송보다 HTTP 조회가 앞설 수 있다.
 function receiveFrame(screen, frame) {
-  if (screen.ws && frame.read_id < screen.snap?.read_id) return false;
+  if (screen.snapSocket === screen.sock && frame.read_id < screen.snap?.read_id) return false;
+  screen.snapSocket = screen.sock;
   screen.snap = frame;
   screen.lastMsg = Date.now();
   screen.awaitingState = false;
@@ -87,8 +88,10 @@ async function refresh(screen) {
   const previous = screen.snap, socket = screen.sock;
   try {
     const current = await api('/api/state');
-    if (screen.sock === socket && (screen.snap === previous || current.read_id > screen.snap?.read_id))
+    if (screen.sock === socket && (screen.snap === previous || current.read_id > screen.snap?.read_id)) {
+      screen.snapSocket = socket;
       screen.snap = current;
+    }
   } catch { /* 다음 방송을 기다린다 */ }
   return screen.snap !== previous;
 }
