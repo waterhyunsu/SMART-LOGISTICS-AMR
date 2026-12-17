@@ -30,10 +30,7 @@ function connect() {
   // 연결이 끊기면 즉시 끊김으로, 재접속 뒤 새 상태를 받은 다음에만 연결로 표시한다
   ws.onclose = () => { if (S.sock !== ws) return; S.sock = null; setWs(false); setTimeout(connect, 2000); };
   ws.onmessage = (e) => {
-    if (S.sock !== ws) return;
-    S.lastMsg = Date.now();
-    S.snap = JSON.parse(e.data);
-    S.awaitingState = false;
+    if (S.sock !== ws || !receiveFrame(S, JSON.parse(e.data))) return;
     if (!S.ws) setWs(true); else render();
   };
 }
@@ -63,6 +60,8 @@ function render() {
   // A가 응답하지 않으면 마지막으로 받은 상태를 흐리게 보여 준다 (화면이 갑자기 비지 않게)
   // 웹 연결이 끊기면 마지막으로 받은 값은 '현재'가 아니다 (PR #34) — A 연결도 미확인으로 본다
   const current = S.ws && s.a_connected;
+  if (current && S.lastA?.mission_id && S.lastA.mission_id !== s.a_state?.mission_id)
+    $('#form-msg').textContent = '';
   if (current) { S.lastA = s.a_state || {}; S.lastAt = new Date(); }
   const stale = !current && !!S.lastA;
   const a = current ? (s.a_state || {}) : (S.lastA || {});
@@ -637,8 +636,9 @@ function setupJobForm() {
 $('#run-btn').onclick = async () => {
   const a = S.snap && S.snap.a_state; if (!a || !a.mission_id) return;
   try { const r = await api('/api/mission/run', { method: 'POST', body: JSON.stringify({ mission_id: a.mission_id }) });
+        if (S.snap?.a_state?.mission_id !== a.mission_id) return;
         msg(r.outcome === 'accepted' ? `미션 실행 허용됨${r.reason ? ` (${reasonKo(r.reason)})` : ''}` : `미션 실행 거부: ${reasonKo(r.reason)}`, r.outcome === 'accepted'); }
-  catch (e) { msg(reasonKo(e.message)); }
+  catch (e) { if (S.snap?.a_state?.mission_id === a.mission_id) msg(reasonKo(e.message)); }
 };
 $('#detail-toggle').onclick = () => {
   const d = $('#detail'); d.hidden = !d.hidden;

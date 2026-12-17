@@ -238,3 +238,70 @@ def test_recent_handoff_log_fits_after_portrait_rotation(make_client, mock_a):
             pw.expect(page.locator("#log-close")).to_be_in_viewport()
         page.locator("#log-close").tap()
         pw.expect(page.locator("#log")).to_be_hidden()
+
+
+@pytest.mark.parametrize("path", ["/", "/handoff"])
+@pytest.mark.parametrize("during_refresh", [False, True])
+def test_inflight_socket_frame_cannot_reopen_confirmed_handoff(
+        make_client, mock_a, path, during_refresh):
+    mock_a.bag_sensors = True
+    http = make_client(mock_a)
+    _, step = waiting_step(http, mock_a)
+    mock_a.set_sensor(1, True)
+    snap = http.get("/api/state").json()
+    with http.websocket_connect("/ws") as other:
+        delayed = other.receive_json()
+    assert delayed["a_state"]["waiting_confirmation"]
+    screen = "S" if path == "/" else "H"
+    with dashboard(http, path, snap) as (page, streams, button):
+        pending = []
+        page.route("**/api/state", lambda route: pending.append(route))
+        with page.expect_request("**/api/state"):
+            button.click()
+        page.wait_for_function(f"{screen}.submitting")
+        fresh = http.get("/api/state").json()
+        assert not fresh["a_state"]["waiting_confirmation"]
+        assert fresh["handoffs"][0]["status"] == "ACCEPTED"
+
+        def deliver_old_frame():
+            page.evaluate(f"{screen}.sock.addEventListener('message', () => window.replayed = true)")
+            streams[0].send(json.dumps(delayed))
+            page.wait_for_function("window.replayed")
+
+        if during_refresh:
+            deliver_old_frame()
+        pending[0].fulfill(json=fresh)
+        page.wait_for_function(f"!{screen}.submitting")
+        if not during_refresh:
+            deliver_old_frame()
+        assert not button.is_visible() or button.is_disabled()
+        assert not page.evaluate(f"{screen}.snap.a_state.waiting_confirmation")
+        assert mock_a.handoff_accept_count[step] == 1
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_previous_mission_run_result_cannot_announce_approval_in_new_mission(make_client, mock_a, late):
+    http = make_client(mock_a)
+    assert http.post("/api/job-requests", json={"pickup": "PICKUP_1", "dropoff": "DROP_1"}).status_code == 201
+    snap = http.get("/api/state").json()
+    mid = snap["a_state"]["mission_id"]
+    with dashboard(http, "/", snap) as (page, streams, _):
+        pending = []
+        page.route("**/api/mission/run", lambda route: pending.append(route))
+        with page.expect_request("**/api/mission/run"):
+            page.locator("#run-btn").click()
+        old = http.post("/api/mission/run", json={"mission_id": mid}).json()
+        assert old["outcome"] == "accepted"
+        if not late:
+            pending[0].fulfill(json=old)
+            pw.expect(page.locator("#form-msg")).to_contain_text("허용됨")
+        mock_a.mission_id = "new-mission"
+        mock_a.run_authorized = False
+        streams[0].send(http.get("/api/state").text)
+        page.wait_for_function("S.snap.a_state.mission_id === 'new-mission'")
+        if late:
+            with page.expect_request_finished(lambda req: req.url.endswith("/api/mission/run")):
+                pending[0].fulfill(json=old)
+            page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        assert "허용됨" not in page.locator("#form-msg").inner_text()
+        assert page.locator("#run-btn").is_enabled()

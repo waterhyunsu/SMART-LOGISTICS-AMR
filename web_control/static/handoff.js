@@ -37,10 +37,7 @@ function connect() {
     disconnected(); setTimeout(connect, 2000);     // 끊기면 즉시 잠금
   };
   ws.onmessage = (e) => {
-    if (H.sock !== ws) return;
-    H.lastMsg = Date.now();
-    H.snap = JSON.parse(e.data);
-    H.awaitingState = false;
+    if (H.sock !== ws || !receiveFrame(H, JSON.parse(e.data))) return;
     if (!H.ws) { H.ws = true; note(H.events.length ? '이 단말 다시 연결' : '이 단말 연결', H.events.length ? '재연결' : '연결됨'); }
     render();                                               // 새 상태를 받은 뒤에만 연결로 표시
   };

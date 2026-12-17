@@ -73,12 +73,22 @@ async function api(path, opts = {}) {
   return body;
 }
 
-// 조회 도중 WebSocket 등으로 새 상태를 받았다면 늦게 온 응답으로 되돌리지 않는다.
+// HTTP 조회보다 먼저 읽은 방송이 늦게 도착해도 완료된 인계를 다시 열지 않는다.
+// 재연결 첫 방송은 서버 재시작으로 조회 번호가 작아졌어도 받는다.
+function receiveFrame(screen, frame) {
+  if (screen.ws && frame.read_id < screen.snap?.read_id) return false;
+  screen.snap = frame;
+  screen.lastMsg = Date.now();
+  screen.awaitingState = false;
+  return true;
+}
+
 async function refresh(screen) {
-  const previous = screen.snap;
+  const previous = screen.snap, socket = screen.sock;
   try {
     const current = await api('/api/state');
-    if (screen.snap === previous) screen.snap = current;
+    if (screen.sock === socket && (screen.snap === previous || current.read_id > screen.snap?.read_id))
+      screen.snap = current;
   } catch { /* 다음 방송을 기다린다 */ }
   return screen.snap !== previous;
 }
