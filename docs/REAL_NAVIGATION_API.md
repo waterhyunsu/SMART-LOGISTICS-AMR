@@ -6,7 +6,7 @@
 
 첫 목표는 순정 Waffle Pi가 **현재 위치에서 S1으로 이동하고 도착 결과를 관제에 표시**하는 것이다. HOME 복귀는 사용자가 따로 요청한다. 상판, 물품 인계, 적외선 센서, 다중 주문은 이 흐름에서 제외한다.
 
-> 이 문서는 A·E가 병렬로 개발할 계약이다. 아래 경로는 아직 서버에 구현되지 않았다. 지금은 **로컬 MOCK만** 연결한다. 기존 [SIM 게이트웨이](../ros2_ws/src/mission_manager/WEB_SIM.md)의 도메인·시뮬레이션 시간 제한과 E의 REAL 차단을 유지한다.
+> A의 [로컬 MOCK 실행 방법](../ros2_ws/src/mission_manager/NAVIGATION_MOCK.md)에 따라 네 경로를 시험할 수 있다. 현재는 **MOCK만** 연결한다. 기존 [SIM 게이트웨이](../ros2_ws/src/mission_manager/WEB_SIM.md)의 도메인·시뮬레이션 시간 제한과 E의 REAL 차단을 유지한다.
 
 ## 1. 누가 무엇을 결정하나
 

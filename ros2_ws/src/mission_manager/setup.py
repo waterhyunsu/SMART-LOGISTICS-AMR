@@ -21,6 +21,7 @@ setup(
         'bag_slot_publisher = mission_manager.slot_topic:main',
         'real_preflight = mission_manager.preflight:main',
         'mission_web_gateway = mission_manager.web_gateway:main',
+        'navigation_mock = mission_manager.navigation_mock:main',
     ]},
     tests_require=['pytest'],
 )

@@ -49,6 +49,8 @@ paths:
                     blocked_reason: not_ready
                     active_command_id: null
                     can_cancel: false
+        '422':
+          $ref: '#/components/responses/Invalid'
         '503':
           $ref: '#/components/responses/Unknown'
   /v1/navigation/commands:
