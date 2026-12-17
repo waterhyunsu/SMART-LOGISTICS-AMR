@@ -20,7 +20,9 @@ echo "$out"
 ros2 run mission_manager real_preflight --mode REAL --output "$out/before.json"
 ```
 
-상판과 적외선 센서가 없을 때는 여기까지만 관측한다. `slots`의 두 값이 `null`이면 미수신 상태로 기록한다. MOCK 점검 또는 공항 SIM 웹 게이트웨이는 별도 터미널에서 비어 있는 전용 도메인(0·3 제외)을 고르고 `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`로 설정한 뒤 `unset ROS_STATIC_PEERS`를 적용한다. 외부 정적 피어가 있으면 두 도구 모두 ROS 초기화 전에 중단한다.
+상판과 적외선 센서가 없을 때는 여기까지만 관측한다. 점검 중 약 50 ms 간격으로 발행자 수를 확인한다. `/clock` 발행자를 관측하면 결과를 저장하지 않고 중단한다. `publisher_conflicts`에 `cmd_vel`, `scan`, `odom` 중 하나라도 있으면 발행자가 일시적으로 둘 이상이었으므로 재점검한다. `bag_slots` 중복은 센서 상태 미확인으로 처리한다. 발견 지연이나 조회 사이의 짧은 변화는 놓칠 수 있다.
+
+`slots`의 두 값이 `null`이면 미수신 상태로 기록한다. MOCK 점검 또는 공항 SIM 웹 게이트웨이는 별도 터미널에서 비어 있는 전용 도메인(0·3 제외)을 고르고 `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`로 설정한 뒤 `unset ROS_STATIC_PEERS`를 적용한다. 외부 정적 피어가 있으면 두 도구 모두 ROS 초기화 전에 중단한다.
 
 ## 2. 기둥 4개와 적재함 장착 후
 

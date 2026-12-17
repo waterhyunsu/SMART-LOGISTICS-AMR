@@ -73,21 +73,34 @@ def capture(node, seconds):
                                   (Odometry, 'odom', receive_odom),
                                   (Int8MultiArray, 'bag_slots', receive_slots)]:
         node.create_subscription(kind, topic, callback, qos_profile_sensor_data)
+    conflicts = set()
     with SingleThreadedExecutor(context=node.context) as executor:
         executor.add_node(node)
         end = monotonic() + seconds
-        while monotonic() < end:
-            executor.spin_once(timeout_sec=.05)
+        next_graph_check = 0.
+        while True:
+            tick = monotonic()
+            if tick >= next_graph_check or tick >= end:
+                if node.count_publishers('/clock'):
+                    conflicts.add('/clock')
+                for topic in ('scan', 'odom', 'cmd_vel', 'bag_slots'):
+                    if node.count_publishers(topic) > 1:
+                        conflicts.add(topic)
+                next_graph_check = tick + .05
+            if tick >= end:
+                break
+            executor.spin_once(timeout_sec=min(.05, next_graph_check - tick, end - tick))
 
     now = time_ns()
     sample = [None, None]
     if (live_stream(stamps['slots'], now) and node.count_publishers('bag_slots') == 1
-            and len(set(samples)) == 1):
+            and 'bag_slots' not in conflicts and len(set(samples)) == 1):
         sample = list(samples[-1])
     stationary = bool(odom) and all(
         all(map(math.isfinite, row)) and math.dist(row[:2], odom[0][:2]) <= .02
         and math.hypot(*row[2:4]) <= .02 and abs(row[4]) <= .05 for row in odom)
     present = (live_stream(stamps['scan'], now) and live_stream(stamps['odom'], now)
+               and not conflicts.intersection(('scan', 'odom'))
                and all(frames) and len(laser_frames) == 1 and '' not in laser_frames
                and node.count_publishers('scan') == node.count_publishers('odom') == 1)
     readers = node.get_subscriptions_info_by_topic('cmd_vel')
@@ -95,6 +108,7 @@ def capture(node, seconds):
     return {'signals_present': present, 'stationary': stationary, 'slots': sample,
             'scan_frames': len(frames), 'odom_frames': len(odom),
             'laser_frames': sorted(laser_frames), 'scans': frames,
+            'publisher_conflicts': sorted(conflicts),
             'cmd_vel_publisher_count': len(writers),
             'cmd_vel_subscribers': sorted({s.topic_type for s in readers}),
             'cmd_vel_publishers': sorted({s.topic_type for s in writers})}
@@ -121,14 +135,14 @@ def main():
         if node.count_publishers('/clock'):
             parser.error('simulation clock detected')
         result = capture(node, args.seconds)
-        if node.count_publishers('/clock'):
+        if '/clock' in result['publisher_conflicts'] or node.count_publishers('/clock'):
             parser.error('simulation clock detected')
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
     result.update(mode=args.mode, domain=int(domain), motion_authorized=False)
     good = result['signals_present'] and result['stationary']
-    if result['cmd_vel_publisher_count'] > 1:
+    if result['cmd_vel_publisher_count'] > 1 or 'cmd_vel' in result['publisher_conflicts']:
         good = False
     if (result['cmd_vel_publishers'] and result['cmd_vel_subscribers']
             and result['cmd_vel_publishers'] != result['cmd_vel_subscribers']):
