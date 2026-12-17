@@ -174,6 +174,13 @@ class RequestService:
             raise RequestRejected(
                 f"{step_id} 인계 요청({existing['event_id']})의 결과를 아직 모릅니다. 새로 누르지 말고 재전송하세요"
             )
+        # The first send must respect the same queue as retries. The last
+        # drop-off can otherwise close the mission before an extra order arrives.
+        if await self._still_held(self.get_handoff(eid), eid):
+            self._mark("handoff_events", "event_id", eid, "UNCONFIRMED",
+                       "앞선 요청 결과를 확인한 뒤 같은 인계 ID로 전송합니다")
+            await self._changed()
+            return self.get_handoff(eid)
         return await self._send_handoff(eid)
 
     async def retry_handoff(self, event_id: str) -> dict:
@@ -245,7 +252,7 @@ class RequestService:
                 return True
             if not released or released != mission:
                 return True
-        # A manual retry must not overtake an earlier request in the SIM queue.
+        # A new handoff or manual retry must not overtake an earlier request in the SIM queue.
         if getattr(self.client, "idempotent_resend", False):
             for pending in self._open_requests():
                 if pending["id"] == key:
@@ -273,6 +280,8 @@ class RequestService:
                 continue
             # An unbound order could belong to any mission in this batch.
             if blocked and (mission is None or None in blocked or mission in blocked):
+                # A skipped order without a mission may belong to the next handoff.
+                blocked.add(mission)
                 if row["status"] == "PENDING_SEND":
                     # Startup is the only path that selects interrupted sends.
                     # Make this one eligible for polling even if E stays up.

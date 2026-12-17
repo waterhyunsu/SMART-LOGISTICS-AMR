@@ -175,7 +175,8 @@ function view(j, a) {
   const base = { ...V, where: ['', `${esc(wp)} 도착`], mark: t ? { [t]: 'target' } : {} };
   const pickSub = `수하물 표의 주문 번호 ${esc(eulReul(`#${job}`))} 확인해 주세요.`;
   const dropSub = otherJob ? `꺼낸 가방을 수령인에게 전달해 주세요. ${otherJob.n}번 칸은 다른 주문입니다.` : '꺼낸 가방을 수령인에게 전달해 주세요.';
-  const after = j.step.kind === 'PICKUP' || !lastStep ? '확인하면 다음 지점으로 출발합니다.' : '확인하면 HOME으로 복귀합니다.';
+  const after = a.run_authorized === false ? '인계 후 출발하려면 관제 재승인이 필요합니다.'
+    : j.step.kind === 'PICKUP' || !lastStep ? '확인하면 다음 지점으로 출발합니다.' : '확인하면 HOME으로 복귀합니다.';
 
   if (j.requiresRun) return { ...base, say: '관제 재승인을<br>기다려 주세요',
     sub: j.openEvent ? '승인 후 같은 요청을 자동으로 다시 보냅니다.' : '승인 후 인계를 확인해 주세요.',

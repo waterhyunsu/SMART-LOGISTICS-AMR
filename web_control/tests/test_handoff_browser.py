@@ -428,6 +428,28 @@ def test_unapproved_claim_is_not_evidence_of_motion(make_client, mock_a, path):
         pw.expect(button).to_be_enabled()
 
 
+@pytest.mark.parametrize("dropoff", [False, True])
+def test_mobile_handoff_needs_run_approval_to_depart(make_client, mock_a, dropoff):
+    mock_a.bag_sensors = True
+    http = make_client(mock_a)
+    mission, pickup = waiting_step(http, mock_a)
+    mock_a.set_sensor(1, True)
+    if dropoff:
+        http.post("/api/handoffs", json={"mission_id": mission, "step_id": pickup}).raise_for_status()
+        assert mock_a.arrive(mock_a.claim_next_goal()["step_id"])
+        mock_a.set_sensor(1, False)
+
+    # 도착 후 실행 승인이 풀려도 인계는 가능하다. 출발은 관제 재승인을 기다린다.
+    mock_a.run_authorized = False
+    with dashboard(http, "/handoff", http.get("/api/state").json()) as (page, streams, button):
+        pw.expect(button).to_be_enabled()
+        note = page.locator("#note")
+        pw.expect(note).to_contain_text("관제 재승인", timeout=1500)
+        run_mission(http, mock_a)
+        streams[0].send(http.get("/api/state").text)
+        pw.expect(note).to_contain_text("HOME으로 복귀" if dropoff else "다음 지점으로 출발")
+
+
 def test_sim_dashboard_does_not_assume_airport(db_path, mock_a, tmp_path):
     from fastapi.testclient import TestClient
     from app.main import create_app
