@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+import struct
 import sys
 from fractions import Fraction
 from io import BytesIO
@@ -48,8 +49,26 @@ def check_cells(meta, img, stops, target):
     if not isinstance(stops, dict) or target == "HOME" or not {"HOME", target} <= stops.keys():
         raise ValueError(f"HOME과 별도 시험 지점 {target}이 필요합니다")
 
+    # MapMetaData sends resolution as float32. A boundary point can change cells.
+    ros_res, = struct.unpack("!f", struct.pack("!f", float(res)))
+    if not math.isfinite(ros_res) or ros_res <= 0:
+        raise ValueError("ROS float32 해상도를 확인하세요")
+
+    def validate(name, u, v, owners, basis):
+        if not (0 <= u < img.width and 0 <= v < img.height):
+            raise ValueError(f"{basis}{name}이 지도 범위를 벗어납니다")
+        pixel = img.getpixel((u, v))
+        prob = (pixel if negate else 255 - pixel) / 255
+        if prob >= free:
+            detail = "점유" if prob > occupied else "미확인"
+            raise ValueError(f"{basis}{name}의 중심 셀이 {detail} 상태입니다")
+        if (u, v) in owners:
+            raise ValueError(f"{basis}{name}과 {owners[u, v]}이 같은 셀입니다")
+        owners[u, v] = name
+
     pixels = {}
     owners = {}
+    ros_owners = {}
     for name, pose in stops.items():
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
             raise ValueError("지점 ID를 확인하세요")
@@ -58,17 +77,11 @@ def check_cells(meta, img, stops, target):
         x, y, _ = [number(pose[key]) for key in ("x", "y", "yaw")]
         u = grid_index(x, x0, res)
         v = img.height - 1 - grid_index(y, y0, res)
-        if not (0 <= u < img.width and 0 <= v < img.height):
-            raise ValueError(f"{name}이 지도 범위를 벗어납니다")
-        pixel = img.getpixel((u, v))
-        prob = (pixel if negate else 255 - pixel) / 255
-        if prob >= free:
-            detail = "점유" if prob > occupied else "미확인"
-            raise ValueError(f"{name}의 중심 셀이 {detail} 상태입니다")
-        if (u, v) in owners:
-            raise ValueError(f"{name}과 {owners[u, v]}이 같은 셀입니다")
+        validate(name, u, v, owners, "")
+        col = math.floor((float(x) - x0) / ros_res)
+        row = img.height - 1 - math.floor((float(y) - y0) / ros_res)
+        validate(name, col, row, ros_owners, "ROS float32 기준 ")
         pixels[name] = (u, v)
-        owners[u, v] = name
     return pixels
 
 
