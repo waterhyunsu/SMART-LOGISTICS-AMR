@@ -133,3 +133,66 @@ def test_unconfirmed_stop_retains_goal_and_blocks_new_dispatch(d_node, monkeypat
     monkeypatch.setattr(disp, 'nav2_ready', lambda: (True, 'ok'))
     assert not disp.ready_for(Mock(waypoint_id='HOME'))[0]
     assert d_node.sent_count == 0
+
+
+@pytest.mark.parametrize('field,value', [
+    ('nav_goal_id', 'a' * 32 + '\n'),
+    ('mission_id', '  '),
+    ('attempt_id', '  '),
+    ('step_id', ''),
+])
+def test_invalid_dispatch_context_is_rejected_before_reserving_ids(d_node, field, value):
+    request = d_node.DispatchGoal.Request(
+        mission_id='mission', step_id='pickup', plan_version=1, waypoint_id='A',
+        attempt_id='attempt', nav_goal_id=uuid4().hex)
+    setattr(request, field, value)
+    response = d_node.on_dispatch(request, d_node.DispatchGoal.Response())
+    assert response.result == response.RESULT_INVALID
+    assert not d_node.contexts and not d_node.attempts and d_node.sent_count == 0
+
+
+def test_mismatched_rejection_cannot_release_an_attempt(d_node):
+    from rclpy.action.client import ClientGoalHandle
+    from nav2_msgs.action import NavigateToPose
+    from unique_identifier_msgs.msg import UUID
+
+    gid = uuid4().hex
+    disp = d_node.disp
+    disp.records[gid] = DispatchRecord(SimpleTicket(None, gid), 'SENT', monotonic())
+    reply = Future()
+    reply.set_result(ClientGoalHandle(
+        disp.client, UUID(uuid=list(uuid4().bytes)),
+        NavigateToPose.Impl.SendGoalService.Response(accepted=False)))
+    disp._on_goal_response(gid, reply)
+    observation, no_pending, _ = disp.inspect(gid)
+    assert observation.name == 'UNKNOWN' and not no_pending and disp.has_pending()
+
+
+def test_success_with_nav2_error_cannot_confirm_arrival(d_node):
+    from action_msgs.msg import GoalStatus
+    from nav2_msgs.action import NavigateToPose
+
+    gid = uuid4().hex
+    disp = d_node.disp
+    disp.records[gid] = DispatchRecord(SimpleTicket(None, gid), 'ACTIVE', monotonic())
+    events = []
+    disp.on_event = lambda ticket, event, detail, error: events.append((event, error))
+    reply = Future()
+    reply.set_result(NavigateToPose.Impl.GetResultService.Response(
+        status=GoalStatus.STATUS_SUCCEEDED, result=NavigateToPose.Result(error_code=103)))
+    disp._on_result(gid, reply)
+    assert events == [('UNCERTAIN', 103)]
+    observation, no_pending, _ = disp.inspect(gid)
+    assert observation.name == 'UNKNOWN' and not no_pending and disp.has_pending()
+
+
+def test_cancel_send_failure_keeps_goal_active_and_retryable(d_node):
+    gid = uuid4().hex
+    disp = d_node.disp
+    handle = Mock()
+    handle.cancel_goal_async.side_effect = [RuntimeError('cancel transport failed'), Future()]
+    disp.records[gid] = DispatchRecord(SimpleTicket(None, gid), 'ACTIVE', monotonic(), handle)
+    assert not disp.cancel(gid)
+    assert disp.has_pending() and not disp.inspect(gid)[1]
+    assert disp.cancel(gid)
+    assert disp.has_pending() and not disp.inspect(gid)[1]

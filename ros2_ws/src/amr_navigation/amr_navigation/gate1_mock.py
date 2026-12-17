@@ -47,6 +47,7 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.utilities import remove_ros_args
 from unique_identifier_msgs.msg import UUID
 
 try:
@@ -148,11 +149,13 @@ class GoalContext:
 
     def problems(self, waypoints):
         errs = []
-        if not self.mission_id:
+        if not self.mission_id.strip():
             errs.append('mission_id empty')
-        if not self.attempt_id:
+        if not self.step_id and self.waypoint_id != 'HOME':
+            errs.append('empty step_id is only valid for standalone HOME')
+        if not self.attempt_id.strip():
             errs.append('attempt_id empty')
-        if not UUID_RE.match(self.nav_goal_id or ''):
+        if not UUID_RE.fullmatch(self.nav_goal_id or ''):
             errs.append('nav_goal_id must be 32 lowercase hex')
         if self.waypoint_id not in waypoints:
             errs.append(f'unknown waypoint: {self.waypoint_id}')
@@ -296,7 +299,7 @@ class Nav2Dispatcher:
     # ---------- sender ----------
     def send(self, ticket):
         gid = ticket.nav_goal_id
-        if not isinstance(gid, str) or not UUID_RE.match(gid):
+        if not isinstance(gid, str) or not UUID_RE.fullmatch(gid):
             raise ValueError(f'nav_goal_id must be 32 lowercase hex: {gid!r}')
         if gid in self.records:
             self.log.warn(f'[DUP] {gid} 이미 전송됨 → 무시 (재전송 안 함)')
@@ -331,7 +334,11 @@ class Nav2Dispatcher:
         if rec is None or rec.state != 'ACTIVE' or rec.goal_handle is None:
             self.log.warn(f'[CANCEL] {gid} 취소 불가 (state={rec.state if rec else None})')
             return False
-        rec.goal_handle.cancel_goal_async()
+        try:
+            rec.goal_handle.cancel_goal_async()
+        except RuntimeError as exc:
+            self.log.warn(f'[CANCEL] {gid} 취소 송신 미확인: {exc}')
+            return False
         self.log.info(f'[CANCEL] {gid} 취소 요청')
         return True
 
@@ -340,18 +347,18 @@ class Nav2Dispatcher:
         rec = self.records[gid]
         try:
             handle = future.result()
+            returned = uuid_hex(handle.goal_id.uuid)
         except Exception as exc:  # noqa: BLE001
             self._mark_uncertain(gid, f'GOAL_RESPONSE_ERROR: {exc}')
             return
         if rec.state == 'UNCERTAIN':
             rec.late = True
             self.log.warn(f'[LATE] {gid} 타임아웃 이후 수락 응답 도착')
-        if not handle.accepted:
-            self._terminal(gid, 'REJECTED', 'goal rejected by server')
-            return
-        returned = uuid_hex(handle.goal_id.uuid)
         if returned != gid:
             self._mark_uncertain(gid, f'UUID_MISMATCH returned={returned}')
+            return
+        if not handle.accepted:
+            self._terminal(gid, 'REJECTED', 'goal rejected by server')
             return
         rec.goal_handle = handle
         rec.state = 'ACTIVE'      # 수락이 확인되었으므로 실행 중
@@ -370,12 +377,14 @@ class Nav2Dispatcher:
                 raise RuntimeError('injected result lookup failure')
             res = future.result()
             status = res.status
-            err = int(getattr(res.result, 'error_code', 0))
+            err = int(res.result.error_code)
         except Exception as exc:  # noqa: BLE001
             # 결과를 못 받았다 = 목표가 아직 실행 중일 수 있다 → 끝까지 UNKNOWN
             self._result_unknown(gid, f'RESULT_ERROR: {exc}')
             return
-        if status == GoalStatus.STATUS_SUCCEEDED:
+        if status == GoalStatus.STATUS_SUCCEEDED and err != NavigateToPose.Result.NONE:
+            self._result_unknown(gid, f'SUCCEEDED with error_code={err}', err)
+        elif status == GoalStatus.STATUS_SUCCEEDED:
             self._terminal(gid, 'SUCCEEDED', '', err)
         elif status == GoalStatus.STATUS_ABORTED:
             self._terminal(gid, 'ABORTED', f'error_code={err}; controller stop unconfirmed', err)
@@ -662,6 +671,8 @@ class AMockNode(Node):
             self.current = ctx
         res = self.call(self.dispatch_cli, ctx.to_msg(self.DispatchGoal.Request()))
         name = self.res_names.get(res.result) if res else 'NO_RESPONSE'
+        if res and (res.attempt_id != ctx.attempt_id or res.nav_goal_id != ctx.nav_goal_id):
+            name = 'MISMATCH'
         self.get_logger().info(f'[dispatch] {ctx.nav_goal_id[:8]} wp={ctx.waypoint_id} → {name}'
                                f'{" (" + res.reason + ")" if res else ""}')
         return name
@@ -677,7 +688,7 @@ class AMockNode(Node):
         name = self.obs_names.get(res.observation)
         self.get_logger().info(f'[lookup] {name}, no_pending_dispatch={res.no_pending_dispatch} '
                                f'({res.detail}) / 컨텍스트·check_id 반환 일치={echo_ok}')
-        return name, res.no_pending_dispatch
+        return (name, res.no_pending_dispatch) if echo_ok else ('MISMATCH', False)
 
     def wait_event(self, names, timeout):
         end = time.monotonic() + timeout
@@ -691,9 +702,15 @@ class AMockNode(Node):
 def run_inactive(node, ctx, check):
     """server 를 lifecycle_state:=inactive 로 띄운 상태에서 실행."""
     log = node.get_logger()
-    check('bt_navigator inactive → dispatch NOT_READY', node.dispatch(ctx) == 'NOT_READY')
+    held = node.dispatch(ctx) == 'NOT_READY'
+    check('bt_navigator inactive → dispatch NOT_READY', held)
+    if not held:
+        return
     obs, nop = node.lookup(ctx)
-    check('inactive 동안 lookup → UNKNOWN (no_pending=False)', obs == 'UNKNOWN' and not nop)
+    pending = obs == 'UNKNOWN' and not nop
+    check('inactive 동안 lookup → UNKNOWN (no_pending=False)', pending)
+    if not pending:
+        return
     log.warn('다른 창에서 실행: ros2 param set /mock_nav2_server lifecycle_state active --no-daemon '
              '(60초 대기)')
     refused = False
@@ -705,10 +722,17 @@ def run_inactive(node, ctx, check):
             break
         node.wait_event(['__none__'], 1.0)
     check('active 전환 후 lookup → REFUSED_BEFORE_SEND + no_pending=True', refused)
-    check('예전 요청 재전송 → DUPLICATE (송신 없음)', node.dispatch(ctx) == 'DUPLICATE')
+    if not refused:
+        return
+    duplicate = node.dispatch(ctx) == 'DUPLICATE'
+    check('예전 요청 재전송 → DUPLICATE (송신 없음)', duplicate)
+    if not duplicate:
+        return
     retry = replace(ctx, attempt_id=f'attempt-{uuid4().hex[:6]}', nav_goal_id=uuid4().hex)
-    check('새 시도·새 UUID → ACCEPTED', node.dispatch(retry) == 'ACCEPTED')
-    check('새 시도 SUCCEEDED 이벤트 수신', node.wait_event(['SUCCEEDED'], 15.0))
+    accepted = node.dispatch(retry) == 'ACCEPTED'
+    check('새 시도·새 UUID → ACCEPTED', accepted)
+    if accepted:
+        check('새 시도 SUCCEEDED 이벤트 수신', node.wait_event(['SUCCEEDED'], 15.0))
 
 
 def run_a(scenario):
@@ -749,6 +773,12 @@ def run_a(scenario):
             check(f'lookup {i}회차 → UNKNOWN (no_pending=False)', obs == 'UNKNOWN' and not nop)
             node.wait_event(['__none__'], 1.0)
 
+    expected = {
+        'abort': ['ACCEPTED', 'ABORTED'],
+        'uncertain': ['UNCERTAIN'],
+        'result_error': ['ACCEPTED', 'UNCERTAIN'],
+    }.get(scenario, ['ACCEPTED', 'SUCCEEDED'])
+    check(f'이벤트 순서 {expected}', node.events == expected)
     log.info('==================== 결과 ====================')
     log.info(f'시나리오: {scenario} / nav_goal_id: {ctx.nav_goal_id}')
     for label, ok in checks:
@@ -757,6 +787,7 @@ def run_a(scenario):
     log.info('Nav2 송신 횟수는 D 창의 "누적 Nav2 송신 N회" 로그로 확인')
     log.info('=============================================')
     node.destroy_node()
+    return all(ok for _, ok in checks)
 
 
 # ===================== 가짜 Nav2 서버 =====================
@@ -796,8 +827,8 @@ class MockNav2Server(Node):
         p = request.pose.pose.position
         m = self.mode()
         self.get_logger().info(f'[GOAL] ({p.x:.2f}, {p.y:.2f}) frame={request.pose.header.frame_id} mode={m}')
-        if m == 'reject':
-            self.get_logger().warn('[MOCK] 거절')
+        if m not in ('succeed', 'abort', 'no_response'):
+            self.get_logger().warn(f'[MOCK] 거절 (mode={m})')
             return GoalResponse.REJECT
         if m == 'no_response':
             self.get_logger().warn('[MOCK] 수락 응답 30초 지연')
@@ -815,14 +846,17 @@ class MockNav2Server(Node):
         self.get_logger().info(f'[EXEC] 받은 UUID={gid}, {delay:.1f}s 주행 흉내')
         fb = NavigateToPose.Feedback()
         end = time.monotonic() + delay
-        while time.monotonic() < end:
+        while True:
             if goal_handle.is_cancel_requested:
                 goal_handle.canceled()
                 self.get_logger().info(f'[EXEC] {gid} CANCELED')
                 return NavigateToPose.Result()
-            fb.distance_remaining = float(end - time.monotonic())
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                break
+            fb.distance_remaining = remaining
             goal_handle.publish_feedback(fb)
-            time.sleep(0.2)
+            time.sleep(min(0.2, remaining))
         if m == 'abort':
             goal_handle.abort()
             self.get_logger().info(f'[EXEC] {gid} ABORTED')
@@ -849,13 +883,13 @@ def run_demo(scenario):
     ticket = DispatchTicket(goal, uuid4().hex)
     ok, why = disp.ready_for(goal)
     sent = 0
+    cancel_sent = False
     if not ok:
         log.warn(f'[HOLD] 전송 보류: {why}')
     else:
         sent += 1 if disp.send(ticket) else 0
         if scenario == 'dup':
             sent += 1 if disp.send(ticket) else 0
-        cancel_sent = False
         deadline = time.monotonic() + 40.0
         final = ('SUCCEEDED', 'ABORTED', 'CANCELED', 'REJECTED')
         while time.monotonic() < deadline and not any(e in final for e in events):
@@ -865,19 +899,37 @@ def run_demo(scenario):
                     and time.monotonic() - rec.sent_at > 1.0):
                 cancel_sent = disp.cancel(ticket.nav_goal_id)
     obs, nop, detail = disp.inspect(ticket.nav_goal_id)
+    if scenario == 'badwp':
+        passed = not ok and wp not in disp.waypoints and sent == 0 and not events
+    elif scenario == 'cancel':
+        passed = (sent == 1 and cancel_sent and events == ['ACCEPTED', 'CANCELED']
+                  and obs is NavigationObservation.UNKNOWN and not nop)
+    else:
+        passed = (sent == 1 and events == ['ACCEPTED', 'SUCCEEDED']
+                  and obs is NavigationObservation.ARRIVED and nop)
     log.info('==================== 요약 ====================')
     log.info(f'nav_goal_id      : {ticket.nav_goal_id}')
-    log.info(f'실제 전송 횟수   : {sent}  (1 이하여야 PASS) → {"PASS" if sent <= 1 else "FAIL"}')
+    log.info(f'실제 전송 횟수   : {sent} / 시나리오 {scenario} → {"PASS" if passed else "FAIL"}')
     log.info(f'이벤트           : {events}')
     log.info(f'복구 조회 inspect: {obs.name}, no_pending_dispatch={nop} ({detail})')
     log.info('=============================================')
     node.destroy_node()
+    return passed
 
 
 def main():
-    args = sys.argv[1:]
+    args = remove_ros_args(sys.argv)[1:]
     cmd = args[0] if args else 'demo'
     scenario = args[1] if len(args) > 1 else 'normal'
+    scenarios = {
+        'a': ('normal', 'dup', 'conflict', 'abort', 'uncertain', 'result_error', 'inactive'),
+        'demo': ('normal', 'dup', 'cancel', 'badwp'),
+    }
+    if cmd in scenarios:
+        if len(args) > 2 or scenario not in scenarios[cmd]:
+            raise SystemExit(f'Invalid {cmd} scenario: {args[1:]}')
+    elif cmd not in ('server', 'd') or len(args) > 1:
+        raise SystemExit(f'Invalid command: {args}')
     if cmd == 'd':
         import signal
         from rclpy.signals import SignalHandlerOptions
@@ -913,9 +965,10 @@ def main():
             finally:
                 node.destroy_node()
         elif cmd == 'a':
-            run_a(scenario)
-        else:
-            run_demo(scenario)
+            if not run_a(scenario):
+                raise SystemExit(1)
+        elif not run_demo(scenario):
+            raise SystemExit(1)
     finally:
         rclpy.try_shutdown()
         if cmd == 'd':
