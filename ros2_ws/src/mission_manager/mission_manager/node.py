@@ -72,6 +72,8 @@ class MissionManager(Node):
         self._beams = (None, None)
         self._sample_time = None
         self._sample_step = None
+        self._arrival_time = None
+        self._pending_slot_alarm = False
         topic = self.declare_parameter(
             "bag_slot_topic", "", ParameterDescriptor(read_only=True)).value
         if topic:
@@ -239,25 +241,38 @@ class MissionManager(Node):
             raise ValueError('slot monitoring is disabled')
         if any(v is not None and type(v) is not bool for v in (first, second)):
             raise ValueError('expected bool or None per slot')
+        now = monotonic()
+        if (type(age) not in (int, float) or not 0 <= age < 1.0 or not isfinite(now)
+                or (self.state.waiting and self._arrival_time is not None
+                    and now - age < self._arrival_time)):
+            self._sample_time = None
+            return
         self._beams = (first, second)
-        self._sample_time = monotonic() - age
+        self._sample_time = now - age
         self._sample_step = (self.state.current if self.state.waiting
                              and not self.state.recovery_required else None)
         expected = tuple(job is not None for job in self.state.slot_jobs)
         if self._beams == expected:
             self.state.set_slot_alarm(False)
-        elif not self.state.waiting and any(
-                seen is not None and seen != want for seen, want in zip(self._beams, expected)):
-            if not self.state.slot_alarm:
+            self._pending_slot_alarm = False
+        elif self._pending_slot_alarm or (not self.state.waiting and any(
+                seen is not None and seen != want for seen, want in zip(self._beams, expected))):
+            # A failed write must not make a change during travel look like a valid
+            # handoff when the next sensor callback runs after arrival.
+            if not self.state.slot_alarm and not self._pending_slot_alarm:
                 self.get_logger().warning('Unexpected bag occupancy, further dispatch blocked')
+            self._pending_slot_alarm = True
             self.state.set_slot_alarm(True)
+            self._pending_slot_alarm = False
 
     def slot_status(self):
         jobs = self.state.slot_jobs
         if jobs is None:
             return None
-        fresh = self._sample_time is not None and monotonic() - self._sample_time <= 1.0
-        beams = self._beams if fresh else (None, None)
+        if self._sample_time is not None and not 0 <= monotonic() - self._sample_time < 1.0:
+            self._sample_time = None
+        beams = self._beams if self._sample_time is not None else (None, None)
+        alarm = self._pending_slot_alarm or self.state.slot_alarm
         before = [job is not None for job in jobs]
         target = self.state.target_slot()
         after = before.copy()
@@ -269,11 +284,11 @@ class MissionManager(Node):
                          and not (self.state.waiting and i + 1 == target)
                          for i, seen in enumerate(beams))
         ready = (self.state.waiting and not self.state.recovery_required and target is not None
-                 and self._sample_step == self.state.current and not self.state.slot_alarm
+                 and self._sample_step == self.state.current and not alarm
                  and list(beams) == after)
         return {'jobs': jobs, 'occupied': list(beams), 'target_slot': target,
-                'alarm': self.state.slot_alarm or wrong_slot, 'handoff_ready': ready,
-                'dispatch_ready': not self.state.slot_alarm and list(beams) == before}
+                'alarm': alarm or wrong_slot, 'handoff_ready': ready,
+                'dispatch_ready': not alarm and list(beams) == before}
 
     def payload_ready(self):
         status = self.slot_status()
@@ -347,6 +362,8 @@ class MissionManager(Node):
             raise ValueError('expected a NavigationObservation')
         if observation in (NavigationObservation.ARRIVED, NavigationObservation.NOT_ARRIVED):
             self.state.reconcile(check.step_id, arrived=observation is NavigationObservation.ARRIVED)
+            if self.state.waiting:
+                self._arrival_time = monotonic()
         self._recovery_check = None
         if observation is NavigationObservation.NO_ACTIVE_GOAL:
             self._retry_check = check
@@ -366,7 +383,10 @@ class MissionManager(Node):
         return self.current_goal()
 
     def arrive(self, step_id):
-        return self.state.arrive(step_id)
+        arrived = self.state.arrive(step_id)
+        if arrived:
+            self._arrival_time = monotonic()
+        return arrived
 
     def handoff(self, event_id, mission_id, step_id):
         if not all(isinstance(value, str) and value.strip()

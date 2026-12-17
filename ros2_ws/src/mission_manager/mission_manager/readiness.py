@@ -1,5 +1,4 @@
 """A-side decision only. No ROS graph discovery or hardware safety inference."""
-from math import isfinite
 from time import monotonic
 
 
@@ -14,11 +13,15 @@ class Readiness:
     def observe(self, hardware, navigation, stamp):
         # A delayed OK may not clear a newer fault. A malformed sample fails closed.
         self.passed = False
-        if (type(stamp) not in (float, int) or not isfinite(stamp)
-                or stamp > self.clock() or (self.stamp is not None and stamp < self.stamp)):
+        now = self.clock()
+        if (type(stamp) not in (float, int) or not now - 1.0 < stamp <= now
+                or (self.stamp is not None and stamp < self.stamp)):
             return
         self.stamp = stamp
         self.passed = hardware is True and navigation is True
 
     def ready(self):
-        return self.passed and 0 <= self.clock() - self.stamp < 1.0
+        # An expired or future observation cannot become valid again on a clock jump.
+        if self.passed and not 0 <= self.clock() - self.stamp < 1.0:
+            self.passed = False
+        return self.passed

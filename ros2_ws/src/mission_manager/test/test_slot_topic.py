@@ -78,3 +78,73 @@ def test_disconnect_reconnect_and_wrong_slot():
         executor.shutdown()
         manager.destroy_node()
         ctx.shutdown()
+
+
+def attach_receiver(node, monkeypatch):
+    from types import SimpleNamespace
+    from mission_manager.slot_topic import subscribe
+
+    messages = []
+
+    def attach(kind, topic, callback, qos):
+        messages.append(callback)
+        return SimpleNamespace(get_publisher_count=lambda: 1)
+
+    monkeypatch.setattr(node, 'create_subscription', attach)
+    subscribe(node, 'test_bag_slots')
+    receive, = messages
+
+    def send(pair, stamp=None):
+        receive(SimpleNamespace(data=pair), {'source_timestamp': stamp if stamp is not None else time_ns()})
+
+    return send
+
+
+@pytest.mark.parametrize('offset', [0, -1])
+def test_older_or_repeated_source_stamp_cannot_clear_newer_fault(tmp_path, monkeypatch, offset):
+    from test_bag_slots import monitored
+
+    with monitored(tmp_path / 'db') as node:
+        send = attach_receiver(node, monkeypatch)
+        now = 20_000_000_000
+        monkeypatch.setattr('mission_manager.slot_topic.time_ns', lambda: now)
+        stamp = now - 100_000_000
+        send([1, 0], stamp)
+        assert node.state.slot_alarm
+        send([0, 0], stamp + offset)
+        assert node.state.slot_alarm and not node.payload_ready()
+        send([0, 0], now)
+        assert not node.state.slot_alarm and node.payload_ready()
+
+
+def test_failed_alarm_clear_does_not_escape_subscription(tmp_path, monkeypatch):
+    from test_bag_slots import monitored
+
+    with monitored(tmp_path / 'db') as node:
+        send = attach_receiver(node, monkeypatch)
+        node.observe_slots(True, False)
+        node.state.db.execute('PRAGMA query_only=ON')
+        send([0, 0])
+        assert node.state.slot_alarm and not node.payload_ready()
+        node.state.db.execute('PRAGMA query_only=OFF')
+        send([0, 0])
+        assert not node.state.slot_alarm and node.payload_ready()
+
+
+def test_failed_alarm_write_still_requires_restoration_after_arrival(tmp_path, monkeypatch):
+    from test_bag_slots import monitored
+
+    with monitored(tmp_path / 'db') as node:
+        send = attach_receiver(node, monkeypatch)
+        send([0, 0])
+        step = node.claim_next_goal().step_id
+        node.state.db.execute('PRAGMA query_only=ON')
+        send([1, 0])
+        assert not node.payload_ready()
+        node.state.db.execute('PRAGMA query_only=OFF')
+        assert node.arrive(step)
+        send([1, 0])
+        assert node.slot_status()['alarm'] and not node.slot_status()['handoff_ready']
+        send([0, 0])
+        send([1, 0])
+        assert node.slot_status()['handoff_ready']

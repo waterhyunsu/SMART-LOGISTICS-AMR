@@ -258,3 +258,54 @@ def test_alarm_clear_requires_commit_and_stable_samples_do_not_write(tmp_path):
         node.state.db.execute('PRAGMA query_only=OFF')
         node.observe_slots(False, False)
         assert node.state.revision == revision + 1 and node.payload_ready()
+
+
+@pytest.mark.parametrize('age', [-.01, 1.1, float('nan')])
+def test_invalid_sample_cannot_clear_a_persisted_alarm(tmp_path, age):
+    with monitored(tmp_path / 'db') as node:
+        node.observe_slots(True, False)
+        assert node.state.slot_alarm
+        node.observe_slots(False, False, age=age)
+        assert node.state.slot_alarm
+        assert node.slot_status()['occupied'] == [None, None]
+        assert node.claim_next_goal() is None
+        node.observe_slots(False, False)
+        assert not node.state.slot_alarm and node.payload_ready()
+
+
+def test_rewound_clock_requires_new_beam_sample(tmp_path, monkeypatch):
+    now = [10.]
+    monkeypatch.setattr('mission_manager.node.monotonic', lambda: now[0])
+    with monitored(tmp_path / 'db') as node:
+        node.observe_slots(False, False)
+        assert node.payload_ready()
+        now[0] = 9.9
+        assert not node.payload_ready()
+        now[0] = 10.1
+        assert not node.payload_ready()
+        node.observe_slots(False, False)
+        assert node.payload_ready()
+
+
+@pytest.mark.parametrize('recovered', [False, True])
+def test_beams_sampled_before_arrival_cannot_verify_a_handoff(tmp_path, monkeypatch, recovered):
+    now = [10.]
+    monkeypatch.setattr('mission_manager.node.monotonic', lambda: now[0])
+    with monitored(tmp_path / 'db') as node:
+        node.observe_slots(False, False)
+        boundary = NavigationDispatchBoundary(node)
+        ticket = boundary.prepare_dispatch(node.claim_next_goal())
+        assert boundary.submit_once(ticket, lambda _: None)
+        now[0] = 10.5
+        if recovered:
+            assert boundary.report_dispatch_uncertain(ticket)
+            check = node.begin_recovery_check()
+            assert node.handle_recovery_observation(check, NavigationObservation.ARRIVED)
+        else:
+            assert boundary.observe(ticket, NavigationObservation.ARRIVED)
+        now[0] = 10.6
+        node.observe_slots(True, False, age=.2)  # sampled at 10.4, before arrival
+        assert not node.slot_status()['handoff_ready']
+        assert node.handoff('late', node.state.mission_id, 'a-p') == 'rejected'
+        node.observe_slots(True, False, age=.05)
+        assert node.handoff('fresh', node.state.mission_id, 'a-p') == 'accepted'

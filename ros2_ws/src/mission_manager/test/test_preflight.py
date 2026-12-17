@@ -326,3 +326,18 @@ def test_bag_resume_http_requires_current_stop_and_explicit_approval(tmp_path, m
                 assert node.state.slot_jobs == ['a', None] and node.state.completed == {'a-p'}
 
         asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('invalid_time', [9.9, 11., float('nan')])
+def test_readiness_does_not_revive_without_a_new_observation(invalid_time):
+    from mission_manager.readiness import Readiness
+    now = [10.]
+    gate = Readiness(clock=lambda: now[0])
+    gate.observe(True, True, now[0])
+    assert gate.ready()
+    now[0] = invalid_time
+    assert not gate.ready()
+    now[0] = 10.5
+    assert not gate.ready()
+    gate.observe(True, True, now[0])
+    assert gate.ready()
