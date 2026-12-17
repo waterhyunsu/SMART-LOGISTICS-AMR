@@ -232,23 +232,25 @@ class RequestService:
         )
 
     async def _still_held(self, row, key):
-        if row["status"] != "RECOVERY_PENDING":
+        if row["status"] in FINAL_STATUSES:
             return False
-        try:
-            state = await self.client.snapshot()
-            released = _released_mission(state)
-            if "event_id" in row and state.get("handoff_requires_run"):
+        mission = row["mission_id"]
+        if row["status"] == "RECOVERY_PENDING":
+            try:
+                state = await self.client.snapshot()
+                released = _released_mission(state)
+                if "event_id" in row and state.get("handoff_requires_run"):
+                    return True
+            except Exception:
                 return True
-        except Exception:
-            return True
-        if not released or released != row["mission_id"]:
-            return True
+            if not released or released != mission:
+                return True
         # A manual retry must not overtake an earlier request in the SIM queue.
         if getattr(self.client, "idempotent_resend", False):
             for pending in self._open_requests():
                 if pending["id"] == key:
                     break
-                if pending["mission_id"] in (None, released):
+                if mission is None or pending["mission_id"] in (None, mission):
                     return True
         return False
 

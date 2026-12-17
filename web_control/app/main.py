@@ -18,7 +18,9 @@ import asyncio
 import csv
 import io
 import json
+import logging
 import os
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -212,15 +214,18 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
     async def poll_a():
         """A 상태가 바뀌면 방송 (전송 방식 확정 전 MOCK에서는 폴링)."""
         while True:
-            snap = await broadcast(changes_only=True)
-            if auto_sync and snap and snap["a_connected"]:
-                try:
-                    await svc.sync_with_a(snap["a_state"])
-                except Exception:
-                    pass   # 동기화 실패는 다음 주기에 다시 시도 (기록은 열린 상태 그대로)
-            # 운행 기록: A 상태가 바뀐 순간을 남기고, 새 기록이 생겼으면 바로 다시 보낸다
-            if snap and timeline.observe(snap):
-                await broadcast(changes_only=True)
+            try:
+                snap = await broadcast(changes_only=True)
+                if auto_sync and snap and snap["a_connected"]:
+                    try:
+                        await svc.sync_with_a(snap["a_state"])
+                    except Exception:
+                        pass   # 동기화 실패는 다음 주기에 다시 시도 (기록은 열린 상태 그대로)
+                # 운행 기록: A 상태가 바뀐 순간을 남기고, 새 기록이 생겼으면 바로 다시 보낸다
+                if snap and timeline.observe(snap):
+                    await broadcast(changes_only=True)
+            except sqlite3.Error:
+                logging.getLogger(__name__).exception("관제 기록 저장소 오류, 다음 조회에서 재시도")
             await asyncio.sleep(0.2)
 
     @asynccontextmanager
@@ -288,7 +293,13 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(["시각(UTC)", "구분", "미션", "상태", "내용", "오류·사유"])
-        w.writerows(sorted(rows, key=lambda r: r[0]))
+
+        # Keep identifiers and free text literal when opening the export in a spreadsheet.
+        def cell(value):
+            return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value
+
+        for row in sorted(rows, key=lambda r: r[0]):
+            w.writerow(map(cell, row))
         return Response("\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": 'attachment; filename="moveit_log.csv"'})
 

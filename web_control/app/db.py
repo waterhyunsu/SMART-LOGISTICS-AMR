@@ -61,10 +61,13 @@ class Database:
             self._conn.commit()
 
     def execute(self, sql: str, params=()) -> int:
-        with self._lock:
-            cursor = self._conn.execute(sql, params)
-            self._conn.commit()
-            return cursor.rowcount
+        # Roll back a failed COMMIT before another request can reuse this connection.
+        with self._lock, self._conn:
+            return self._conn.execute(sql, params).rowcount
+
+    def executemany(self, sql: str, rows):
+        with self._lock, self._conn:
+            self._conn.executemany(sql, rows)
 
     def all(self, sql: str, params=()) -> list[dict]:
         with self._lock:

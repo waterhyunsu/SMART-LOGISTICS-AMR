@@ -985,3 +985,18 @@ def test_sync_keeps_inflight_order_ahead_of_unconfirmed_handoff(sim, gw):
     assert asyncio.run(service.sync_with_a(gw.state(), min_interval=0)) == 2
     assert service.get_job_request(order["request_id"])["status"] == "ACCEPTED"
     assert service.get_handoff(event["event_id"])["status"] == "ACCEPTED"
+
+
+def test_unconfirmed_manual_handoff_cannot_overtake_pending_order(sim, gw, monkeypatch):
+    step = _to_g8_waiting(sim, gw)
+    monkeypatch.setattr("app.requests_service.now", lambda: "2026-12-17T00:00:00")
+    gw.fail_next = True
+    order = sim.post("/api/job-requests", json={"pickup": "S1", "dropoff": "G5"}).json()
+    monkeypatch.setattr("app.requests_service.now", lambda: "2026-12-17T00:00:01")
+    gw.fail_next = True
+    event = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+    assert order["status"] == event["status"] == "UNCONFIRMED"
+    retry = sim.post(f"/api/handoffs/{event['event_id']}/retry").json()
+    assert retry["attempts"] == 1 and retry["status"] == "UNCONFIRMED"
+    assert sim.post(f"/api/job-requests/{order['request_id']}/retry").json()["status"] == "ACCEPTED"
+    assert sim.post(f"/api/handoffs/{event['event_id']}/retry").json()["status"] == "ACCEPTED"
