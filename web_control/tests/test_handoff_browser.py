@@ -10,7 +10,7 @@ pw = pytest.importorskip("playwright.sync_api")
 
 
 @contextmanager
-def dashboard(http, path, snap):
+def dashboard(http, path, snap, *, clock=False):
     streams = []
 
     def serve(route):
@@ -36,7 +36,9 @@ def dashboard(http, path, snap):
                                 else {"width": 780, "height": 360}, has_touch=not pc)
         page.route("**/*", serve)
         page.route_web_socket("**/ws", connect)
-        page.goto("http://moveit.test" + path)
+        if clock:
+            page.clock.install()
+        page.goto("http://127.0.0.1" + path)
         button = page.locator("#now-action button" if pc else "#btn")
         yield page, streams, button
         browser.close()
@@ -193,3 +195,46 @@ def test_unknown_resume_cannot_reopen_old_attempt_after_new_frame(make_client, m
             pending[0].fulfill(json=snap)
         page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
         assert not button.is_visible()
+
+
+@pytest.mark.parametrize("path", ["/", "/handoff"])
+def test_silent_first_frame_and_reconnect_retry_until_live(make_client, mock_a, path):
+    mock_a.bag_sensors = True
+    http = make_client(mock_a)
+    waiting_step(http, mock_a)
+    mock_a.set_sensor(1, True)
+    snap = http.get("/api/state").text
+    pc = path == "/"
+    with dashboard(http, path, None, clock=True) as (page, streams, button):
+        page.wait_for_function("S.sock?.readyState === 1" if pc else "H.sock?.readyState === 1")
+        status = page.locator("#ws-badge" if pc else "#conn")
+        page.clock.run_for(8000)
+        pw.expect(status).to_contain_text("끊김", timeout=1200)
+        assert len(streams) == 2
+        assert not button.is_visible() or button.is_disabled()
+
+        streams[-1].send(snap)
+        pw.expect(button).to_be_enabled()
+        page.clock.run_for(8000)
+        pw.expect(status).to_contain_text("끊김", timeout=1200)
+        assert not button.is_visible() or button.is_disabled()
+        assert len(streams) == 3
+        page.clock.run_for(8000)  # 열린 재연결도 첫 상태가 오지 않을 때
+        assert len(streams) == 4
+        streams[-1].send(snap)
+        pw.expect(button).to_be_enabled()
+
+
+def test_recent_handoff_log_fits_after_portrait_rotation(make_client, mock_a):
+    http = make_client(mock_a)
+    waiting_step(http, mock_a)
+    with dashboard(http, "/handoff", http.get("/api/state").json()) as (page, _, _):
+        page.locator("#logbtn").tap()
+        for width, height in [(780, 360), (360, 780), (780, 360)]:
+            page.set_viewport_size({"width": width, "height": height})
+            rows = page.locator("#log-rows")
+            pw.expect(rows).to_contain_text("주문 접수")
+            assert rows.evaluate("(el) => el.scrollWidth <= el.clientWidth")
+            pw.expect(page.locator("#log-close")).to_be_in_viewport()
+        page.locator("#log-close").tap()
+        pw.expect(page.locator("#log")).to_be_hidden()

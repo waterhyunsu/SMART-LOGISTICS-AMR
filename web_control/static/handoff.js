@@ -17,13 +17,24 @@ function note(text, tag, cls = 'info', err = '') {
 // 서버는 바뀐 것이 없어도 2초마다 상태를 다시 보낸다. 6초 동안 아무것도 못 받으면 (와이파이가 조용히 끊겨
 // 연결 종료 신호도 안 오는 경우) 끊김으로 보고 잠근 뒤 다시 연결한다 — '연결됨'인 채 옛 안내를 보여 주지 않도록.
 const STALE_MS = 6000;
+function disconnected() {
+  H.sock = null;
+  H.ws = false;
+  if (H.snap) return render();
+  $$('conn').textContent = '연결 끊김';
+  $$('where').className = 'where bad';
+  $$('where').textContent = '연결 끊김';
+  $$('say').textContent = '다시 연결하고 있어요';
+  $$('sub').textContent = '와이파이를 확인해 주세요. 연결되면 첫 상태를 받아옵니다.';
+}
 function connect() {
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
   H.sock = ws;
+  H.lastMsg = Date.now();  // 첫 상태를 기다리는 연결도 6초 뒤에 다시 시도한다.
   ws.onclose = () => {
     if (H.sock !== ws) return;                              // 이미 버린 연결
     if (H.ws) note('이 단말 연결 끊김', '끊김', 'bad', '와이파이 또는 웹 서버 확인');
-    H.ws = false; render(); setTimeout(connect, 2000);     // 끊기면 즉시 잠금
+    disconnected(); setTimeout(connect, 2000);     // 끊기면 즉시 잠금
   };
   ws.onmessage = (e) => {
     if (H.sock !== ws) return;
@@ -35,10 +46,9 @@ function connect() {
   };
 }
 setInterval(() => {
-  if (!H.ws || Date.now() - H.lastMsg <= STALE_MS) return;
+  if (!H.sock || Date.now() - H.lastMsg <= STALE_MS) return;
   note('이 단말 응답 끊김 (6초 동안 소식 없음)', '끊김', 'bad', '와이파이 또는 웹 서버 확인');
-  H.ws = false; render();
-  const old = H.sock; H.sock = null;
+  const old = H.sock; disconnected();
   try { old?.close(); } catch { /* 이미 닫힘 */ }
   setTimeout(connect, 500);
 }, 1000);

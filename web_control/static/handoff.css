@@ -94,4 +94,7 @@ html, body, button { touch-action: manipulation; -webkit-tap-highlight-color: tr
   header .order { margin-left: 0; order: 5; width: 100%; font-size: 14px; }
   main { grid-template-columns: 1fr; padding: 12px; gap: 14px; }
   .say { font-size: 28px; }
+  .log .body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .log .side { display: grid; grid-template-columns: 1fr 1fr; border-right: 0; border-bottom: 1px solid var(--line); }
+  .log li { grid-template-columns: 64px minmax(0, 1fr) auto; column-gap: 8px; overflow-wrap: anywhere; }
 }

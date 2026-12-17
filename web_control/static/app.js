@@ -15,6 +15,10 @@ function setWs(on) {
   S.ws = on;
   $('#ws-badge').className = `dot ${on ? 'on' : 'off'}`;
   $('#ws-badge').textContent = on ? '웹 연결' : '웹 연결 끊김';
+  if (!on && !S.snap) {
+    $('#stale-banner').hidden = false;
+    $('#stale-banner').textContent = '웹 연결이 끊겼습니다. 첫 상태를 받기 위해 다시 연결하고 있습니다.';
+  }
   render();
 }
 // 서버는 2초마다 상태를 다시 보낸다. 6초 동안 못 받으면 (연결 종료 신호 없이 끊긴 경우) 끊김으로 보고 다시 연결한다.
@@ -22,8 +26,9 @@ const STALE_MS = 6000;
 function connect() {
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
   S.sock = ws;
+  S.lastMsg = Date.now();  // 첫 상태를 기다리는 연결도 6초 뒤에 다시 시도한다.
   // 연결이 끊기면 즉시 끊김으로, 재접속 뒤 새 상태를 받은 다음에만 연결로 표시한다
-  ws.onclose = () => { if (S.sock !== ws) return; setWs(false); setTimeout(connect, 2000); };
+  ws.onclose = () => { if (S.sock !== ws) return; S.sock = null; setWs(false); setTimeout(connect, 2000); };
   ws.onmessage = (e) => {
     if (S.sock !== ws) return;
     S.lastMsg = Date.now();
@@ -33,7 +38,7 @@ function connect() {
   };
 }
 setInterval(() => {
-  if (!S.ws || Date.now() - S.lastMsg <= STALE_MS) return;
+  if (!S.sock || Date.now() - S.lastMsg <= STALE_MS) return;
   const old = S.sock; S.sock = null; setWs(false);
   try { old?.close(); } catch { /* 이미 닫힘 */ }
   setTimeout(connect, 500);
