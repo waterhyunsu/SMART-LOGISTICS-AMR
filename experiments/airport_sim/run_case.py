@@ -210,7 +210,8 @@ def main():
         outputs = [result_path.with_suffix(suffix) for suffix in
                    (".json", ".log", ".trajectory.csv", ".audit.json")]
         if stopping:
-            outputs.extend(result_path.with_suffix(suffix) for suffix in (".stationary.csv", ".actions.csv"))
+            outputs.extend(result_path.with_suffix(suffix) for suffix in (
+                ".stationary.csv", ".actions.csv", ".failed.trajectory.csv", ".failed.actions.csv"))
         outputs.extend(root / f"{prefix}.{stage}.log" for stage in ("launch", "init", "shutdown", "c", "d"))
         for path in outputs:
             if path.exists() or path.is_symlink():

@@ -48,7 +48,37 @@ def run_d(node):
     rclpy.spin(node)
 
 
+def write_poses(path, poses):
+    with path.open("x", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("stamp_ns", "x_m", "y_m", "yaw_rad"))
+        writer.writerows((stamp, *pose) for stamp, pose in poses)
+
+
+def write_actions(path, changes):
+    with path.open("x", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("received_steady", "observed_sim_ns", "action", "uuid", "status"))
+        writer.writerows(changes)
+
+
 def trial(node, snapshot, output):
+    poses, motion_changes = [], []
+    try:
+        _trial(node, snapshot, output, poses, motion_changes)
+    except BaseException as failure:
+        # Only observed samples, including the approach to S4. Never infer a stop.
+        for suffix, write, rows in ((".failed.trajectory.csv", write_poses, poses),
+                                    (".failed.actions.csv", write_actions, motion_changes)):
+            if rows:
+                try:
+                    write(output.with_suffix(suffix), rows)
+                except Exception as error:
+                    failure.add_note(f"Could not preserve {output.stem}{suffix}: {error}")
+        raise
+
+
+def _trial(node, snapshot, output, poses, motion_changes):
     state = node.state
     stop = node.create_publisher(UUID, CANCEL, 1)
     bridge = NavigationServices(node, request_stop=lambda gid: stop.publish(
@@ -56,17 +86,19 @@ def trial(node, snapshot, output):
     publish = make_publisher(node)
     beams = [False, False]
     node.create_timer(.05, lambda: publish(beams))
-    poses, statuses, ids = [], {}, []
+    statuses, ids = {}, []
 
     def track(msg):
         poses.append((Time.from_msg(msg.header.stamp).nanoseconds, planar_pose(msg.pose.pose)))
 
     def status(msg):
+        if not owned:
+            motion_status("navigate_to_pose", msg)
         for entry in msg.status_list:
             statuses[bytes(entry.goal_info.goal_id.uuid).hex()] = entry.status
 
     owned = (output.parent / "follow-ownership" / "base.xml").is_file()
-    motion_changes, last_motion = [], {}
+    last_motion = {}
 
     def motion_status(action, message):
         for entry in message.status_list:
@@ -159,10 +191,6 @@ def trial(node, snapshot, output):
     wait(node, lambda: node.payload_ready() and poses[-1][0] >= poses[index][0] + 2_000_000_000,
          10, 'No stationary window')
     stationary = poses[index:]
-    with output.with_suffix(".stationary.csv").open("x", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(("stamp_ns", "x_m", "y_m", "yaw_rad"))
-        writer.writerows((stamp, *pose) for stamp, pose in stationary)
     window = stationary_window(stationary)
     check(set(statuses) == set(ids) and node.claim_next_goal() is None
           and bridge.approve_retry(lookup) is None, 'Resumed without approval')
@@ -175,16 +203,12 @@ def trial(node, snapshot, output):
     arrive('HOME')
     check(len(set(ids)) == 4 and set(statuses) == set(ids) and node.mission_status == 'completed'
           and not any(state.slot_jobs) and len(state.completed) == 2, 'Incomplete mission')
-    with output.with_suffix(".trajectory.csv").open("x", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(("stamp_ns", "x_m", "y_m", "yaw_rad"))
-        writer.writerows((stamp, *pose) for stamp, pose in poses
-                         if arrival_stamps["S4"] <= stamp <= arrival_stamps["HOME"])
+    write_poses(output.with_suffix(".stationary.csv"), stationary)
+    write_poses(output.with_suffix(".trajectory.csv"),
+                ((stamp, pose) for stamp, pose in poses
+                 if arrival_stamps["S4"] <= stamp <= arrival_stamps["HOME"]))
     if owned:
-        with output.with_suffix(".actions.csv").open("x", newline="") as stream:
-            writer = csv.writer(stream)
-            writer.writerow(("received_steady", "observed_sim_ns", "action", "uuid", "status"))
-            writer.writerows(motion_changes)
+        write_actions(output.with_suffix(".actions.csv"), motion_changes)
     output.write_text(json.dumps(dict(limit=node.max_payload_bags, owned_follow=owned, cost_revision=revision, arrival_stamps_ns=arrival_stamps,
                                       departure_stamp_ns=departure_stamp, loss_stamp_ns=loss[0],
                                       ids=ids, canceled=ids[1], max_drift_m=window["max_drift_m"],
