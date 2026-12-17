@@ -244,3 +244,52 @@ def test_results_are_written_once_and_separable_by_version(tmp_path, scenarios, 
         assert 'R1-A:fwd' in f.read()
     with pytest.raises(FileExistsError):
         core.write_results(out, rows, [], meta)
+
+
+@pytest.mark.parametrize("replacement", [
+    "b: [true, 0, 90]",
+    "b: [0.0, 0.0, 0], b: [1, 0, 90]",
+])
+def test_a_corrupt_coordinate_cannot_silently_change_the_request(tmp_path, replacement):
+    text = SCENARIO_TEMPLATE.format(pairs='  - {id: p, from: a, to: b, expect: success}')
+    with pytest.raises(ValueError):
+        core.load_scenarios(write(tmp_path, 's.yaml', text.replace('b: [1, 0, 90]', replacement)))
+
+
+def test_reverse_must_be_a_boolean(tmp_path):
+    text = SCENARIO_TEMPLATE.format(pairs='  - {id: p, from: a, to: b, reverse: "false", expect: success}')
+    with pytest.raises(ValueError):
+        core.load_scenarios(write(tmp_path, 's.yaml', text))
+
+
+@pytest.mark.parametrize('poses', [
+    [(0., 0.), (math.nan, 1.)],
+    [(math.inf, 0.), (1., 1.)],
+    [(True, 0.), (1., 1.)],
+    [(1e308, 0.), (-1e308, 0.)],
+    [(0., 0., 2.), (1., 1., 2.)],
+])
+def test_invalid_path_cannot_count_as_a_success_or_corrupt_summary(scenarios, planners, poses):
+    def invalid(planner_id, start, goal):
+        return core.PlanOutcome(True, poses, .2, 1., 0, 'NONE')
+
+    rows = run(scenarios, planners, invalid)
+    for row in rows:
+        assert not row['plan_success'] and row['failure_reason']
+        assert row['planned_distance'] == row['path_end_error'] == ''
+        assert not row['expectation_met']
+    assert all(row['plan_successes'] == 0 for row in core.summarize(rows))
+
+
+@pytest.mark.parametrize('reason', [
+    'GOAL_REJECTED',
+    'CLIENT_TIMEOUT_GOAL_RESPONSE',
+    'CLIENT_TIMEOUT_RESULT',
+    'CLIENT_ERROR:TimeoutError',
+])
+def test_no_planner_response_cannot_confirm_an_expected_failure(scenarios, planners, reason):
+    def no_response(planner_id, start, goal):
+        return core.PlanOutcome(False, failure_reason=reason)
+
+    rows = run(scenarios, planners, no_response)
+    assert not any(row['expectation_met'] for row in rows)
