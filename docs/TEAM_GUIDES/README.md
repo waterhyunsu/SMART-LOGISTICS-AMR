@@ -4,6 +4,8 @@
 
 [강의실 주행 전 준비](../../experiments/classroom_prep/README.md)에서 C·D 정지 점검, HOME ↔ S1 계획 양식, E의 무적재 관제 MOCK을 확인할 수 있다.
 
+[첫 실차 업무 지시서](REAL_FIRST_RUN.md) · A와 E는 [목적지 선택 API](../REAL_NAVIGATION_API.md)와 [OpenAPI 파일](../real_navigation.openapi.yaml)에서 같은 요청과 응답 형식을 사용한다. 실차 송신은 별도 검증과 승인이 필요하다.
+
 새 작업은 최신 `main`에서 분기한다. 개인 변경과 진행 중인 커밋은 현재 브랜치에 보존한다. 아래는 C의 새 작업 예시다.
 
 ```bash
