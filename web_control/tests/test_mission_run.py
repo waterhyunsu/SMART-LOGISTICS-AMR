@@ -1,6 +1,6 @@
 """미션 실행 요청 (INTERFACES §11.1 "미션 실행 요청", §4.6 "A가 준비 상태를 종합하여 미션 실행 허용 여부를 결정").
 A 코드에는 아직 없어 문서 기준으로 MOCK 대역에 넣었다. A 구현이 올라오면 호출 이름·결과 값을 맞춘다."""
-from conftest import run_mission
+from .conftest import run_mission
 
 
 def _run(http, mid):
@@ -67,7 +67,7 @@ def test_jobs_added_while_running_continue_without_new_run(make_client, mock_a):
 
 def test_run_after_completion_is_rejected_even_if_previously_allowed(make_client, mock_a):
     """미션이 끝난 뒤의 실행 요청은 '이미 실행 중'이 아니라 '이미 완료된 미션'으로 거부."""
-    from conftest import waiting_step
+    from .conftest import waiting_step
     http = make_client(mock_a)
     mid, step = waiting_step(http, mock_a, pickup="PICKUP_1", dropoff="HOME")
     http.post("/api/handoffs", json={"mission_id": mid, "step_id": step})

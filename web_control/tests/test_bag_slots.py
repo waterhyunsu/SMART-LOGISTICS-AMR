@@ -1,7 +1,7 @@
 """MOCK 가상 적재함 2칸 (bag_slots). 실물 적외선 센서 도착 전 화면 시연용.
 필드 이름·의미는 관제화면·S24 인계화면 개발 요청서 §3을 따른다 (A 게이트웨이 bag_slots 코드는 아직 main에 없음)."""
 import pytest
-from conftest import waiting_step
+from .conftest import waiting_step
 
 from app.main import load_waypoints
 from app.mock_mission import MockMissionManager

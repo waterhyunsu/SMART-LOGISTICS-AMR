@@ -1,5 +1,5 @@
 """Job 등록 요청 기록과 재전송 (인계 요청과 분리). A register_jobs 계약에 맞춘다."""
-from conftest import run_mission
+from .conftest import run_mission
 
 
 def test_job_request_is_recorded_and_registered_as_step_pair(make_client, mock_a):

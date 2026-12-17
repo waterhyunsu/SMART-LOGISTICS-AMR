@@ -16,7 +16,7 @@ from app.mission_client import MissionTimeout
 from app.mock_mission import MockMissionManager
 from app.requests_service import RequestRejected, RequestService
 
-from conftest import waiting_step
+from .conftest import waiting_step
 
 
 class SlowFirstThenAccept:

@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 import pytest
-from conftest import waiting_step
+from .conftest import waiting_step
 
 pw = pytest.importorskip("playwright.sync_api")
 
