@@ -137,6 +137,8 @@ function view(j, a) {
       btn: ['locked', '복구 확인 중'], note: '보통 몇 초 안에 끝납니다.', nc: 'warn', dim: true };
   }
   if (j.phase === 'completed') return { ...V, where: ['', '운행 종료'], say: '모든 인계가<br>끝났습니다', sub: '로봇이 HOME에 도착했습니다.' };
+  if (motionUnconfirmed(a)) return { ...V, where: ['warn', `${esc(wp)} · 실행 미승인`],
+    say: KO.motion_unknown, sub: '관제 담당자에게 알려 주세요. 확인 전까지 가방을 그대로 두세요.' };
   // 출발 전 · 이동 중 · 다음 목표 준비 중: 적재함이 배정과 다르면 A가 출발을 막는다 → 무엇을 해야 하는지 먼저 안내
   if (['not_run', 'moving', 'dispatching'].includes(j.phase)) {
     const b = a.bag_slots, bad = j.tiles?.find((x) => x.mismatch), unknown = j.tiles?.find((x) => x.occ === null);

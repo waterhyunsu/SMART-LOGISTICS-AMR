@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 import pytest
-from .conftest import waiting_step
+from .conftest import run_mission, waiting_step
 
 pw = pytest.importorskip("playwright.sync_api")
 
@@ -385,3 +385,44 @@ def test_dashboard_handoff_guidance_follows_sensors(make_client, mock_a):
         streams[0].send(http.get("/api/state").text)
         pw.expect(hint).to_contain_text("현장 인계 화면")
         pw.expect(button).to_be_disabled()
+
+
+@pytest.mark.parametrize("path", ["/", "/handoff"])
+def test_unapproved_claim_is_not_evidence_of_motion(make_client, mock_a, path):
+    mock_a.bag_sensors = True
+    http = make_client(mock_a)
+    assert http.post("/api/job-requests", json={"pickup": "PICKUP_1", "dropoff": "DROP_1"}).status_code == 201
+    run_mission(http, mock_a)
+    goal = mock_a.claim_next_goal()
+    # A가 목표를 선점한 뒤 UUID 저장에 실패하면 송신 없이 실행 승인이 해제된다.
+    mock_a.run_authorized = False
+    snap = http.get("/api/state").json()
+    assert snap["a_state"]["current_goal"] == goal
+    pc = path == "/"
+    with dashboard(http, path, snap) as (page, streams, button):
+        status = page.locator("#now-status" if pc else "#say")
+        pw.expect(status).to_contain_text("주행 상태 확인 필요", timeout=1500)
+        assert not button.is_visible() or button.is_disabled()
+        if pc:
+            assert page.locator("#mission-status").inner_text() == "주행 상태 확인 필요"
+            assert page.locator("#run-state").inner_text() == "실행 미승인"
+            jobs = page.locator("#job-table tbody")
+            assert "이동 중" not in jobs.inner_text() and "운행 중" not in jobs.inner_text()
+            assert page.locator("#run-btn").is_enabled()
+
+        # 도착 후에는 재시작 복구로 재승인이 필요한 경우만 새 인계를 막는다.
+        assert mock_a.arrive(goal["step_id"])
+        mock_a.set_sensor(1, True)
+        snap = http.get("/api/state").json()
+        state = snap["a_state"]
+        assert state["waiting_confirmation"] and not state["run_authorized"]
+        state["handoff_requires_run"] = True
+        streams[0].send(json.dumps(snap))
+        pw.expect(page.locator("#now-action" if pc else "#btn")).to_contain_text("승인")
+        pw.expect(button).to_be_disabled()
+        if pc:
+            pw.expect(page.locator("#mission-status")).to_have_text("인계 대기")
+            assert "운행 중" not in jobs.inner_text()
+        state["handoff_requires_run"] = False
+        streams[0].send(json.dumps(snap))
+        pw.expect(button).to_be_enabled()

@@ -161,6 +161,7 @@ function renderNow(a, j, stale) {
     : a.recovery_required && ((wp === 'HOME' && !goal?.step_id) || allDone(a)) ? ['bad', 'HOME 복귀 중 정지 · 로봇 위치 확인 필요']
     : a.recovery_required ? ['warn', `${wp ? `${esc(wp)} · ` : ''}복구 확인 중`]
     : j.phase === 'offline' ? ['bad', esc(j.block)]
+    : motionUnconfirmed(a) ? ['warn', `${esc(wp)} · ${KO.motion_unknown}`]
     : j.phase === 'arrived' ? [j.block ? 'warn' : 'wait', `${esc(wp)} 도착 · ${j.kind} 확인 대기`]
     : j.phase === 'moving' && a.bag_slots && (a.bag_slots.alarm || a.bag_slots.dispatch_ready === false) ? ['warn', `${esc(toWp(wp))} 이동 중 · 적재함 상태가 배정과 다릅니다 (도착해도 되돌리기 전에는 인계 불가)`]
     : j.phase === 'moving' ? ['move', `${esc(toWp(wp))} 이동 중 · 도착하면 ${j.kind}`]
@@ -248,12 +249,13 @@ function renderRun(a) {
   // 미션 상태 (#mission-status: PR #32 slot_lab verify_browser.py 가 '완료'를 확인한다)
   // A의 active는 주문 등록 직후부터 인계 대기까지 포함한다.
   const status = a.recovery_required ? 'recovery_required'
+    : motionUnconfirmed(a) ? 'motion_unknown'
     : a.mission_status === 'active' && a.waiting_confirmation ? 'waiting_confirmation'
     : a.mission_status === 'active' && !a.current_goal ? 'pending'
     : a.mission_status;
   $('#mission-status').innerHTML = a.mission_id ? badge(status) : '';
   $('#run-state').innerHTML = a.mission_id && a.mission_status !== 'completed' && !a.recovery_required
-    ? badge(a.run_authorized ? 'run_on' : 'run_off') : '';
+    ? badge(a.run_authorized ? 'run_on' : a.current_goal ? 'run_unapproved' : 'run_off') : '';
   $('#plan-line').innerHTML = a.mission_id
     ? `계획 v${a.active_version ?? 0} ${a.plan_status ? badge(a.plan_status) : ''}${a.ready === false ? ' · <span class="err">C·D 준비 안 됨</span>' : ''}`
     : '';
@@ -298,6 +300,7 @@ function renderJobs(view) {
   const a = view.a_state || {};
   const steps = {}; (a.steps || []).forEach((x) => { (steps[x.job_id] ||= {})[x.kind] = x; });
   const b = a.bag_slots, cur = a.current_goal?.step_id;
+  const stepBadge = (s) => !s ? '' : badge(s.status === 'executing' && motionUnconfirmed(a) ? 'motion_unknown' : s.status);
   $('#job-table tbody').innerHTML = (a.jobs || []).map((j) => {
     const p = steps[j.job_id]?.PICKUP, d = steps[j.job_id]?.DROPOFF;
     const held = b ? (b.jobs || []).indexOf(j.job_id) : -1;
@@ -305,7 +308,7 @@ function renderJobs(view) {
     const slot = !b ? '<span class="muted">-</span>' : held >= 0 ? `${held + 1}번` : planned ? `${b.target_slot}번 <span class="muted small">(적재 예정)</span>` : '<span class="muted">-</span>';
     const now = (p && cur === p.step_id) || (d && cur === d.step_id);
     return `<tr class="${now ? 'now' : ''}"><td><b class="jobno">#${esc(shortJob(j.job_id))}</b> <span class="muted small">${esc(j.job_id)}</span></td><td>${esc(p?.waypoint_id)} → ${esc(d?.waypoint_id)}</td>
-      <td>${slot}</td><td>${p ? badge(p.status) : ''}</td><td>${d ? badge(d.status) : ''}</td><td>${badge(j.status)}</td></tr>`;
+      <td>${slot}</td><td>${stepBadge(p)}</td><td>${stepBadge(d)}</td><td>${badge(j.status === 'active' ? 'job_active' : j.status)}</td></tr>`;
   }).join('') || '<tr><td colspan="6" class="muted">A에 등록된 주문이 없습니다</td></tr>';
 }
 
