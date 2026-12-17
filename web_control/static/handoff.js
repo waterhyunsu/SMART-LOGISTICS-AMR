@@ -2,7 +2,7 @@
 // 표시는 모두 A 상태(a_state)에서 나온다. 버튼 판정은 PC 화면과 같은 common.js judgeHandoff (센서 필수).
 // 새 인계 버튼과 재전송 버튼을 동시에 두지 않는다. 웹이 직접 주행을 재개하지 않는다.
 
-const H = { snap: null, last: null, ws: false, submitting: false, retrying: false, events: [], phaseKey: null, sock: null, lastMsg: 0, recSince: null, recSawSlot: false,
+const H = { snap: null, last: null, ws: false, submitting: false, awaitingState: false, retrying: false, events: [], phaseKey: null, sock: null, lastMsg: 0, recSince: null, recSawSlot: false,
   resume: null };   // 재출발 요청: { attempt, state: 'sending'|'accepted'|'unknown'|'conflict'|'invalid' }
 const kindKo = (k) => (k === 'PICKUP' ? '적재' : '하역');
 const now = () => new Date().toISOString();
@@ -29,6 +29,7 @@ function connect() {
     if (H.sock !== ws) return;
     H.lastMsg = Date.now();
     H.snap = JSON.parse(e.data);
+    H.awaitingState = false;
     if (!H.ws) { H.ws = true; note(H.events.length ? '이 단말 다시 연결' : '이 단말 연결', H.events.length ? '재연결' : '연결됨'); }
     render();                                               // 새 상태를 받은 뒤에만 연결로 표시
   };
@@ -41,7 +42,6 @@ setInterval(() => {
   try { old?.close(); } catch { /* 이미 닫힘 */ }
   setTimeout(connect, 500);
 }, 1000);
-async function refresh() { try { H.snap = await api('/api/state'); } catch { /* 다음 방송 */ } render(); }
 
 // ------------------------------------------------------------------ 그리기
 const $$ = (id) => document.getElementById(id);
@@ -211,7 +211,7 @@ function view(j, a) {
     sub: '센서 신호를 받지 못했어요. 관제 담당자에게 알려 주세요.', btn: ['locked', '센서 확인 대기'], note: `${unknown.n}번 칸 센서가 다시 잡히면 버튼이 켜집니다.`, nc: 'warn' };
   const rejected = j.last?.status === 'REJECTED'
     ? `직전 확인이 거부됨${j.last.last_error ? `: ${esc(reasonKo(j.last.last_error))}` : ' — 센서가 맞을 때 버튼이 켜지면 다시 눌러 주세요.'}` : '';
-  if (H.submitting) return { ...base, say: sayAsk(j, t), sub: j.step.kind === 'PICKUP' ? pickSub : dropSub,
+  if (H.submitting || H.awaitingState) return { ...base, say: sayAsk(j, t), sub: j.step.kind === 'PICKUP' ? pickSub : dropSub,
     btn: ['busy', '<span class="spin"></span>확인 중'], note: 'A의 응답을 기다리는 중입니다. 다시 누르지 않아도 됩니다.' };
   if (j.waitSensor) return { ...base, say: j.step.kind === 'PICKUP' ? `<b>${t}번 칸</b>에<br>가방을 넣어 주세요` : `<b>${t}번 칸</b>에서<br>가방을 꺼내 주세요`,
     sub: j.step.kind === 'PICKUP' ? pickSub : dropSub, btn: ['locked', j.step.kind === 'PICKUP' ? '가방을 넣으면 켜집니다' : '가방을 꺼내면 켜집니다'],
@@ -226,7 +226,7 @@ function render() {
   const s = H.snap; if (!s) return;
   if (s.a_connected) H.last = s.a_state || {};
   const a = s.a_connected ? (s.a_state || {}) : (H.last || {});
-  const j = judgeHandoff({ ...s, a_state: a }, { wsConnected: H.ws, submitting: H.submitting, requireSensors: true });
+  const j = judgeHandoff({ ...s, a_state: a }, { wsConnected: H.ws, submitting: H.submitting || H.awaitingState, requireSensors: true });
   if (!s.a_connected && H.ws) j.phase = 'offline';
   j.rk = j.phase === 'recovery' ? recoveryKind({ ...s, a_state: a }) : null;
   if (j.phase === 'recovery') { H.recSince ??= Date.now(); if (j.rk?.kind === 'slot') H.recSawSlot = true; }
@@ -268,7 +268,7 @@ async function sendHandoff(missionId, stepId) {
   H.submitting = true; render();                 // 누른 즉시 잠금
   try { await api('/api/handoffs', { method: 'POST', body: JSON.stringify({ mission_id: missionId, step_id: stepId }) }); }
   catch { /* 결과는 기록과 새 A 상태로 확인한다 */ }
-  finally { await refresh(); H.submitting = false; render(); }   // 기록과 대조한 뒤 잠금 해제
+  finally { H.awaitingState = !(await refresh(H)); H.submitting = false; render(); }   // 기록과 대조한 뒤 잠금 해제
 }
 // 재적재 확인 및 출발: 누른 순간의 두 ID를 고정하고 한 번만 보낸다. 자동 재전송 없음 (요청서 §5)
 async function sendResume(missionId, attemptId) {
@@ -287,14 +287,16 @@ async function sendResume(missionId, attemptId) {
   note(`재적재 확인 및 출발${code ? ` (${code})` : ''}`, { accepted: '승인', conflict: '조건 변경', pending: '조건 확인 중', invalid: '형식 오류', unknown: '결과 미확인' }[state],
     state === 'accepted' ? 'ok' : state === 'unknown' ? 'warn' : 'bad');
   H.resume = { attempt: attemptId, state };
-  await refresh();
+  await refresh(H); render();
   if (state === 'unknown') await confirmAfterUnknown(attemptId);
 }
 // 결과를 모르면 상태를 다시 읽을 수 있을 때까지 잠근다. 같은 시도가 여전히 승인 가능하면 직원이 다시 확인할 수 있다
 async function confirmAfterUnknown(attemptId) {
   for (let i = 0; i < 60 && H.resume?.attempt === attemptId && H.resume.state === 'unknown'; i++) {
-    try { H.snap = await api('/api/state'); if (H.ws && H.snap.a_connected) { H.resume = { attempt: attemptId, state: 'checked' }; break; } }
-    catch { /* 아직 연결 안 됨 */ }
+    if (await refresh(H) && H.ws && H.snap.a_connected && H.resume?.attempt === attemptId && H.resume.state === 'unknown') {
+      H.resume = { attempt: attemptId, state: 'checked' };
+      break;
+    }
     await new Promise((ok) => setTimeout(ok, 1500));
   }
   render();
@@ -304,7 +306,7 @@ async function retry(eventId) {
   if (H.retrying) return;
   H.retrying = true; render();
   try { await api(`/api/handoffs/${encodeURIComponent(eventId)}/retry`, { method: 'POST' }); } catch { /* 기록으로 확인 */ }
-  finally { await refresh(); H.retrying = false; render(); }
+  finally { await refresh(H); H.retrying = false; render(); }
 }
 
 // ------------------------------------------------------------------ 최근 기록 (읽기 전용, 이 미션)

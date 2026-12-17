@@ -1,5 +1,6 @@
 """Playwright 1.48+와 Chromium 선택 시험. E의 실제 두 화면에 MOCK 상태를 보내며 외부 서버는 사용하지 않는다."""
 import json
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 import pytest
@@ -8,26 +9,20 @@ from conftest import waiting_step
 pw = pytest.importorskip("playwright.sync_api")
 
 
-@pytest.mark.parametrize("path", ["/", "/handoff"])
-def test_reapproval_blocks_new_handoff_but_not_same_event(make_client, mock_a, path):
-    mock_a.bag_sensors = True
-    http = make_client(mock_a)
-    mission, step = waiting_step(http, mock_a)
-    mock_a.set_sensor(1, True)
-    snap = http.get("/api/state").json()
-    state = snap["a_state"]
-    assert state["bag_slots"]["handoff_ready"]
-    state.update(handoff_requires_run=True, run_authorized=False)
+@contextmanager
+def dashboard(http, path, snap):
     streams = []
 
     def serve(route):
-        response = http.request(route.request.method, urlsplit(route.request.url).path)
+        response = http.request(route.request.method, urlsplit(route.request.url).path,
+                                json=route.request.post_data_json)
         route.fulfill(status=response.status_code, body=response.content,
                       content_type=response.headers["content-type"])
 
     def connect(ws):
         streams.append(ws)
-        ws.send(json.dumps(snap))
+        if snap is not None:
+            ws.send(json.dumps(snap))
 
     with pw.sync_playwright() as engine:
         try:
@@ -43,6 +38,22 @@ def test_reapproval_blocks_new_handoff_but_not_same_event(make_client, mock_a, p
         page.route_web_socket("**/ws", connect)
         page.goto("http://moveit.test" + path)
         button = page.locator("#now-action button" if pc else "#btn")
+        yield page, streams, button
+        browser.close()
+
+
+@pytest.mark.parametrize("path", ["/", "/handoff"])
+def test_reapproval_blocks_new_handoff_but_not_same_event(make_client, mock_a, path):
+    mock_a.bag_sensors = True
+    http = make_client(mock_a)
+    mission, step = waiting_step(http, mock_a)
+    mock_a.set_sensor(1, True)
+    snap = http.get("/api/state").json()
+    state = snap["a_state"]
+    assert state["bag_slots"]["handoff_ready"]
+    state.update(handoff_requires_run=True, run_authorized=False)
+    pc = path == "/"
+    with dashboard(http, path, snap) as (page, streams, button):
         pw.expect(button).to_be_disabled()
         pw.expect(page.locator("#now-action" if pc else "#btn")).to_contain_text("승인")
         if pc:
@@ -100,4 +111,85 @@ def test_reapproval_blocks_new_handoff_but_not_same_event(make_client, mock_a, p
             button.click()
         assert retry.value.json()["status"] == "ACCEPTED"
         assert mock_a.handoff_accept_count[step] == 1
-        browser.close()
+
+
+@pytest.mark.parametrize("path", ["/", "/handoff"])
+def test_late_handoff_refresh_cannot_replace_newer_recovery(make_client, mock_a, path):
+    mock_a.bag_sensors = True
+    http = make_client(mock_a)
+    waiting_step(http, mock_a)
+    mock_a.set_sensor(1, True)
+    snap = http.get("/api/state").json()
+    mock_a.timeout_next = True
+    with dashboard(http, path, snap) as (page, streams, button):
+        pending = []
+        page.route("**/api/state", lambda route: pending.append(route))
+        with page.expect_request("**/api/state"):
+            button.click()
+        delayed = http.get("/api/state").json()
+        assert delayed["handoffs"][0]["status"] == "UNCONFIRMED"
+        mock_a.recovery_required = True
+        streams[0].send(http.get("/api/state").text)
+        status = page.locator("#now-status" if path == "/" else "#where")
+        pw.expect(status).to_contain_text("복구")
+        pending[0].fulfill(json=delayed)
+        page.wait_for_function("() => !S.submitting" if path == "/" else "() => !H.submitting")
+        assert "복구" in status.inner_text()
+        assert not button.is_visible() or button.is_disabled()
+
+
+@pytest.mark.parametrize("path", ["/", "/handoff"])
+def test_lost_handoff_and_failed_refresh_wait_for_new_state(make_client, mock_a, path):
+    mock_a.bag_sensors = True
+    http = make_client(mock_a)
+    waiting_step(http, mock_a)
+    mock_a.set_sensor(1, True)
+    snap = http.get("/api/state").json()
+    with dashboard(http, path, snap) as (page, streams, button):
+        page.route("**/api/handoffs", lambda route: route.abort())
+        page.route("**/api/state", lambda route: route.abort())
+        with page.expect_request("**/api/state"):
+            button.click()
+        page.wait_for_function("() => !S.submitting" if path == "/" else "() => !H.submitting")
+        assert button.is_disabled()
+        streams[0].send(http.get("/api/state").text)
+        pw.expect(button).to_be_enabled()
+
+
+def test_orders_locked_until_first_dashboard_state(make_client, mock_a):
+    http = make_client(mock_a)
+    with dashboard(http, "/", None) as (page, streams, _):
+        submit = page.locator("#job-form [type=submit]")
+        page.locator("#job-form option").first.wait_for(state="attached")
+        assert submit.is_disabled()
+        streams[0].send(http.get("/api/state").text)
+        pw.expect(submit).to_be_enabled()
+
+
+def test_unknown_resume_cannot_reopen_old_attempt_after_new_frame(make_client, mock_a):
+    mock_a.bag_sensors = True
+    http = make_client(mock_a)
+    waiting_step(http, mock_a)
+    mock_a.set_sensor(1, True)
+    snap = http.get("/api/state").json()
+    state = snap["a_state"]
+    state.update(source="SIM", recovery_required=True, waiting_confirmation=False,
+                 bag_resume={"slots": [1], "ready": True})
+    state["current_goal"]["attempt_id"] = "old"
+    state["bag_slots"]["jobs"][0] = state["steps"][0]["job_id"]
+    with dashboard(http, "/handoff", snap) as (page, streams, button):
+        pending = []
+        page.route("**/api/mission/resume", lambda route: route.fulfill(status=504, json={}))
+        page.route("**/api/state", lambda route: pending.append(route))
+        page.route("**/api/state", lambda route: route.fulfill(json=snap), times=1)
+        button.click()
+        pw.expect(button).to_contain_text("결과 확인 중")
+
+        new = {**state, "recovery_required": False, "bag_resume": None,
+               "current_goal": {**state["current_goal"], "attempt_id": "new"}}
+        streams[0].send(json.dumps({**snap, "a_state": new}))
+        pw.expect(button).to_be_hidden()
+        with page.expect_request_finished(lambda req: req.url.endswith("/api/state")):
+            pending[0].fulfill(json=snap)
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        assert not button.is_visible()

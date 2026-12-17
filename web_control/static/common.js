@@ -73,6 +73,16 @@ async function api(path, opts = {}) {
   return body;
 }
 
+// 조회 도중 WebSocket 등으로 새 상태를 받았다면 늦게 온 응답으로 되돌리지 않는다.
+async function refresh(screen) {
+  const previous = screen.snap;
+  try {
+    const current = await api('/api/state');
+    if (screen.snap === previous) screen.snap = current;
+  } catch { /* 다음 방송을 기다린다 */ }
+  return screen.snap !== previous;
+}
+
 // 주문 구간: E 작업 요청 기록(미션이 바뀌어도 남음)을 먼저 보고, 없으면 A 단계에서 찾는다.
 function jobRoute(snap, jobId) {
   const r = (snap?.job_requests || []).find((x) => x.job_id === jobId);

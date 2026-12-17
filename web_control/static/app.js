@@ -2,7 +2,8 @@
 // 화면에 보이는 미션·주문·단계·적재함 상태는 모두 A가 준 값(a_state)이다. E는 요청과 발신 기록만 관리한다.
 // 공통 함수·인계 판정은 common.js (현장 인계 화면과 같이 쓴다).
 
-let S = { config: null, wps: {}, snap: null, lastA: null, lastAt: null, ws: false, submitting: false, sock: null, lastMsg: 0, recSince: null };
+let S = { config: null, wps: {}, snap: null, lastA: null, lastAt: null, ws: false, orderBlocked: true,
+  submitting: false, awaitingState: false, sock: null, lastMsg: 0, recSince: null };
 
 function msg(text, ok, keepFault) {
   const m = $('#form-msg'); m.className = `small ${ok ? 'ok' : 'err'}`; m.textContent = text;
@@ -23,7 +24,13 @@ function connect() {
   S.sock = ws;
   // 연결이 끊기면 즉시 끊김으로, 재접속 뒤 새 상태를 받은 다음에만 연결로 표시한다
   ws.onclose = () => { if (S.sock !== ws) return; setWs(false); setTimeout(connect, 2000); };
-  ws.onmessage = (e) => { if (S.sock !== ws) return; S.lastMsg = Date.now(); S.snap = JSON.parse(e.data); if (!S.ws) setWs(true); else render(); };
+  ws.onmessage = (e) => {
+    if (S.sock !== ws) return;
+    S.lastMsg = Date.now();
+    S.snap = JSON.parse(e.data);
+    S.awaitingState = false;
+    if (!S.ws) setWs(true); else render();
+  };
 }
 setInterval(() => {
   if (!S.ws || Date.now() - S.lastMsg <= STALE_MS) return;
@@ -31,9 +38,6 @@ setInterval(() => {
   try { old?.close(); } catch { /* 이미 닫힘 */ }
   setTimeout(connect, 500);
 }, 1000);
-async function refresh() {
-  try { S.snap = await api('/api/state'); render(); } catch { /* 다음 방송을 기다린다 */ }
-}
 
 // 정지가 RECOVERY_SLOW_MS 넘게 이어지는지 (이 화면이 처음 본 시각과 운행 기록 시각 중 이른 것 기준)
 function recoverySlow(rk) {
@@ -70,7 +74,7 @@ function render() {
     : 'A(Mission Manager)가 응답하지 않습니다. A 게이트웨이가 켜져 있는지 확인하세요.';
   if (!a.recovery_required && current) S.recSince = null;
   renderRecovery(a);
-  const j = judgeHandoff(view, { wsConnected: S.ws, submitting: S.submitting });
+  const j = judgeHandoff(view, { wsConnected: S.ws, submitting: S.submitting || S.awaitingState });
   renderAttention(s, a, j);
   renderNow(a, j, stale);
   renderSlots(a);
@@ -187,7 +191,7 @@ function renderNow(a, j, stale) {
       : j.waitSensor ? `<p class="small">${j.target}번 칸${j.step.kind === 'PICKUP' ? '에 가방을 넣어' : '에서 가방을 꺼내'} 주세요. 센서가 확인되면 버튼이 켜집니다.</p>`
       : j.tiles ? '' : `<p class="small">${j.step.kind === 'PICKUP' ? '가방을 실은 뒤' : '가방을 내린 뒤'} 누르세요 <span class="muted">(센서 미사용 · 수동 인계)</span></p>`;
     html = `${hint}<button class="confirm wide" data-handoff="${esc(j.step.step_id)}" ${j.canConfirm ? '' : 'disabled'}>${
-      S.submitting ? '확인 중…' : j.waitSensor ? '센서 확인 대기' : `${slotTxt}${j.kind} 확인`}</button>
+      S.submitting || S.awaitingState ? '확인 중…' : j.waitSensor ? '센서 확인 대기' : `${slotTxt}${j.kind} 확인`}</button>
       ${stale ? '<p class="small err">A 응답 없음: 다시 응답하면 최신 상태로 판단합니다.</p>' : ''}
       ${j.last && j.last.status === 'REJECTED' ? `<p class="small err">직전 요청이 거부됨${j.last.last_error ? ` — ${esc(reasonKo(j.last.last_error))}`
         : j.tiles ? ' — A가 사유를 주지 않았습니다. 대상 칸 센서가 맞아 버튼이 켜지면 다시 누르세요 (새 요청)' : ' — 실제로 인계했다면 다시 누르세요 (새 요청)'}</p>` : ''}`;
@@ -204,7 +208,7 @@ async function sendHandoff(missionId, stepId) {
     const r = await api('/api/handoffs', { method: 'POST', body: JSON.stringify({ mission_id: missionId, step_id: stepId }) });
     msg(`${r.event_id}: ${KO[r.status]}`, r.status === 'ACCEPTED');
   } catch (e) { msg(e.message); }
-  finally { await refresh(); S.submitting = false; render(); }   // 최신 상태·기록과 대조한 뒤 잠금 해제
+  finally { S.awaitingState = !(await refresh(S)); S.submitting = false; render(); }   // 최신 상태·기록과 대조한 뒤 잠금 해제
 }
 
 async function retryHandoff(id, btn) {

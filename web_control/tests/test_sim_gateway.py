@@ -937,3 +937,51 @@ def test_reapproval_preserves_held_request_before_unconfirmed_order(sim, gw, mon
     assert sim.post("/api/mission/run", json={"mission_id": gw.mission_id}).json()["outcome"] == "accepted"
     asyncio.run(svc.sync_with_a(gw.state(), min_interval=0))
     assert writes(begin) == expected
+
+
+@pytest.mark.parametrize("startup", [False, True])
+def test_recovering_mission_keeps_handoff_ahead_of_later_order(sim, gw, startup):
+    step = _to_g8_waiting(sim, gw)
+    gw.restart_a()
+    held = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+    gw.fail_next = True
+    later = sim.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G6"}).json()
+    assert (held["status"], later["status"]) == ("RECOVERY_PENDING", "UNCONFIRMED")
+    sim.app.state.db.execute("UPDATE handoff_events SET created_at='01' WHERE event_id=?",
+                             (held["event_id"],))
+    service = sim.app.state.svc
+    if startup:
+        asyncio.run(service.recover())
+    else:
+        asyncio.run(service.sync_with_a(gw.state(), min_interval=0))
+    assert service.get_job_request(later["request_id"])["attempts"] == 1
+    assert service.get_handoff(held["event_id"])["attempts"] == 1
+
+    gw.d_confirms()
+    assert sim.post("/api/mission/run", json={"mission_id": gw.mission_id}).json()["outcome"] == "accepted"
+    begin = len(gw.requests)
+    assert asyncio.run(service.sync_with_a(gw.state(), min_interval=0)) == 2
+    writes = [body for method, _, body in gw.requests[begin:] if method == "POST"]
+    assert writes[0]["event_id"] == held["event_id"]
+    assert writes[1]["job_id"] == later["job_id"]
+
+
+def test_sync_keeps_inflight_order_ahead_of_unconfirmed_handoff(sim, gw):
+    step = _to_g8_waiting(sim, gw)
+    gw.fail_next = True
+    order = sim.post("/api/job-requests", json={"pickup": "S1", "dropoff": "G5"}).json()
+    gw.fail_next = True
+    event = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+    assert order["status"] == event["status"] == "UNCONFIRMED"
+    # The original /v1/jobs request is still on the wire while polling retries the handoff.
+    db = sim.app.state.db
+    db.execute("UPDATE job_requests SET status='PENDING_SEND', created_at='01' WHERE request_id=?",
+               (order["request_id"],))
+    service = sim.app.state.svc
+    assert asyncio.run(service.sync_with_a(gw.state(), min_interval=0)) == 0
+    assert service.get_job_request(order["request_id"])["status"] == "PENDING_SEND"
+    assert service.get_handoff(event["event_id"])["attempts"] == 1
+    db.execute("UPDATE job_requests SET status='UNCONFIRMED' WHERE request_id=?", (order["request_id"],))
+    assert asyncio.run(service.sync_with_a(gw.state(), min_interval=0)) == 2
+    assert service.get_job_request(order["request_id"])["status"] == "ACCEPTED"
+    assert service.get_handoff(event["event_id"])["status"] == "ACCEPTED"
