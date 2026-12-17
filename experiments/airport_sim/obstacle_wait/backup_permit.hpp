@@ -78,11 +78,16 @@ public:
         O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
       if (owner_.fd < 0) return false;
       key_ = key;
+      last_stamp_ = 0;
       if (flock(owner_.fd, LOCK_EX | LOCK_NB) < 0) return false;
     }
     if (key_ != key) return false;
     const int64_t stamp = monotonic_ns();
-    return pwrite(owner_.fd, &stamp, sizeof(stamp), 0) == sizeof(stamp);
+    // The server may miss the expiry between two cycles. Never revive a lapsed grant.
+    if (last_stamp_ && std::chrono::nanoseconds(stamp - last_stamp_) > heartbeat_limit) return false;
+    if (pwrite(owner_.fd, &stamp, sizeof(stamp), 0) != sizeof(stamp)) return false;
+    last_stamp_ = stamp;
+    return true;
   }
 
   void revoke() {
@@ -97,6 +102,7 @@ public:
 private:
   File owner_;
   std::string key_;
+  int64_t last_stamp_ = 0;
 };
 
 inline bool authorized(const CycleLock& lock, const UUID& id) {

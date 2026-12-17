@@ -6,7 +6,13 @@ namespace airport_backup {
 // without publishing zero. Do not leave a previous reverse command active.
 template<class NativeCycle, class Stop>
 nav2_behaviors::ResultStatus checked_motion(NativeCycle&& move, Stop&& stop) {
-  auto result = move();
+  nav2_behaviors::ResultStatus result;
+  try {
+    result = move();
+  } catch (...) {
+    stop();
+    throw;
+  }
   if (result.status == nav2_behaviors::Status::FAILED) stop();
   return result;
 }
