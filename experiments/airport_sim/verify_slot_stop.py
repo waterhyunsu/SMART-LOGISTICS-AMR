@@ -130,9 +130,9 @@ def trial(node, snapshot, output):
     send('S4')
     arrive('S4')
     handoff(True)
-    start = poses[-1][1][:2]
+    departure_stamp, start_pose = poses[-1]
     original = send('G8')
-    wait(node, lambda: math.dist(start, poses[-1][1][:2]) >= .5, 45, 'No motion')
+    wait(node, lambda: math.dist(start_pose[:2], poses[-1][1][:2]) >= .5, 45, 'No motion')
     check(statuses.get(ids[1]) == GoalStatus.STATUS_EXECUTING, 'G8 not active')
     beams[0] = False
     loss = poses[-1]
@@ -186,7 +186,8 @@ def trial(node, snapshot, output):
             writer.writerow(("received_steady", "observed_sim_ns", "action", "uuid", "status"))
             writer.writerows(motion_changes)
     output.write_text(json.dumps(dict(limit=node.max_payload_bags, owned_follow=owned, cost_revision=revision, arrival_stamps_ns=arrival_stamps,
-                                      loss_stamp_ns=loss[0], ids=ids, canceled=ids[1], max_drift_m=window["max_drift_m"],
+                                      departure_stamp_ns=departure_stamp, loss_stamp_ns=loss[0],
+                                      ids=ids, canceled=ids[1], max_drift_m=window["max_drift_m"],
                                       stationary_window=window,
                                       world_errors_m=errors, handoffs=2, home=state.home_status), indent=2) + '\n')
 

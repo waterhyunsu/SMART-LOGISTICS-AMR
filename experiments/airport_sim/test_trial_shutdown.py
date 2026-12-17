@@ -155,3 +155,26 @@ def test_requested_probe_is_scoped_to_nav2_and_must_record_a_handshake(
     assert starts[0][starts[0].index("--launch-prefix-filter") + 1] == f"^(bt_navigator|{server})$"
     assert f"MOVEIT_SIM_ACK_ACTION={action} " in starts[0][starts[0].index("--launch-prefix") + 1]
     assert all("--launch-prefix" not in cmd for cmd in starts[1:])
+
+
+@pytest.mark.parametrize("filename", ["opt.shutdown.log", "optimized.json", "optimized.trajectory.csv",
+                                      "optimized.audit.json"])
+def test_existing_evidence_blocks_start_before_cleanup_or_results_can_be_lost(
+        tmp_path, monkeypatch, filename):
+    from contextlib import nullcontext
+
+    existing = tmp_path / filename
+    existing.write_text("previous run")
+    monkeypatch.setenv("ROS_DOMAIN_ID", "92")
+    monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
+    monkeypatch.setenv("GZ_PARTITION", "test_existing_trial")
+    monkeypatch.setattr(run_case, "reserve_trial", nullcontext)
+    monkeypatch.setattr(sys, "argv", ["run_case.py", "optimized", str(tmp_path)])
+    launched = []
+    monkeypatch.setattr(run_case.subprocess, "Popen", lambda cmd, **kw: launched.append(cmd))
+    monkeypatch.setattr(run_case.subprocess, "run", lambda *a, **k: None)
+    monkeypatch.setattr(run_case, "stop", lambda _: None)
+    monkeypatch.setattr(run_case, "save_trip_audit", lambda *args: None)
+    with pytest.raises(FileExistsError):
+        run_case.main()
+    assert launched == [] and existing.read_text() == "previous run"
