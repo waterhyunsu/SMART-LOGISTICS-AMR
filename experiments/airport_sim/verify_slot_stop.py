@@ -62,6 +62,29 @@ def write_actions(path, changes):
         writer.writerows(changes)
 
 
+def confirm_stop(node, bridge, poses, goal_id, previous=None):
+    """Poll D only while settling. A previous report never authorizes a fresh send."""
+    deadline = monotonic() + 15
+    while True:
+        lookup = bridge.lookup()
+        check(lookup is not None and lookup.nav_goal_id == goal_id and lookup != previous,
+              'Missing fresh lookup for canceled parent')
+        wait(node, lambda: bridge.last_report is not None, 8, 'Stop evidence lookup missing')
+        report = bridge.last_report
+        check(report.lookup == lookup, 'Unexpected stop lookup ID')
+        if report.observation != NavigationObservation.UNKNOWN:
+            break
+        check(monotonic() < deadline, 'D stop confirmation timeout')
+        stamp = poses[-1][0]
+        wait(node, lambda: poses[-1][0] >= stamp + 300_000_000, 4, 'No settling odometry')
+    check(report.observation == NavigationObservation.NO_ACTIVE_GOAL and report.no_pending_dispatch,
+          'D did not confirm absence')
+    if previous is not None:
+        resume = bridge.bag_resume()
+        check(resume and resume['ready'], 'Bag restoration or fresh stop evidence missing')
+    return lookup
+
+
 def trial(node, snapshot, output):
     poses, motion_changes = [], []
     try:
@@ -173,23 +196,15 @@ def _trial(node, snapshot, output, poses, motion_changes):
     check(state.slot_jobs == ['job-1', None] and not state.waiting, 'Unexpected unload')
     # Action status can precede D's terminal result callback.
     wait(node, lambda: poses[-1][0] >= loss[0] + 2_000_000_000, 10, 'No settling data')
-    lookup = bridge.lookup()
-    wait(node, lambda: bridge.last_report is not None, 8, 'Lookup missing')
-    report = bridge.last_report
-    deadline = time.monotonic() + 15
-    while report.observation == NavigationObservation.UNKNOWN and time.monotonic() < deadline:
-        stamp = poses[-1][0]
-        wait(node, lambda: poses[-1][0] >= stamp + 300_000_000, 4, 'No settling odometry')
-        lookup = bridge.lookup()
-        wait(node, lambda: bridge.last_report is not None, 5, 'Stop evidence lookup missing')
-        report = bridge.last_report
-    check(report.observation == NavigationObservation.NO_ACTIVE_GOAL and report.no_pending_dispatch
-          and report.lookup == lookup, 'D did not confirm absence')
+    lookup = confirm_stop(node, bridge, poses, ids[1])
     check(bridge.approve_retry(lookup, explicitly_approved=True) is None, 'Missing bag bypass')
     index = len(poses) - 1
     beams[0] = True
     wait(node, lambda: node.payload_ready() and poses[-1][0] >= poses[index][0] + 2_000_000_000,
          10, 'No stationary window')
+    # The first lookup can expire while we collect the two-second window.
+    # Apply the same bag-resume freshness check as the web gateway before approval.
+    lookup = confirm_stop(node, bridge, poses, ids[1], previous=lookup)
     stationary = poses[index:]
     window = stationary_window(stationary)
     check(set(statuses) == set(ids) and node.claim_next_goal() is None

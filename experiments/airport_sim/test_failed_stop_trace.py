@@ -102,3 +102,65 @@ def test_trial_requires_fresh_diagnostic_paths(monkeypatch, tmp_path, suffix):
     monkeypatch.setattr(sys, 'argv', ['run_case.py', 'slot-stop', str(tmp_path)])
     with pytest.raises(FileExistsError, match='failed'):
         run_case.main()
+
+
+def test_slot_stop_rechecks_after_stationary_window():
+    # Canceled parent was confirmed before the two-second stationary window.
+    previous = SimpleNamespace(nav_goal_id='parent', check=1)
+    current = SimpleNamespace(nav_goal_id='parent', check=2)
+    bridge = Mock()
+    bridge.lookup.return_value = current
+    bridge.last_report = SimpleNamespace(
+        lookup=current, observation=stop.NavigationObservation.NO_ACTIVE_GOAL,
+        no_pending_dispatch=True)
+    bridge.bag_resume.return_value = {'slots': [1], 'ready': True}
+    assert stop.confirm_stop(None, bridge, [], 'parent', previous) == current
+    bridge.lookup.assert_called_once()
+    bridge.bag_resume.assert_called_once()
+    bridge.approve_retry.assert_not_called()
+
+
+@pytest.mark.parametrize('problem', ['old', 'foreign', 'mismatched', 'pending', 'expired', 'lost'])
+def test_slot_stop_rejects_invalid_refresh(problem):
+    previous = SimpleNamespace(nav_goal_id='parent', check=1)
+    current = SimpleNamespace(nav_goal_id='other' if problem == 'foreign' else 'parent', check=2)
+    bridge = Mock()
+    bridge.lookup.return_value = previous if problem == 'old' else current
+    bridge.last_report = SimpleNamespace(
+        lookup=previous if problem in ('old', 'mismatched') else current,
+        observation=stop.NavigationObservation.NO_ACTIVE_GOAL,
+        no_pending_dispatch=problem != 'pending')
+    bridge.bag_resume.return_value = None if problem == 'lost' else {
+        'slots': [1], 'ready': problem != 'expired'}
+    with pytest.raises(RuntimeError):
+        stop.confirm_stop(None, bridge, [], 'parent', previous)
+    bridge.approve_retry.assert_not_called()
+
+
+def test_unknown_refresh_waits_for_odometry_then_checks_a_new_id(monkeypatch):
+    poses = [(0, None)]
+    previous = SimpleNamespace(nav_goal_id='parent', check=1)
+    bridge = Mock()
+    ids = iter((2, 3))
+
+    def query():
+        request = SimpleNamespace(nav_goal_id='parent', check=next(ids))
+        settled = request.check == 3
+        state = stop.NavigationObservation
+        bridge.last_report = SimpleNamespace(
+            lookup=request, observation=state.NO_ACTIVE_GOAL if settled else state.UNKNOWN,
+            no_pending_dispatch=settled)
+        return request
+
+    def advance(node, predicate, timeout, reason):
+        if not predicate():
+            poses.append((300_000_000, None))
+        assert predicate()
+
+    bridge.lookup.side_effect = query
+    bridge.bag_resume.return_value = {'slots': [1], 'ready': True}
+    monkeypatch.setattr(stop, 'wait', advance)
+    assert stop.confirm_stop(None, bridge, poses, 'parent', previous).check == 3
+    assert len(poses) == 2
+    bridge.bag_resume.assert_called_once()
+    bridge.approve_retry.assert_not_called()
