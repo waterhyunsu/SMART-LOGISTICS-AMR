@@ -26,6 +26,13 @@ def _code(value):
     return isinstance(value, str) and bool(value.strip()) and not re.search(r'[\ud800-\udfff]', value)
 
 
+def _finite(value):
+    try:
+        return type(value) in (int, float) and isfinite(value)
+    except OverflowError:
+        return False
+
+
 def validate_command(command_id, waypoint_id, map_revision):
     validate_command_id(command_id)
     if not _code(waypoint_id) or not _code(map_revision):
@@ -47,9 +54,9 @@ class Conditions:
     cancel_available: bool = True
 
     def current_pose(self, now):
-        if (type(self.stamp) not in (float, int) or not 0 <= now - self.stamp < 1
+        if (not _finite(self.stamp) or not 0 <= now - self.stamp < 1
                 or not isinstance(self.pose, tuple) or len(self.pose) != 3
-                or not all(type(x) in (int, float) and isfinite(x) for x in self.pose)):
+                or not all(_finite(x) for x in self.pose)):
             return None
         return dict(frame_id='map', x_m=self.pose[0], y_m=self.pose[1], yaw_rad=self.pose[2])
 
@@ -111,6 +118,7 @@ class NavigationCommands:
 
     def __init__(self, path, *, sample, dispatch, request_cancel, clock=monotonic):
         self._lock = Lock()
+        self._forwarded = None
         self._sample = sample
         self._dispatch = dispatch
         self._request_cancel = request_cancel
@@ -208,15 +216,24 @@ class NavigationCommands:
     def _observe(self):
         """Loss of evidence latches REVIEW even if the next sample is good."""
         row = self._slot()
+        logistics = self._logistics()
         try:
             inputs = self._sample()
+            if (not isinstance(inputs, Conditions)
+                    or (inputs.map_revision is not None and not _code(inputs.map_revision))
+                    or not isinstance(inputs.waypoints, tuple)
+                    or not all(_code(w) for w in inputs.waypoints)
+                    or len(set(inputs.waypoints)) != len(inputs.waypoints)):
+                raise ValueError('invalid MOCK observation')
+            now = self._clock()
+            if not _finite(now):
+                raise ValueError('invalid observation time')
         except Exception:
             if row and row['state'] in (*_CANCELABLE, 'CANCELING'):
                 self._change(row, 'REVIEW')
             raise NavigationError(503, 'result_unknown') from None
-        if self._logistics() is not None:
+        if logistics is not None:
             inputs = replace(inputs, logistics_busy=True)
-        now = self._clock()
         if row and row['state'] not in (*_NEED_APPROVAL, 'REVIEW'):
             if (not inputs.ready(now, moving=True) or inputs.logistics_busy
                     or row['map_revision'] != inputs.map_revision
@@ -336,6 +353,7 @@ class NavigationCommands:
                 state = 'ARRIVED'
             elif (event in ('CANCELED', 'ABORTED', 'REJECTED') and stopped is True
                   and no_active_goal is True and no_pending_dispatch is True
+                  and (event != 'CANCELED' or row['cancel_requested'])
                   and accepted == (event != 'REJECTED')):
                 state = 'CANCELED' if event == 'CANCELED' else 'FAILED'
             else:
@@ -343,18 +361,52 @@ class NavigationCommands:
             self._change(row, state, seq=event_seq, accepted=accepted)
             return True
 
-    def _idle(self, inputs, approved, no_active_goal, no_pending_dispatch):
+    def dispatch_queued(self, ticket, enqueue):
+        """Recheck a queued MOCK ticket and call the nonblocking sender at most once.
+
+        Only one slot exists. A restart converts it to REVIEW, so a process-local
+        duplicate check also prevents reuse after a crash. Do not call back into
+        this ledger from enqueue.
+        """
+        with self._lock:
+            if ticket == self._forwarded:
+                return None
+            inputs, row, _ = self._observe()
+            if not row or row['state'] != 'ACCEPTED' or ticket != _goal(row):
+                return None
+            if inputs.stopped is not True:
+                self._change(row, 'REVIEW')
+                return None
+            self._forwarded = ticket
+            try:
+                return enqueue()
+            except Exception:
+                self._change(row, 'REVIEW')
+                raise
+
+    def require_review(self, ticket):
+        """Hold only this in-flight command when its transport proof is lost."""
+        with self._lock:
+            row = self._slot()
+            if (row and row['state'] in (*_CANCELABLE, 'CANCELING')
+                    and ticket == _goal(row)):
+                self._change(row, 'REVIEW')
+                return True
+            return False
+
+    @staticmethod
+    def _idle(inputs, now, approved, no_active_goal, no_pending_dispatch):
         return (approved is True and no_active_goal is True and no_pending_dispatch is True
-                and inputs.ready(self._clock()) and inputs.logistics_busy is False)
+                and inputs.ready(now) and inputs.logistics_busy is False)
 
     def confirm_idle(self, command_id, *, approved=False, no_active_goal=False,
                      no_pending_dispatch=False):
         """Trusted operator action after reconciling D. Never available over HTTP."""
         validate_command_id(command_id)
         with self._lock:
-            inputs, row, _ = self._observe()
+            inputs, row, now = self._observe()
             if (not row or row['command_id'] != command_id
-                    or not self._idle(inputs, approved, no_active_goal, no_pending_dispatch)):
+                    or not self._idle(inputs, now, approved, no_active_goal, no_pending_dispatch)):
                 return False
             if row['state'] == 'REVIEW':
                 self._change(row, 'CLOSED_UNCONFIRMED')
@@ -371,9 +423,9 @@ class NavigationCommands:
         """Retire only an absent ID after D and E have both been reconciled."""
         validate_command_id(command_id)
         with self._lock:
-            inputs, slot, _ = self._observe()
+            inputs, slot, now = self._observe()
             if (slot or reconciled is not True
-                    or not self._idle(inputs, approved, no_active_goal, no_pending_dispatch)):
+                    or not self._idle(inputs, now, approved, no_active_goal, no_pending_dispatch)):
                 return False
             with self._db:
                 return self._db.execute("""

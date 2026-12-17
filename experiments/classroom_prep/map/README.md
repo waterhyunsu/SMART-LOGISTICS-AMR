@@ -60,3 +60,38 @@ python3 -m experiments.classroom_prep.map.prepare_pair --files "$dir/map.yaml" "
 - ROS 지도 메시지의 해상도는 float32여서 셀 경계에서는 다른 칸을 가리킬 수 있다. 두 계산 중 하나라도 점유·미확인·범위 이탈·지점 중복이면 보류한다. ② SIM의 0.05 m를 float32로 변환해 계산하면 HOME은 (45, 37), S1은 (70, 37)이다. 두 기준 모두 빈 셀이다. 실측 지점은 D가 실제 비용지도에서도 다시 확인한다.
 - B의 지도 버전과 세 파일 해시는 사본 대조용이다. 현장 지도 버전과 C의 비용표 버전을 별도로 기록한다. 현장 파일과 사본이 든 출력 폴더는 공개 저장소에 올리지 않는다.
 - 회귀 검사는 저장소 루트에서 `python3 -m pytest -q experiments/classroom_prep/map experiments/path_planner/tests`로 실행한다.
+
+## A · B 입력 폴더와 D 검사 결과 대조
+
+B의 `prepare_pair` 출력 디렉터리와 D의 `check_map.py` 표준 출력 JSON이 필요하다. 아래는 저장소 루트에서 ② SIM 예제를 재현하는 방법이다.
+
+```bash
+out="$(mktemp -d)"
+p=experiments/classroom_sim/2026-12-14/planning
+python3 experiments/classroom_prep/map/check_map.py "$p/maps/board_detour.yaml" "$p/waypoints.yaml" > "$out/d.json"
+python3 -m experiments.classroom_prep.map.prepare_pair --sim-example "$out/pair"
+python3 -m experiments.classroom_prep.map.reconcile --sim-example "$out/pair" "$out/d.json"
+```
+
+팀에서 전달받은 파일은 다음 형식으로 대조한다. B도 같은 원본으로 `--files`를 사용해 만든 폴더를 제공해야 한다.
+
+```bash
+python3 -m experiments.classroom_prep.map.reconcile --files "$map_yaml" "$waypoints_yaml" "$pair_dir" "$d_json"
+```
+
+- [reconcile.py](reconcile.py)는 D의 판정과 원본, B의 해시, 지도 사본, 시나리오와 **측정 전** CSV를 대조한다. 비교 대상의 원본과 양식을 덮어쓰지 않는다. 측정 결과는 별도 파일에 기록한다.
+- `map_revision`은 지도 YAML, PGM, 지점 YAML 순서로 세 파일의 SHA-256 원시 바이트를 이어 다시 SHA-256으로 계산한다. 개행 차이도 버전 차이다. 불일치 시 각자 받은 원본 파일과 체크아웃 방식을 먼저 확인한다.
+- `NavFnDijkstra`는 B의 비교용 ID이고 `GridBased`는 통합 설정의 ID다. 사용 시 실행 중인 플러그인과 `use_astar=false`를 확인한다. 파일 일치는 경로 생성·위치 추정·주행 승인과 별개다.
+
+## 12월 17일 · 강의실 ② 정적 경로 확인
+
+A가 B의 [계획 전용 실행기](../../path_planner/launch/planner_bench.launch.py)와 D의 [통합 설정](../../classroom_sim/2026-12-14/detour/t08_profile/common_nav2.yaml) 중 전역 플래너와 팽창 레이어를 조합했다. Ubuntu 24.04 ARM64, Jazzy, Nav2 1.3.14에서 `ComputePathToPose`에 출발점을 지정해 각 방향을 1회씩 계산했다. 실행 중 `GridBased`의 NavFn Dijkstra, `use_astar=false`, 로봇 반경 0.22 m, 팽창 반경 0.70 m를 확인했다.
+
+| 방향 | 지도상의 우회 방향 | 계획 거리 | 경로 점 | 경로 끝점과 목표 XY 차이 |
+|---|---|---:|---:|---:|
+| HOME → S1 | 보드 아래 | 3.3212 m | 131 | 0 m |
+| S1 → HOME | 보드 위 | 2.9729 m | 118 | 0 m |
+
+[요청별 결과](2026-12-17/trials.csv) · [실행 설정](2026-12-17/meta.json) · [반환된 XY 좌표](2026-12-17/paths.json)
+
+두 경로 모두 확인해야 한다. 정적 지도와 팽창 레이어, 고정 TF와 `base_footprint`를 썼다. D의 전체 주행 구성에는 `base_link`와 장애물 레이어도 있다. 실제 차체의 통과 여유, 주행 거리, 정차 오차는 미확인이다. 다른 팽창 반경을 적용한 과거 결과와 구분한다.
