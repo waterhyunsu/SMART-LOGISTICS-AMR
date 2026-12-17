@@ -85,9 +85,15 @@ class _Classroom:
         self.commands.close()
 
 
-def create_app(database, scenario='arrive', *, interval=1.0):
+def create_app(database, scenario='arrive', *, interval=1.0, configure=None):
     classroom = _Classroom(database, scenario, interval)
-    app = make_app(classroom.commands)
+    try:
+        app = make_app(classroom.commands)
+        if configure is not None:
+            configure(app, classroom.commands)
+    except Exception:
+        classroom.commands.close()
+        raise
     app.on_shutdown.append(classroom.shutdown)
     app.on_cleanup.append(classroom.cleanup)
     return app
@@ -102,7 +108,20 @@ def main(args=None):
                          default='arrive')
     options.add_argument('--confirm-idle', metavar='COMMAND_ID',
                          help='offline MOCK only: confirm this stopped run and exit')
+    options.add_argument('--logistics-status', action='store_true',
+                         help='offline MOCK only: show a held logistics claim')
+    options.add_argument('--confirm-logistics-idle', metavar='TOKEN',
+                         help='offline MOCK only: retire an interrupted logistics reservation')
     settings = parser.parse_args(args)
+    if settings.logistics_status or settings.confirm_logistics_idle is not None:
+        with closing(_Classroom(settings.database, 'hold', 1.0).commands) as commands:
+            if settings.logistics_status:
+                print(commands.logistics_claim())
+            elif not commands.confirm_logistics_idle(settings.confirm_logistics_idle):
+                parser.error('no matching interrupted MOCK logistics reservation')
+            else:
+                print('Interrupted MOCK logistics reservation closed without confirming arrival')
+        return
     if settings.confirm_idle is not None:
         # Exclusive file lock, no live task, no other dispatch source in this mock.
         with closing(_Classroom(settings.database, 'hold', 1.0).commands) as commands:

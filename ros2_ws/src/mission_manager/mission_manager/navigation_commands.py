@@ -1,6 +1,6 @@
 """A-side single-destination commands. Isolated classroom MOCK, no ROS transport."""
 import fcntl
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 import re
 import sqlite3
@@ -124,12 +124,21 @@ class NavigationCommands:
             self._db.row_factory = sqlite3.Row
             other_table = self._db.execute("""
                 SELECT 1 FROM sqlite_schema WHERE type='table'
-                AND name != 'navigation_commands' AND name NOT GLOB 'sqlite_*' LIMIT 1
+                AND name NOT IN ('navigation_commands', 'logistics_claim')
+                AND name NOT GLOB 'sqlite_*' LIMIT 1
             """).fetchone()
             if other_table:
                 raise ValueError('use a dedicated MOCK database')
             with self._db:
                 self._db.execute(_SCHEMA)
+                self._db.execute("""
+                    CREATE TABLE IF NOT EXISTS logistics_claim (
+                        slot INTEGER PRIMARY KEY CHECK(slot=1),
+                        mission_id TEXT NOT NULL, token TEXT NOT NULL UNIQUE
+                    )
+                """)
+                claim = self.logistics_claim()
+                self._interrupted = claim['token'] if claim else None
                 self._db.execute("""
                     UPDATE navigation_commands SET state='REVIEW', revision=revision+1
                     WHERE slot=1 AND state IN
@@ -154,6 +163,36 @@ class NavigationCommands:
     def _slot(self):
         return self._db.execute('SELECT * FROM navigation_commands WHERE slot=1').fetchone()
 
+    def _logistics(self):
+        return self._db.execute('SELECT mission_id, token FROM logistics_claim WHERE slot=1').fetchone()
+
+    def logistics_claim(self):
+        with self._lock:
+            row = self._logistics()
+            return dict(row) if row else None
+
+    def claim_logistics(self, mission_id, token):
+        # Both directions hold this same lock across the check and COMMIT. The
+        # lifetime file lock prevents another server writing a competing claim.
+        with self._lock:
+            if self._slot() or self._logistics():
+                return 'owner_busy'
+            inputs, _, now = self._observe()
+            reason = self._blocked(inputs, None, now)
+            if reason:
+                return reason
+            with self._db:
+                self._db.execute('INSERT INTO logistics_claim VALUES (1, ?, ?)', (mission_id, token))
+            return None
+
+    def release_logistics(self, token):
+        with self._lock, self._db:
+            return self._db.execute('DELETE FROM logistics_claim WHERE token=?', (token,)).rowcount == 1
+
+    def confirm_logistics_idle(self, token):
+        """Offline MOCK reconciliation only. Never clear a live session's reservation."""
+        return bool(token and token == self._interrupted and self.release_logistics(token))
+
     def _change(self, row, state, *, seq=None, accepted=False):
         slot = None if state in ('ARRIVED', 'CLOSED_UNCONFIRMED') else 1
         with self._db:
@@ -175,6 +214,8 @@ class NavigationCommands:
             if row and row['state'] in (*_CANCELABLE, 'CANCELING'):
                 self._change(row, 'REVIEW')
             raise NavigationError(503, 'result_unknown') from None
+        if self._logistics() is not None:
+            inputs = replace(inputs, logistics_busy=True)
         now = self._clock()
         if row and row['state'] not in (*_NEED_APPROVAL, 'REVIEW'):
             if (not inputs.ready(now, moving=True) or inputs.logistics_busy

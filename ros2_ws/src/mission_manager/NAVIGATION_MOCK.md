@@ -1,5 +1,7 @@
 # 강의실 단일 목적지 이동 · A 로컬 MOCK
 
+> 물류 미션과 양방향 점유를 검증할 때는 [A-1 통합 MOCK](../../../experiments/classroom_prep/operator/A1_MOCK.md)을 실행한다. 아래 단독 서버는 같은 포트를 사용하므로 먼저 종료한다.
+
 [이동 API 계약](../../../docs/REAL_NAVIGATION_API.md) · [OpenAPI](../../../docs/real_navigation.openapi.yaml) · [기존 예제 13건](../../../experiments/classroom_prep/operator/examples.json)
 
 E의 FastAPI에서 A의 HTTP 응답을 시험하는 서버다. 같은 Ubuntu 환경에서 `http://127.0.0.1:18766`을 사용한다. 브라우저는 E에 연결한다.
