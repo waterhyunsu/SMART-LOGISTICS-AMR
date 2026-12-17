@@ -151,6 +151,12 @@ def same_geometry(loaded, want):
         and all(math.isclose(a, b, abs_tol=1e-6) for a, b in zip(loaded['origin'], want['origin']))
 
 
+def complete_grid(msg, frame_id):
+    q = msg.info.origin.orientation
+    return (msg.header.frame_id == frame_id and len(msg.data) == msg.info.width * msg.info.height
+            and (q.x, q.y, q.z, abs(q.w)) == (0., 0., 0., 1.))
+
+
 def check_map(node, scenarios, topic, timeout):
     """Wait for the latched map and compare its size, resolution and origin with the scenario map file."""
     from nav_msgs.msg import OccupancyGrid
@@ -166,7 +172,7 @@ def check_map(node, scenarios, topic, timeout):
     if not got:
         raise RuntimeError(f'no map on /{topic} within {timeout} s')
     loaded, want = grid_info(got[-1]), core.map_info(scenarios.map_yaml)
-    if not same_geometry(loaded, want) or loaded['frame_id'] != scenarios.frame_id:
+    if not same_geometry(loaded, want) or not complete_grid(got[-1], scenarios.frame_id):
         raise RuntimeError(f'map_server serves {loaded}, scenario map is {want} in frame {scenarios.frame_id}')
     return loaded
 
@@ -189,6 +195,7 @@ class MapSwitcher:
         self.costmap_topic = costmap_topic
         self.client = node.create_client(LoadMap, service)
         self.geometry = core.map_info(scenarios.map_yaml)
+        self.frame_id = scenarios.frame_id
         self.boxes = {'': ()} | scenarios.map_variants()
         self.paths, self.versions, self.records = {'': scenarios.map_yaml}, {}, {}
         for variant, boxes in self.boxes.items():
@@ -201,7 +208,7 @@ class MapSwitcher:
     def shows(self, msg, variant):
         """True when the grid has the variant's boxes and none of the boxes only other variants add."""
         g = grid_info(msg)
-        if not same_geometry(g, self.geometry):
+        if not same_geometry(g, self.geometry) or not complete_grid(msg, self.frame_id):
             return False
         own = set(self.boxes[variant])
         others = {b for v, bs in self.boxes.items() if v != variant for b in bs} - own

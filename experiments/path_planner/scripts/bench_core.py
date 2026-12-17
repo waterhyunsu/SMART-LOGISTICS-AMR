@@ -13,7 +13,9 @@ import hashlib
 import json
 import math
 import os
+import re
 import statistics
+import struct
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -125,17 +127,27 @@ class PlanOutcome:
     error_msg: str = ''
 
 
+class _UniqueKeys(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise ValueError(f'duplicate YAML key at {node.start_mark}')
+        return mapping
+
+
 def _load_yaml(path):
     with open(path, encoding='utf-8') as f:
-        return yaml.safe_load(f)
+        return yaml.load(f, Loader=_UniqueKeys)
 
 
 def _pose(name, value):
     if not isinstance(value, (list, tuple)) or len(value) != 3:
         raise ValueError(f'point {name!r}: expected [x, y, yaw_deg]')
     try:
+        if any(isinstance(v, bool) for v in value):
+            raise ValueError
         x, y, yaw = (float(v) for v in value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f'point {name!r}: non-numeric value {value!r}') from None
     if not all(math.isfinite(v) for v in (x, y, yaw)):
         raise ValueError(f'point {name!r}: non-finite value {value!r}')
@@ -146,8 +158,10 @@ def _box(pid, value):
     if not isinstance(value, (list, tuple)) or len(value) not in (4, 5):
         raise ValueError(f'{pid}: obstacle must be [cx, cy, size_x, size_y] or [cx, cy, size_x, size_y, yaw_deg]')
     try:
+        if any(isinstance(v, bool) for v in value):
+            raise ValueError
         nums = [float(v) for v in value]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f'{pid}: non-numeric obstacle {value!r}') from None
     if not all(math.isfinite(v) for v in nums) or nums[2] <= 0 or nums[3] <= 0:
         raise ValueError(f'{pid}: obstacle {value!r} needs finite values and a positive size')
@@ -192,6 +206,8 @@ def load_scenarios(path):
             if any(box.contains(poses[point].x, poses[point].y) for box in obstacles):
                 raise ValueError(f'{pid}: an obstacle covers point {point!r}')
         directions = [('fwd', poses[a], poses[b])]
+        if not isinstance(pair.get('reverse', False), bool):
+            raise ValueError(f'{pid}: reverse must be true or false')
         if pair.get('reverse', False):
             directions.append(('rev', poses[b], poses[a]))
         for d, start, goal in directions:
@@ -283,25 +299,42 @@ def _pgm_header(data, count):
     return tokens, i
 
 
-def read_pgm_size(path):
+def _read_pgm(path):
     with open(path, 'rb') as f:
-        tokens, _ = _pgm_header(f.read(1024), 3)
-    if len(tokens) < 3 or tokens[0] not in (b'P2', b'P5'):
+        data = f.read()
+    tokens, end = _pgm_header(data, 4)
+    if (len(tokens) < 4 or tokens[0] not in (b'P2', b'P5')
+            or not all(token.isdigit() for token in tokens[1:])):
         raise ValueError(f'{path}: not a PGM image')
-    return int(tokens[1]), int(tokens[2])
+    width, height, maxval = map(int, tokens[1:])
+    if not (width > 0 and height > 0 and 0 < maxval < 65536):
+        raise ValueError(f'{path}: invalid PGM dimensions or maxval')
+    # Consume one separator only. A binary pixel can itself be a space or LF.
+    raster = data[end + 1:]
+    if tokens[0] == b'P5':
+        size = 1 if maxval < 256 else 2
+        if len(raster) != width * height * size:
+            raise ValueError(f'{path}: incorrect PGM raster size')
+        if ((maxval < 255 and max(raster) > maxval)
+                or (255 < maxval < 65535 and any(v > maxval for v, in struct.iter_unpack('>H', raster)))):
+            raise ValueError(f'{path}: PGM sample exceeds maxval')
+    else:
+        values = re.sub(rb'#[^\r\n]*', b'', raster).split()
+        if len(values) != width * height or any(not v.isdigit() or int(v) > maxval for v in values):
+            raise ValueError(f'{path}: invalid PGM raster')
+    return tokens[0], width, height, maxval, raster
+
+
+def read_pgm_size(path):
+    _, width, height, _, _ = _read_pgm(path)
+    return width, height
 
 
 def read_pgm_p5(path):
     """(width, height, maxval, pixels) of a binary 8-bit PGM. Pixel rows run from the top of the image."""
-    with open(path, 'rb') as f:
-        data = f.read()
-    tokens, end = _pgm_header(data, 4)
-    if len(tokens) < 4 or tokens[0] != b'P5' or not 0 < int(tokens[3]) < 256:
+    magic, width, height, maxval, pixels = _read_pgm(path)
+    if magic != b'P5' or maxval >= 256:
         raise ValueError(f'{path}: not a binary 8-bit PGM (P5) image')
-    width, height, maxval = int(tokens[1]), int(tokens[2]), int(tokens[3])
-    pixels = data[end + 1:end + 1 + width * height]     # exactly one whitespace byte follows maxval
-    if len(pixels) != width * height:
-        raise ValueError(f'{path}: truncated PGM raster')
     return width, height, maxval, bytearray(pixels)
 
 
@@ -318,17 +351,34 @@ def box_cells(box, width, height, resolution, origin):
             if box.contains(ox + (i + 0.5) * resolution, oy + (j + 0.5) * resolution, resolution / 2)]
 
 
+def _map_geometry(doc):
+    try:
+        origin, resolution = doc['origin'], doc['resolution']
+        if not isinstance(origin, list) or len(origin) != 3 or any(isinstance(v, bool) for v in [*origin, resolution]):
+            raise ValueError
+        x, y, yaw = map(float, origin)
+        resolution = float(resolution)
+        if resolution <= 0 or not all(math.isfinite(v) for v in (x, y, yaw, resolution)):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise ValueError('map needs a finite [x, y, yaw] origin and positive finite resolution') from None
+    if yaw != 0:
+        raise ValueError('map origin yaw must be zero for axis-aligned grid comparisons')
+    return resolution, [x, y]
+
+
 def write_blocked_map(map_yaml, boxes, out_dir, name):
     """Copy of the scenario map with ``boxes`` drawn in as occupied cells: ``<out_dir>/<name>.yaml`` + ``.pgm``.
 
     The output depends only on the inputs (no time stamps), so its map_version is reproducible.
     """
     doc = _load_yaml(map_yaml)
+    resolution, origin = _map_geometry(doc)
     image = map_image_path(map_yaml)
     width, height, maxval, pixels = read_pgm_p5(image)
     occupied = maxval if int(doc.get('negate', 0)) else 0
     for box in boxes:
-        cells = box_cells(box, width, height, float(doc['resolution']), doc['origin'][:2])
+        cells = box_cells(box, width, height, resolution, origin)
         if not cells:
             raise ValueError(f'obstacle {box.as_list()} does not cover any cell of {map_yaml}')
         for i, j in cells:
@@ -352,10 +402,9 @@ def obstacle_hits(points, boxes):
 
 def map_info(map_yaml):
     """Expected map metadata, compared with what map_server actually publishes."""
-    doc = _load_yaml(map_yaml)
+    resolution, origin = _map_geometry(_load_yaml(map_yaml))
     width, height = read_pgm_size(map_image_path(map_yaml))
-    return {'width': width, 'height': height, 'resolution': float(doc['resolution']),
-            'origin': [float(v) for v in doc['origin'][:2]]}
+    return {'width': width, 'height': height, 'resolution': resolution, 'origin': origin}
 
 
 def path_length(points):
@@ -468,27 +517,43 @@ def run_trials(scenarios, planners, plan_fn, *, repeat, warmup, run_mode, experi
 
 def _trial_row(run, cfg, order, k, warmup, out, *, experiment_id, run_mode, config_version, map_version,
                scenario_set, scenario_version, stamp):
-    ok = bool(out.success and out.poses)
+    distance = endpoint_error = None
+    try:
+        if out.poses:
+            if any(len(p) != 2 or any(isinstance(v, bool) or not math.isfinite(v) for v in p)
+                   for p in out.poses):
+                raise ValueError
+            distance = path_length(out.poses)
+            endpoint_error = end_error(out.poses, run.goal)
+            if not math.isfinite(distance) or not math.isfinite(endpoint_error):
+                raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        distance = endpoint_error = None
+    ok = bool(out.success and distance is not None)
     if ok:
         reason = ''
+    elif out.success and out.poses:
+        reason = 'INVALID_PATH'
     elif out.success:
         reason = 'EMPTY_PATH'
     else:
         reason = out.failure_reason or out.error_name or 'UNKNOWN'
+    # A rejected request or client timeout tells us nothing about whether a path exists.
+    planner_failed = not out.success and not reason.startswith(('CLIENT_', 'GOAL_REJECTED'))
     return {
         'experiment_id': experiment_id, 'scenario_id': run.run_id, 'run_mode': run_mode,
         'algorithm': cfg.algorithm, 'config_version': config_version, 'map_version': map_version,
         'planner_id': cfg.planner_id, 'controller_id': '',
-        'planned_distance': _round(path_length(out.poses), 4) if ok else '',
+        'planned_distance': _round(distance, 4) if ok else '',
         'actual_distance': '', 'planning_time': _round(out.planning_time_ms, 3),
         'execution_time': '', 'goal_success': '', 'mission_success': '', 'failure_reason': reason,
         'scenario_set': scenario_set, 'scenario_version': scenario_version, 'pair_id': run.pair_id,
         'direction': run.direction, 'map_variant': run.map_variant, 'repetition': k - warmup + 1, 'order': order,
         'warmup': k < warmup, 'plan_success': ok, 'expected': run.expect,
-        'expectation_met': ok == (run.expect == 'success'),
+        'expectation_met': ok if run.expect == 'success' else planner_failed,
         'error_code': '' if out.error_code is None else out.error_code, 'error_name': out.error_name,
         'error_msg': out.error_msg, 'roundtrip_time': _round(out.roundtrip_ms, 3),
-        'num_poses': len(out.poses), 'path_end_error': _round(end_error(out.poses, run.goal), 4),
+        'num_poses': len(out.poses), 'path_end_error': _round(endpoint_error, 4),
         'obstacle_hits': obstacle_hits(out.poses, run.obstacles) if ok and run.obstacles else '',
         'start_x': run.start.x, 'start_y': run.start.y, 'start_yaw_deg': run.start.yaw_deg,
         'goal_x': run.goal.x, 'goal_y': run.goal.y, 'goal_yaw_deg': run.goal.yaw_deg, 'stamp': stamp}

@@ -219,3 +219,101 @@ def test_new_columns_only_append_to_the_earlier_result_format():
         with open(os.path.join(FIRST_RESULT, name), encoding='utf-8') as f:
             earlier = next(csv.reader(f))
         assert fields[:len(earlier)] == earlier, name
+
+
+@pytest.mark.parametrize('raster', [
+    b'P5\r\n3 2\r\n255\r\n' + bytes([254, 254, 254, 254, 0, 254]),
+    b'P5\n3 2\n100\n' + bytes([254] * 6),
+    b'P5\n-3 -2\n255\n' + bytes([254] * 6),
+])
+def test_malformed_raster_cannot_become_a_blocked_map(tmp_path, raster):
+    path = tmp_path / 'map.pgm'
+    path.write_bytes(raster)
+    with pytest.raises(ValueError):
+        core.read_pgm_p5(path)
+    with pytest.raises(ValueError):
+        core.read_pgm_size(path)
+
+
+def test_long_pgm_comment_does_not_change_the_map_dimensions(tmp_path):
+    path = tmp_path / 'map.pgm'
+    path.write_bytes(b'P5\n#' + b'x' * 1200 + b'\n3 1\n255\n' + bytes([10, 32, 254]))
+    assert core.read_pgm_size(path) == (3, 1)
+    assert core.read_pgm_p5(path)[3] == bytes([10, 32, 254])
+
+
+@pytest.mark.parametrize('raster', [
+    b'P2\n3 2\n255\n254 254 254 254 254 254 0\n',
+    b'P5\n3 2\n255\n' + bytes([254] * 5),
+])
+def test_map_size_is_not_accepted_without_a_complete_raster(tmp_path, raster):
+    path = tmp_path / 'map.pgm'
+    path.write_bytes(raster)
+    with pytest.raises(ValueError):
+        core.read_pgm_size(path)
+
+
+def test_boolean_obstacle_coordinates_are_not_metres(tmp_path):
+    extra = ', obstacles: [[true, 0, 1, 1]], expect_blocked: failure'
+    with pytest.raises(ValueError):
+        core.load_scenarios(write(tmp_path, 's.yaml', TEMPLATE.format(extra=extra)))
+
+
+@pytest.mark.parametrize('field, value', [
+    ('origin', '[]'),
+    ('origin', '[true, 0.0, 0.0]'),
+    ('origin', '[0.0, 0.0, .nan]'),
+    ('resolution', 'true'),
+    ('resolution', '0.0'),
+    ('resolution', '.inf'),
+])
+def test_map_geometry_cannot_be_silently_truncated_or_coerced(tmp_path, field, value):
+    small_map(tmp_path)
+    path = tmp_path / 's.yaml'
+    lines = path.read_text().splitlines()
+    path.write_text('\n'.join(f'{field}: {value}' if line.startswith(field + ':') else line for line in lines))
+    with pytest.raises(ValueError):
+        core.map_info(path)
+
+
+@pytest.mark.parametrize('frame, data, z, w, expected', [
+    ('map', [100, 0, 0, 0], 0., 1., True),
+    ('map', [100, 0, 0, 0], 0., -1., True),
+    ('odom', [100, 0, 0, 0], 0., 1., False),
+    ('map', [100], 0., 1., False),
+    ('map', [100, 0, 0, 0], 2**-.5, 2**-.5, False),
+    ('map', [100, 0, 0, 0], 0., 0., False),
+])
+def test_map_switch_requires_complete_grid_in_scenario_frame(frame, data, z, w, expected):
+    from types import SimpleNamespace as Namespace
+    from run_compare import MapSwitcher
+
+    switcher = MapSwitcher.__new__(MapSwitcher)
+    switcher.frame_id = 'map'
+    switcher.geometry = {'width': 2, 'height': 2, 'resolution': 1., 'origin': [0., 0.]}
+    switcher.boxes = {'': (), 'v': (core.Box(.5, .5, .1, .1),)}
+    origin = Namespace(position=Namespace(x=0., y=0.), orientation=Namespace(x=0., y=0., z=z, w=w))
+    info = Namespace(width=2, height=2, resolution=1., origin=origin)
+    msg = Namespace(info=info, header=Namespace(frame_id=frame), data=data)
+    assert switcher.shows(msg, 'v') is expected
+
+
+def test_16bit_pgm_must_respect_big_endian_maxval(tmp_path):
+    path = tmp_path / 'map.pgm'
+    path.write_bytes(b'P5\n1 1\n256\n\x01\x00')
+    assert core.read_pgm_size(path) == (1, 1)
+    path.write_bytes(b'P5\n1 1\n256\n\x01\x01')
+    with pytest.raises(ValueError):
+        core.read_pgm_size(path)
+
+
+def test_rotation_cannot_be_dropped_when_drawing_or_comparing_a_map(tmp_path):
+    small_map(tmp_path)
+    path = tmp_path / 's.yaml'
+    path.write_text(path.read_text().replace('[0.0, 0.0, 0.0]', '[0.0, 0.0, 1.5707963267948966]'))
+    # At +90 deg the centre of cell (0, 0) is (-0.5, 0.5), not (0.5, 0.5).
+    with pytest.raises(ValueError, match='yaw'):
+        core.write_blocked_map(path, [core.Box(.5, .5, .1, .1)], tmp_path / 'v', 'blocked')
+    assert not (tmp_path / 'v').exists()
+    with pytest.raises(ValueError, match='yaw'):
+        core.map_info(path)
