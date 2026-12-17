@@ -8,6 +8,7 @@ import struct
 import sys
 from fractions import Fraction
 from io import BytesIO
+from itertools import islice
 from pathlib import Path
 
 import yaml
@@ -85,6 +86,31 @@ def check_cells(meta, img, stops, target):
     return pixels
 
 
+def validate_raster(pgm, size):
+    # Pillow can silently shift a binary raster or clamp values above maxval.
+    tokens = (m for m in re.finditer(rb"#[^\r\n]*|[^\s#]+", pgm) if not m[0].startswith(b"#"))
+    header = list(islice(tokens, 4))
+    if len(header) != 4 or not all(t[0].isdigit() for t in header[1:]):
+        raise ValueError("PGM 헤더를 확인하세요")
+    width, height, maximum = (int(t[0]) for t in header[1:])
+    if (width, height) != size or not 0 < maximum <= 255:
+        raise ValueError("PGM 크기와 최대 픽셀값을 확인하세요")
+    if header[0][0] == b"P5":
+        # Exactly one separator. The first sample may itself be whitespace.
+        end = header[-1].end()
+        pixels = memoryview(pgm)[end + 1:]
+        if (not pgm[end:end+1].isspace() or len(pixels) != width * height
+                or (maximum < 255 and max(pixels) > maximum)):
+            raise ValueError("PGM 픽셀 수와 값을 확인하세요")
+    else:
+        count = 0
+        for count, value in enumerate(tokens, 1):
+            if not value[0].isdigit() or int(value[0]) > maximum:
+                raise ValueError("PGM 픽셀값을 확인하세요")
+        if count != width * height:
+            raise ValueError("PGM 픽셀 수를 확인하세요")
+
+
 def inspect_files(meta_path, stops_path, target="S1"):
     """Return the report and the exact inputs checked, for B's offline scenario."""
     raw_map, raw_stops = meta_path.read_bytes(), stops_path.read_bytes()
@@ -105,6 +131,7 @@ def inspect_files(meta_path, stops_path, target="S1"):
     with Image.open(BytesIO(pgm)) as img:
         if img.mode != "L":
             raise ValueError("8비트 회색조 지도를 사용해 주세요")
+        validate_raster(pgm, img.size)
         pixels = check_cells(meta, img, src["waypoints"], target)
     hashes = {
         key: hashlib.sha256(raw).hexdigest()
