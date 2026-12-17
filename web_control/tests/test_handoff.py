@@ -1,6 +1,6 @@
 """E 가이드 완료 테스트: 응답 유실 뒤 재전송, 동일 키·다른 단계 충돌, 재시작 후 미확인 요청 복구,
 같은 인계의 중복 반영 방지. 모두 임시 SQLite + A 테스트 대역(MOCK)."""
-from conftest import run_mission, waiting_step
+from .conftest import run_mission, waiting_step
 
 
 def test_normal_handoff_is_recorded_then_accepted(make_client, mock_a):

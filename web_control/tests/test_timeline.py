@@ -95,3 +95,65 @@ def test_alarm_with_only_unknown_sensor_text(tmp_path):
     tl.observe(snap(current_goal=goal))
     tl.observe(snap(current_goal=goal, alarm=True, occupied=[None, False]))
     assert list(reversed(tl.recent()))[0]["text"] == "S4 이동 중 · 칸 경보 (센서 확인 필요)"
+
+
+def test_new_mission_never_inherits_previous_recovery_or_alarm(tmp_path):
+    tl = Timeline(Database(tmp_path / "t.db"))
+    tl.observe(snap())
+    tl.observe(snap(recovery_required=True, alarm=True, occupied=[None, False]))
+    tl.observe(snap(mission_id="M2"))
+    assert not [r for r in tl.every() if r["mission_id"] == "M2"]
+    tl.observe(snap(mission_id="M2", recovery_required=True))
+    tl.observe(snap(mission_id="M2"))
+    assert [e["code"] for e in tl.every() if e["mission_id"] == "M2"] == ["recovery", "recovery_end"]
+
+
+def test_failed_observation_can_be_retried_without_half_written_events(tmp_path):
+    import sqlite3
+    import pytest
+
+    db = Database(tmp_path / "t.db")
+    tl = Timeline(db)
+    tl.observe(snap())
+    db.execute("""CREATE TRIGGER fail_second BEFORE INSERT ON state_events
+                  WHEN NEW.code='sensor_unknown' BEGIN SELECT RAISE(ABORT,'busy'); END""")
+    changed = snap(recovery_required=True, alarm=True, occupied=[None, False])
+    with pytest.raises(sqlite3.IntegrityError, match="busy"):
+        tl.observe(changed)
+    assert tl.every() == []
+    db.execute("DROP TRIGGER fail_second")
+    assert tl.observe(changed)
+    assert not tl.observe(changed)
+    assert codes(tl) == ["recovery_slot", "sensor_unknown"]
+
+
+def test_poll_retries_after_temporary_timeline_write_error(db_path):
+    import asyncio
+    from app.main import create_app
+
+    async def scenario():
+        first = asyncio.Event()
+        failed = asyncio.Event()
+        published = asyncio.Event()
+
+        class Mission:
+            async def snapshot(self):
+                if not first.is_set():
+                    first.set()
+                    return {"mission_id": "M1", "mission_status": "active"}
+                if failed.is_set():
+                    published.set()
+                return {"mission_id": "M1", "mission_status": "completed"}
+
+        app = create_app(db_path, Mission(), run_mode="SIM", auto_sync=False)
+        db = app.state.db
+        db._conn.create_function("mark_failure", 0, lambda: failed.set())
+        db.execute("""CREATE TRIGGER busy BEFORE INSERT ON state_events
+                      BEGIN SELECT mark_failure(); SELECT RAISE(ABORT,'busy'); END""")
+        async with app.router.lifespan_context(app):
+            await asyncio.wait_for(failed.wait(), 2)
+            db.execute("DROP TRIGGER busy")
+            await asyncio.wait_for(published.wait(), 2)
+            assert db.all("SELECT mission_id,code FROM state_events") == [{"mission_id": "M1", "code": "completed"}]
+
+    asyncio.run(scenario())

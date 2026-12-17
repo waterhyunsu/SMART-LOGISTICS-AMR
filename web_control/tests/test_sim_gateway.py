@@ -208,10 +208,11 @@ def test_restart_preserves_held_order_and_handoff_until_same_mission_is_clear(db
         job = next(iter(gw.orders))
         gw.arrive()
         gw.restart_a()
-        pending_job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
+        # Submit the handoff first so both calls reach A and record its recovery response.
         pending_handoff = http.post("/api/handoffs", json={
             "mission_id": gw.mission_id, "step_id": job + "-PICKUP",
         }).json()
+        pending_job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
         assert pending_job["status"] == pending_handoff["status"] == "RECOVERY_PENDING"
 
     def observe(request):
@@ -257,8 +258,8 @@ def test_replay_uses_recorded_order_across_orders_and_handoffs(db_path, gw, rest
         order_and_run(http, gw)
         sid = gw.arrive()
         gw.restart_a()
-        job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
         event = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": sid}).json()
+        job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
         db = http.app.state.db
         db.execute("UPDATE job_requests SET created_at=? WHERE request_id=?",
                    ("02" if older == "handoff" else "01", job["request_id"]))
@@ -290,13 +291,14 @@ def test_unconfirmed_older_order_holds_later_handoff_until_next_sync(db_path, gw
         gw.fail_next = True  # A returns 503 before applying the oldest request.
         assert asyncio.run(svc.sync_with_a(gw.state())) == 1
         assert svc.get_job_request(job["request_id"])["status"] == "UNCONFIRMED"
-        assert svc.get_handoff(event["event_id"])["attempts"] == 1
+        assert svc.get_handoff(event["event_id"])["attempts"] == 0
         assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=60)) == 0
         assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=0)) == 2
         assert svc.get_handoff(event["event_id"])["status"] == "ACCEPTED"
 
 
-def test_order_awaiting_mission_identity_precedes_held_handoff(db_path, gw):
+@pytest.mark.parametrize("previously_sent", [False, True])
+def test_order_awaiting_mission_identity_precedes_held_handoff(db_path, gw, previously_sent):
     state_offline = False
 
     def handle(request):
@@ -313,11 +315,15 @@ def test_order_awaiting_mission_identity_precedes_held_handoff(db_path, gw):
         job = http.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G5"}).json()
         assert job["mission_id"] is None and job["status"] == "UNCONFIRMED"
         event = http.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": sid}).json()
-        assert event["status"] == "RECOVERY_PENDING"
+        assert event["status"] == "UNCONFIRMED" and event["attempts"] == 0
+        if previously_sent:
+            # Older E versions could send the handoff and get a recovery hold before binding the order.
+            http.app.state.db.execute("UPDATE handoff_events SET status='RECOVERY_PENDING', attempts=1 "
+                                      "WHERE event_id=?", (event["event_id"],))
         gw.d_confirms()
         svc = http.app.state.svc
         assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=0)) == 1
-        assert svc.get_handoff(event["event_id"])["attempts"] == 1
+        assert svc.get_handoff(event["event_id"])["attempts"] == int(previously_sent)
         state_offline = False
         assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=0)) == 2
         assert svc.get_job_request(job["request_id"])["mission_id"] == gw.mission_id
@@ -937,3 +943,108 @@ def test_reapproval_preserves_held_request_before_unconfirmed_order(sim, gw, mon
     assert sim.post("/api/mission/run", json={"mission_id": gw.mission_id}).json()["outcome"] == "accepted"
     asyncio.run(svc.sync_with_a(gw.state(), min_interval=0))
     assert writes(begin) == expected
+
+
+@pytest.mark.parametrize("startup", [False, True])
+def test_recovering_mission_keeps_handoff_ahead_of_later_order(sim, gw, startup):
+    step = _to_g8_waiting(sim, gw)
+    gw.restart_a()
+    held = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+    gw.fail_next = True
+    later = sim.post("/api/job-requests", json={"pickup": "S2", "dropoff": "G6"}).json()
+    assert (held["status"], later["status"]) == ("RECOVERY_PENDING", "UNCONFIRMED")
+    sim.app.state.db.execute("UPDATE handoff_events SET created_at='01' WHERE event_id=?",
+                             (held["event_id"],))
+    service = sim.app.state.svc
+    if startup:
+        asyncio.run(service.recover())
+    else:
+        asyncio.run(service.sync_with_a(gw.state(), min_interval=0))
+    assert service.get_job_request(later["request_id"])["attempts"] == 1
+    assert service.get_handoff(held["event_id"])["attempts"] == 1
+
+    gw.d_confirms()
+    assert sim.post("/api/mission/run", json={"mission_id": gw.mission_id}).json()["outcome"] == "accepted"
+    begin = len(gw.requests)
+    assert asyncio.run(service.sync_with_a(gw.state(), min_interval=0)) == 2
+    writes = [body for method, _, body in gw.requests[begin:] if method == "POST"]
+    assert writes[0]["event_id"] == held["event_id"]
+    assert writes[1]["job_id"] == later["job_id"]
+
+
+def test_sync_keeps_inflight_order_ahead_of_unconfirmed_handoff(sim, gw):
+    step = _to_g8_waiting(sim, gw)
+    gw.fail_next = True
+    order = sim.post("/api/job-requests", json={"pickup": "S1", "dropoff": "G5"}).json()
+    event = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+    assert order["status"] == event["status"] == "UNCONFIRMED"
+    # The original /v1/jobs request is still on the wire while polling retries the handoff.
+    db = sim.app.state.db
+    db.execute("UPDATE job_requests SET status='PENDING_SEND', created_at='01' WHERE request_id=?",
+               (order["request_id"],))
+    service = sim.app.state.svc
+    assert asyncio.run(service.sync_with_a(gw.state(), min_interval=0)) == 0
+    assert service.get_job_request(order["request_id"])["status"] == "PENDING_SEND"
+    assert service.get_handoff(event["event_id"])["attempts"] == 0
+    db.execute("UPDATE job_requests SET status='UNCONFIRMED' WHERE request_id=?", (order["request_id"],))
+    assert asyncio.run(service.sync_with_a(gw.state(), min_interval=0)) == 2
+    assert service.get_job_request(order["request_id"])["status"] == "ACCEPTED"
+    assert service.get_handoff(event["event_id"])["status"] == "ACCEPTED"
+
+
+def test_unconfirmed_manual_handoff_cannot_overtake_pending_order(sim, gw, monkeypatch):
+    step = _to_g8_waiting(sim, gw)
+    monkeypatch.setattr("app.requests_service.now", lambda: "2026-12-17T00:00:00")
+    gw.fail_next = True
+    order = sim.post("/api/job-requests", json={"pickup": "S1", "dropoff": "G5"}).json()
+    monkeypatch.setattr("app.requests_service.now", lambda: "2026-12-17T00:00:01")
+    event = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+    assert order["status"] == event["status"] == "UNCONFIRMED"
+    retry = sim.post(f"/api/handoffs/{event['event_id']}/retry").json()
+    assert retry["attempts"] == 0 and retry["status"] == "UNCONFIRMED"
+    assert sim.post(f"/api/job-requests/{order['request_id']}/retry").json()["status"] == "ACCEPTED"
+    assert sim.post(f"/api/handoffs/{event['event_id']}/retry").json()["status"] == "ACCEPTED"
+
+
+@pytest.mark.parametrize("startup", [False, True])
+def test_new_final_handoff_waits_for_earlier_unconfirmed_order(sim, gw, startup):
+    step = _to_g8_waiting(sim, gw)
+    gw.fail_next = True  # A has not stored the extra order. A final handoff could close the mission.
+    order = sim.post("/api/job-requests", json={"pickup": "S1", "dropoff": "G5"}).json()
+    assert order["status"] == "UNCONFIRMED"
+    begin = len(gw.requests)
+    event = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+    assert not [body for method, _, body in gw.requests[begin:] if method == "POST"]
+    assert event["status"] == "UNCONFIRMED" and event["attempts"] == 0
+    svc = sim.app.state.svc
+    if startup:
+        asyncio.run(svc.recover())
+    else:
+        asyncio.run(svc.sync_with_a(gw.state(), min_interval=0))
+    writes = [body for method, _, body in gw.requests[begin:] if method == "POST"]
+    assert len(writes) == 2
+    assert writes[0]["job_id"] == order["job_id"]
+    assert writes[1]["event_id"] == event["event_id"]
+    assert svc.get_job_request(order["request_id"])["status"] == "ACCEPTED"
+    assert svc.get_handoff(event["event_id"])["status"] == "ACCEPTED"
+
+
+def test_startup_keeps_unbound_order_ahead_of_current_handoff_with_old_mission_held(sim, gw):
+    step = _to_g8_waiting(sim, gw)
+    db = sim.app.state.db
+    db.execute("INSERT INTO handoff_events(event_id, mission_id, step_id, status, created_at, updated_at) "
+               "VALUES ('old-event', 'old-mission', 'old-step', 'RECOVERY_PENDING', '01', '01')")
+    db.execute("INSERT INTO job_requests(request_id, pickup, dropoff, status, job_id, created_at, updated_at) "
+               "VALUES ('extra', 'S1', 'G5', 'PENDING_SEND', 'JOB-EXTRA', '02', '02')")
+    begin = len(gw.requests)
+    event = sim.post("/api/handoffs", json={"mission_id": gw.mission_id, "step_id": step}).json()
+    assert event["attempts"] == 0
+    svc = sim.app.state.svc
+    assert asyncio.run(svc.recover()) == {"job_requests": 0, "handoffs": 0}
+    assert not [body for method, _, body in gw.requests[begin:] if method == "POST"]
+    # Normal polling scopes replay to the current mission and can now bind the order.
+    assert asyncio.run(svc.sync_with_a(gw.state(), min_interval=0)) == 2
+    writes = [body for method, _, body in gw.requests[begin:] if method == "POST"]
+    assert writes[0]["job_id"] == "JOB-EXTRA"
+    assert writes[1]["event_id"] == event["event_id"]
+    assert svc.get_handoff("old-event")["status"] == "RECOVERY_PENDING"

@@ -48,10 +48,6 @@ class Timeline:
         self.base: dict | None = None
         self.open: set[str] = set()     # 시작을 기록한 것 — 해제·복구는 시작을 적은 것만 적는다 (짝 없는 '다시 받음' 방지)
 
-    def _add(self, mission_id, code, level, text, detail=""):
-        self.db.execute("INSERT INTO state_events (t, mission_id, code, level, text, detail) VALUES (?,?,?,?,?,?)",
-                        (now(), mission_id, code, level, text, detail))
-
     def recent(self, limit=40) -> list[dict]:
         return self.db.all("SELECT * FROM state_events ORDER BY id DESC LIMIT ?", (limit,))
 
@@ -83,69 +79,83 @@ class Timeline:
     def observe(self, snap: dict) -> bool:
         """직전과 달라진 것만 기록. 기록했으면 True."""
         cur = self._view(snap)
-        n0 = self.db.one("SELECT COUNT(*) AS n FROM state_events")["n"]
-        m = cur.get("mission") or (self.base or {}).get("mission")
+        opened = self.open.copy()
+        rows = []
+        self._collect(cur, opened, rows)
+        # 한 관측의 이벤트와 비교 기준은 모두 저장에 성공한 뒤에만 갱신한다.
+        if rows:
+            self.db.executemany(
+                "INSERT INTO state_events (t, mission_id, code, level, text, detail) VALUES (?,?,?,?,?,?)",
+                rows,
+            )
+        self.conn, self.open = cur["conn"], opened
+        if self.conn:
+            self.base = cur
+        return bool(rows)
+
+    def _collect(self, cur, opened, rows):
+        mission = cur.get("mission") or (self.base or {}).get("mission")
+
+        def add(code, level, text, detail=""):
+            rows.append((now(), mission, code, level, text, detail))
+
         if self.conn is not None and self.conn != cur["conn"]:
             if not cur["conn"]:
-                self._add(m, "a_offline", "bad", "A 응답 없음 (로봇 관리 서버)")
-                self.open.add("offline")
-            elif "offline" in self.open:
-                self._add(m, "a_online", "ok", "A 응답 다시 받음")
-                self.open.discard("offline")
-        self.conn = cur["conn"]
-        if not cur["conn"]:
-            return self._changed(n0)
-        prev, self.base = self.base, cur
-        if prev is None:
-            return self._changed(n0)
+                add("a_offline", "bad", "A 응답 없음 (로봇 관리 서버)")
+                opened.add("offline")
+            elif "offline" in opened:
+                add("a_online", "ok", "A 응답 다시 받음")
+                opened.discard("offline")
+        prev = self.base
+        if not cur["conn"] or prev is None:
+            return
+        if prev["mission"] != cur["mission"]:
+            opened.clear()
+            return  # 새 미션의 첫 관측은 기준으로만 사용한다.
 
         at = f"{cur['wp']} " if cur["wp"] else ""
         # 복구(주행 정지) 시작·해제 — 어떤 정지인지 A 값으로 나눠 적는다
         if cur["recovery"] and not prev["recovery"]:
             if cur["resume"]:
                 slots = cur["resume"].get("slots") or []
-                self._add(m, "recovery_bag", "bad", f"{at}이동 중 {_nums(slots)} 칸 가방 이탈 · 주행 정지", "bag_resume")
+                add("recovery_bag", "bad", f"{at}이동 중 {_nums(slots)} 칸 가방 이탈 · 주행 정지", "bag_resume")
             elif cur["alarm"] and (cur["differs"] or cur["unknown"]):
                 what = (f"{_nums(cur['unknown'])} 칸 센서 신호 없음" if cur["unknown"] and not cur["differs"]
                         else f"{_nums(cur['differs'])} 칸 상태가 배정과 다름")
-                self._add(m, "recovery_slot", "bad", f"{at}주행 정지 · {what}", "bag alarm")
+                add("recovery_slot", "bad", f"{at}주행 정지 · {what}", "bag alarm")
             elif cur["home"]:
-                self._add(m, "recovery_home", "bad", "HOME 복귀 중 정지 · A 복구 필요 (주행 실패 등)", cur["status"] or "")
+                add("recovery_home", "bad", "HOME 복귀 중 정지 · A 복구 필요 (주행 실패 등)", cur["status"] or "")
             else:
-                self._add(m, "recovery", "warn", f"{at}A 복구 확인 시작 (이동 결과 미확정)", cur["status"] or "")
-            self.open.add("recovery")
-        elif prev["recovery"] and not cur["recovery"] and "recovery" in self.open:
-            self._add(m, "recovery_end", "ok", "A 복구 해제", cur["status"] or "")
-            self.open.discard("recovery")
+                add("recovery", "warn", f"{at}A 복구 확인 시작 (이동 결과 미확정)", cur["status"] or "")
+            opened.add("recovery")
+        elif prev["recovery"] and not cur["recovery"] and "recovery" in opened:
+            add("recovery_end", "ok", "A 복구 해제", cur["status"] or "")
+            opened.discard("recovery")
 
         # 칸 경보 (주행 정지와 별개로, 이동 중·도착 후 경보)
         if cur["alarm"] and not prev["alarm"] and not (cur["recovery"] and not prev["recovery"]):
             where = f"{cur['wp']} 이동 중" if cur["wp"] and not cur["arrived"] else f"{cur['wp']} 도착 후" if cur["wp"] else "출발 전"
             what = f"{_nums(cur['differs'])} 칸 상태가 배정과 다름" if cur["differs"] else "칸 경보 (센서 확인 필요)"
-            self._add(m, "slot_alarm", "warn", f"{where} · {what}", "bag alarm")
+            add("slot_alarm", "warn", f"{where} · {what}", "bag alarm")
         if cur["alarm"] and not prev["alarm"]:
-            self.open.add("alarm")      # 정지와 함께 시작한 경보도 해제를 적는다
-        elif prev["alarm"] and not cur["alarm"] and "alarm" in self.open:
-            self._add(m, "slot_alarm_end", "ok", "칸 경보 해제 (배정과 같아짐)")
-            self.open.discard("alarm")
+            opened.add("alarm")      # 정지와 함께 시작한 경보도 해제를 적는다
+        elif prev["alarm"] and not cur["alarm"] and "alarm" in opened:
+            add("slot_alarm_end", "ok", "칸 경보 해제 (배정과 같아짐)")
+            opened.discard("alarm")
         if cur["unknown"] and not prev["unknown"]:
-            self._add(m, "sensor_unknown", "warn", f"{_nums(cur['unknown'])} 칸 센서 신호 없음")
-            self.open.add("unknown")
-        elif prev["unknown"] and not cur["unknown"] and "unknown" in self.open:
-            self._add(m, "sensor_ok", "ok", "센서 신호 다시 받음")
-            self.open.discard("unknown")
+            add("sensor_unknown", "warn", f"{_nums(cur['unknown'])} 칸 센서 신호 없음")
+            opened.add("unknown")
+        elif prev["unknown"] and not cur["unknown"] and "unknown" in opened:
+            add("sensor_ok", "ok", "센서 신호 다시 받음")
+            opened.discard("unknown")
 
         # 도착 · 완료
         if cur["arrived"] and not (prev["arrived"] and prev["step"] == cur["step"]) and cur["step"]:
             kind = {"PICKUP": "적재", "DROPOFF": "하역"}.get(cur["kind"], "인계")
             job = f" (#{str(cur['job'] or '').replace('JOB-', '')[-4:]})" if cur["job"] else ""
-            self._add(m, "arrived", "info", f"{cur['wp']} 도착 · {kind} 대기{job}")
+            add("arrived", "info", f"{cur['wp']} 도착 · {kind} 대기{job}")
         if cur["status"] == "completed" and prev["status"] != "completed":
-            self._add(m, "completed", "ok", "HOME 도착 · 운행 완료")
+            add("completed", "ok", "HOME 도착 · 운행 완료")
         if cur["plan"] in ("rejected", "timeout", "failed") and prev["plan"] != cur["plan"]:
-            self._add(m, "plan_" + cur["plan"], "bad", {"rejected": "경로 계획 거부됨", "timeout": "경로 계획 시간 초과",
-                                                      "failed": "경로 계획 실패"}[cur["plan"]])
-        return self._changed(n0)
-
-    def _changed(self, n0) -> bool:
-        return self.db.one("SELECT COUNT(*) AS n FROM state_events")["n"] != n0
+            add("plan_" + cur["plan"], "bad", {"rejected": "경로 계획 거부됨", "timeout": "경로 계획 시간 초과",
+                                             "failed": "경로 계획 실패"}[cur["plan"]])

@@ -18,7 +18,9 @@ import asyncio
 import csv
 import io
 import json
+import logging
 import os
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -156,13 +158,17 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
     last_frame = None
     last_sent = 0.0   # 마지막으로 모든 화면에 보낸 시각 (KEEPALIVE_SEC 재전송 기준)
 
-    async def snapshot() -> dict:
+    async def snapshot() -> tuple[int, dict]:
+        nonlocal next_read
+        # HTTP와 WebSocket 모두 A를 읽기 시작한 순서로 비교한다.
+        next_read += 1
+        read = next_read
         try:
             a_state = await client.snapshot()
             a_ok = True
         except Exception as e:  # A 상태를 못 받으면 화면에 '연결 끊김'을 표시 (E가 상태를 추측하지 않음)
             a_state, a_ok = {"error": f"{type(e).__name__}: {e}"}, False
-        return {
+        return read, {
             "run_mode": run_mode,
             "a_connected": a_ok,
             "a_state": a_state,
@@ -172,20 +178,17 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
         }
 
     async def broadcast(*, joining: WebSocket | None = None, changes_only=False):
-        nonlocal next_read, published_read, last_frame, last_sent
-        next_read += 1
-        read = next_read
-        snap = await snapshot()
+        nonlocal published_read, last_frame, last_sent
+        read, snap = await snapshot()
         async with send_lock:
             # If a newer read has already been published, a late reader (including
             # a new dashboard) must use the published frame, not its stale copy.
             notify_all = False
             if read > published_read:
-                text = json.dumps(snap, ensure_ascii=False, default=str)
                 # 바뀌었을 때 + 바뀐 것이 없어도 KEEPALIVE_SEC 마다 다시 보낸다 — 화면은 일정 시간 소식이 없으면 연결 끊김으로 본다
-                notify_all = (not changes_only or text != last_frame
+                notify_all = (not changes_only or snap != last_frame
                               or time.monotonic() - last_sent >= KEEPALIVE_SEC)
-                published_read, last_frame = read, text
+                published_read, last_frame = read, snap
                 if notify_all:
                     last_sent = time.monotonic()
             else:
@@ -195,9 +198,11 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             recipients = list(clients) if notify_all else []
             if not notify_all and joining is not None:
                 recipients.append(joining)
+            if recipients:
+                text = json.dumps({"read_id": published_read, **last_frame}, ensure_ascii=False, default=str)
             for ws in recipients:
                 try:
-                    await ws.send_text(last_frame)
+                    await ws.send_text(text)
                 except Exception:
                     clients.discard(ws)
         return snap
@@ -212,15 +217,18 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
     async def poll_a():
         """A 상태가 바뀌면 방송 (전송 방식 확정 전 MOCK에서는 폴링)."""
         while True:
-            snap = await broadcast(changes_only=True)
-            if auto_sync and snap and snap["a_connected"]:
-                try:
-                    await svc.sync_with_a(snap["a_state"])
-                except Exception:
-                    pass   # 동기화 실패는 다음 주기에 다시 시도 (기록은 열린 상태 그대로)
-            # 운행 기록: A 상태가 바뀐 순간을 남기고, 새 기록이 생겼으면 바로 다시 보낸다
-            if snap and timeline.observe(snap):
-                await broadcast(changes_only=True)
+            try:
+                snap = await broadcast(changes_only=True)
+                if auto_sync and snap and snap["a_connected"]:
+                    try:
+                        await svc.sync_with_a(snap["a_state"])
+                    except Exception:
+                        pass   # 동기화 실패는 다음 주기에 다시 시도 (기록은 열린 상태 그대로)
+                # 운행 기록: A 상태가 바뀐 순간을 남기고, 새 기록이 생겼으면 바로 다시 보낸다
+                if snap and timeline.observe(snap):
+                    await broadcast(changes_only=True)
+            except sqlite3.Error:
+                logging.getLogger(__name__).exception("관제 기록 저장소 오류, 다음 조회에서 재시도")
             await asyncio.sleep(0.2)
 
     @asynccontextmanager
@@ -270,7 +278,8 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
 
     @app.get("/api/state")
     async def get_state():
-        return await snapshot()
+        read, snap = await snapshot()
+        return {"read_id": read, **snap}
 
     @app.get("/api/events")
     def get_events(limit: int = 200):
@@ -288,7 +297,13 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(["시각(UTC)", "구분", "미션", "상태", "내용", "오류·사유"])
-        w.writerows(sorted(rows, key=lambda r: r[0]))
+
+        # Keep identifiers and free text literal when opening the export in a spreadsheet.
+        def cell(value):
+            return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value
+
+        for row in sorted(rows, key=lambda r: r[0]):
+            w.writerow(map(cell, row))
         return Response("\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": 'attachment; filename="moveit_log.csv"'})
 

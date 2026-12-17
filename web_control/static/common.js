@@ -8,7 +8,8 @@ const hms = (iso) => { if (!iso) return ''; const d = new Date(iso), p = (n) => 
 // A 상태 값은 A 코드(mission_manager) 그대로 소문자로 온다. E 기록 상태는 대문자.
 const KO = {
   pending: '대기', executing: '이동 중', waiting_confirmation: '인계 대기', completed: '완료',
-  run_on: '승인됨', run_off: '실행 요청 전',
+  run_on: '승인됨', run_off: '실행 요청 전', run_unapproved: '실행 미승인',
+  motion_unknown: '주행 상태 확인 필요', job_active: '처리 중',
   idle: '대기', active: '운행 중', returning_home: 'HOME 복귀 중', recovery_required: '복구 확인 중',
   applied: '계획 적용', deferred: '인계 후 재계획', rejected: '계획 거부', timeout: '계획 시간 초과', failed: '계획 실패',
   PENDING_SEND: '전송 중', UNCONFIRMED: '응답 미확인', RECOVERY_PENDING: 'A 복구 대기', ACCEPTED: '수락', REJECTED: '거부', CONFLICT: '충돌',
@@ -66,11 +67,38 @@ function eulReul(w) {
 const badge = (s) => `<span class="st st-${esc(s)}">${esc(KO[s] || s)}</span>`;
 const OPEN = ['PENDING_SEND', 'UNCONFIRMED', 'RECOVERY_PENDING'];
 
+// 송신 전 실패와 송신 후 승인 해제 모두 목표가 남을 수 있다. 도착 후에는 인계 상태를 따른다.
+const motionUnconfirmed = (a) => !!a.current_goal && a.run_authorized === false
+  && !a.waiting_confirmation && !a.recovery_required;
+
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(typeof body.detail === 'string' ? body.detail : r.statusText), { status: r.status });
   return body;
+}
+
+// HTTP 조회보다 먼저 읽은 방송이 늦게 도착해도 완료된 인계를 다시 열지 않는다.
+// 조회 번호는 같은 연결 안에서만 비교한다. 재연결 뒤 첫 방송보다 HTTP 조회가 앞설 수 있다.
+function receiveFrame(screen, frame) {
+  if (screen.snapSocket === screen.sock && frame.read_id < screen.snap?.read_id) return false;
+  screen.snapSocket = screen.sock;
+  screen.snap = frame;
+  screen.lastMsg = Date.now();
+  screen.awaitingState = false;
+  return true;
+}
+
+async function refresh(screen) {
+  const previous = screen.snap, socket = screen.sock;
+  try {
+    const current = await api('/api/state');
+    if (screen.sock === socket && (screen.snap === previous || current.read_id > screen.snap?.read_id)) {
+      screen.snapSocket = socket;
+      screen.snap = current;
+    }
+  } catch { /* 다음 방송을 기다린다 */ }
+  return screen.snap !== previous;
 }
 
 // 주문 구간: E 작업 요청 기록(미션이 바뀌어도 남음)을 먼저 보고, 없으면 A 단계에서 찾는다.

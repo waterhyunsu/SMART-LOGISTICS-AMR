@@ -174,6 +174,13 @@ class RequestService:
             raise RequestRejected(
                 f"{step_id} 인계 요청({existing['event_id']})의 결과를 아직 모릅니다. 새로 누르지 말고 재전송하세요"
             )
+        # The first send must respect the same queue as retries. The last
+        # drop-off can otherwise close the mission before an extra order arrives.
+        if await self._still_held(self.get_handoff(eid), eid):
+            self._mark("handoff_events", "event_id", eid, "UNCONFIRMED",
+                       "앞선 요청 결과를 확인한 뒤 같은 인계 ID로 전송합니다")
+            await self._changed()
+            return self.get_handoff(eid)
         return await self._send_handoff(eid)
 
     async def retry_handoff(self, event_id: str) -> dict:
@@ -232,40 +239,49 @@ class RequestService:
         )
 
     async def _still_held(self, row, key):
-        if row["status"] != "RECOVERY_PENDING":
+        if row["status"] in FINAL_STATUSES:
             return False
-        try:
-            state = await self.client.snapshot()
-            released = _released_mission(state)
-            if "event_id" in row and state.get("handoff_requires_run"):
+        mission = row["mission_id"]
+        if row["status"] == "RECOVERY_PENDING":
+            try:
+                state = await self.client.snapshot()
+                released = _released_mission(state)
+                if "event_id" in row and state.get("handoff_requires_run"):
+                    return True
+            except Exception:
                 return True
-        except Exception:
-            return True
-        if not released or released != row["mission_id"]:
-            return True
-        # A manual retry must not overtake an earlier request in the SIM queue.
+            if not released or released != mission:
+                return True
+        # A new handoff or manual retry must not overtake an earlier request in the SIM queue.
         if getattr(self.client, "idempotent_resend", False):
             for pending in self._open_requests():
                 if pending["id"] == key:
                     break
-                if pending["mission_id"] in (None, released):
+                if mission is None or pending["mission_id"] in (None, mission):
                     return True
         return False
 
-    async def _replay(self, rows, min_interval=None, *, handoff_requires_run=False):
+    async def _replay(self, rows, state, *, polling=False, min_interval=None):
         counts = {"job_requests": 0, "handoffs": 0}
         blocked = set()
+        released = _released_mission(state)
+        handoff_requires_run = state and state.get("handoff_requires_run")
         ordered_retries = getattr(self.client, "idempotent_resend", False)
         for row in rows:
             kind, key, mission = row["kind"], row["id"], row["mission_id"]
-            # Keep the held handoff in the queue so a later order cannot pass it.
-            # Existing UNCONFIRMED receipts remain queryable by their own ID.
-            if handoff_requires_run and kind == "handoffs" and row["status"] == "RECOVERY_PENDING":
+            # Keep unavailable records in intake order. Only startup can treat a
+            # PENDING_SEND as interrupted. A live poll must leave it in flight.
+            held = row["status"] == "RECOVERY_PENDING" and (
+                not released or mission != released or (kind == "handoffs" and handoff_requires_run)
+            )
+            if held or (polling and row["status"] == "PENDING_SEND"):
                 if ordered_retries:
                     blocked.add(mission)
                 continue
             # An unbound order could belong to any mission in this batch.
             if blocked and (mission is None or None in blocked or mission in blocked):
+                # A skipped order without a mission may belong to the next handoff.
+                blocked.add(mission)
                 if row["status"] == "PENDING_SEND":
                     # Startup is the only path that selects interrupted sends.
                     # Make this one eligible for polling even if E stays up.
@@ -299,19 +315,13 @@ class RequestService:
                 state = await self.client.snapshot()
             except Exception:
                 pass  # Polling will check again; keep held records in SQLite.
-        released = _released_mission(state)
-        return await self._replay(
-            (row for row in rows if row["status"] != "RECOVERY_PENDING"
-             or (released and row["mission_id"] == released)),
-            handoff_requires_run=bool(state and state.get("handoff_requires_run")),
-        )
+        return await self._replay(rows, state)
 
     async def sync_with_a(self, a_state: dict, min_interval: float = 2.0) -> int:
         """Reconcile eligible records in intake order, preserving the original IDs."""
         if not a_state or not a_state.get("mission_id"):
             return 0
         mission = a_state["mission_id"]
-        released = _released_mission(a_state)
         done_steps = {s["step_id"] for s in a_state.get("steps", []) if s.get("status") == "completed"}
         a_jobs = {j["job_id"] for j in a_state.get("jobs", [])}
         idempotent = getattr(self.client, "idempotent_resend", False)
@@ -320,17 +330,15 @@ class RequestService:
         def due(row):
             if row["mission_id"] not in (None, mission):
                 return False
-            if row["status"] == "RECOVERY_PENDING":
-                return released is not None and row["mission_id"] == released
             if row["status"] != "UNCONFIRMED":
-                return False
+                return True  # _replay preserves the place of held or in-flight records.
             if row["kind"] == "handoffs":
                 return row["mission_id"] == mission and (idempotent or row["target"] in done_steps)
             return (row["target"] in a_jobs or (needs_mission and row["mission_id"] is None)
                     or (idempotent and row["mission_id"] == mission))
 
-        counts = await self._replay(filter(due, self._open_requests()), min_interval,
-                                    handoff_requires_run=a_state.get("handoff_requires_run", False))
+        counts = await self._replay(filter(due, self._open_requests()), a_state,
+                                    polling=True, min_interval=min_interval)
         return sum(counts.values())
 
     # ------------------------------------------------------------------

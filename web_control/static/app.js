@@ -2,7 +2,8 @@
 // 화면에 보이는 미션·주문·단계·적재함 상태는 모두 A가 준 값(a_state)이다. E는 요청과 발신 기록만 관리한다.
 // 공통 함수·인계 판정은 common.js (현장 인계 화면과 같이 쓴다).
 
-let S = { config: null, wps: {}, snap: null, lastA: null, lastAt: null, ws: false, submitting: false, sock: null, lastMsg: 0, recSince: null };
+let S = { config: null, wps: {}, snap: null, lastA: null, lastAt: null, ws: false, orderBlocked: true,
+  submitting: false, awaitingState: false, sock: null, lastMsg: 0, recSince: null };
 
 function msg(text, ok, keepFault) {
   const m = $('#form-msg'); m.className = `small ${ok ? 'ok' : 'err'}`; m.textContent = text;
@@ -14,6 +15,10 @@ function setWs(on) {
   S.ws = on;
   $('#ws-badge').className = `dot ${on ? 'on' : 'off'}`;
   $('#ws-badge').textContent = on ? '웹 연결' : '웹 연결 끊김';
+  if (!on && !S.snap) {
+    $('#stale-banner').hidden = false;
+    $('#stale-banner').textContent = '웹 연결이 끊겼습니다. 첫 상태를 받기 위해 다시 연결하고 있습니다.';
+  }
   render();
 }
 // 서버는 2초마다 상태를 다시 보낸다. 6초 동안 못 받으면 (연결 종료 신호 없이 끊긴 경우) 끊김으로 보고 다시 연결한다.
@@ -21,19 +26,20 @@ const STALE_MS = 6000;
 function connect() {
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
   S.sock = ws;
+  S.lastMsg = Date.now();  // 첫 상태를 기다리는 연결도 6초 뒤에 다시 시도한다.
   // 연결이 끊기면 즉시 끊김으로, 재접속 뒤 새 상태를 받은 다음에만 연결로 표시한다
-  ws.onclose = () => { if (S.sock !== ws) return; setWs(false); setTimeout(connect, 2000); };
-  ws.onmessage = (e) => { if (S.sock !== ws) return; S.lastMsg = Date.now(); S.snap = JSON.parse(e.data); if (!S.ws) setWs(true); else render(); };
+  ws.onclose = () => { if (S.sock !== ws) return; S.sock = null; setWs(false); setTimeout(connect, 2000); };
+  ws.onmessage = (e) => {
+    if (S.sock !== ws || !receiveFrame(S, JSON.parse(e.data))) return;
+    if (!S.ws) setWs(true); else render();
+  };
 }
 setInterval(() => {
-  if (!S.ws || Date.now() - S.lastMsg <= STALE_MS) return;
+  if (!S.sock || Date.now() - S.lastMsg <= STALE_MS) return;
   const old = S.sock; S.sock = null; setWs(false);
   try { old?.close(); } catch { /* 이미 닫힘 */ }
   setTimeout(connect, 500);
 }, 1000);
-async function refresh() {
-  try { S.snap = await api('/api/state'); render(); } catch { /* 다음 방송을 기다린다 */ }
-}
 
 // 정지가 RECOVERY_SLOW_MS 넘게 이어지는지 (이 화면이 처음 본 시각과 운행 기록 시각 중 이른 것 기준)
 function recoverySlow(rk) {
@@ -54,6 +60,8 @@ function render() {
   // A가 응답하지 않으면 마지막으로 받은 상태를 흐리게 보여 준다 (화면이 갑자기 비지 않게)
   // 웹 연결이 끊기면 마지막으로 받은 값은 '현재'가 아니다 (PR #34) — A 연결도 미확인으로 본다
   const current = S.ws && s.a_connected;
+  if (current && S.lastA?.mission_id && S.lastA.mission_id !== s.a_state?.mission_id)
+    $('#form-msg').textContent = '';
   if (current) { S.lastA = s.a_state || {}; S.lastAt = new Date(); }
   const stale = !current && !!S.lastA;
   const a = current ? (s.a_state || {}) : (S.lastA || {});
@@ -70,7 +78,7 @@ function render() {
     : 'A(Mission Manager)가 응답하지 않습니다. A 게이트웨이가 켜져 있는지 확인하세요.';
   if (!a.recovery_required && current) S.recSince = null;
   renderRecovery(a);
-  const j = judgeHandoff(view, { wsConnected: S.ws, submitting: S.submitting });
+  const j = judgeHandoff(view, { wsConnected: S.ws, submitting: S.submitting || S.awaitingState });
   renderAttention(s, a, j);
   renderNow(a, j, stale);
   renderSlots(a);
@@ -153,6 +161,7 @@ function renderNow(a, j, stale) {
     : a.recovery_required && ((wp === 'HOME' && !goal?.step_id) || allDone(a)) ? ['bad', 'HOME 복귀 중 정지 · 로봇 위치 확인 필요']
     : a.recovery_required ? ['warn', `${wp ? `${esc(wp)} · ` : ''}복구 확인 중`]
     : j.phase === 'offline' ? ['bad', esc(j.block)]
+    : motionUnconfirmed(a) ? ['warn', `${esc(wp)} · ${KO.motion_unknown}`]
     : j.phase === 'arrived' ? [j.block ? 'warn' : 'wait', `${esc(wp)} 도착 · ${j.kind} 확인 대기`]
     : j.phase === 'moving' && a.bag_slots && (a.bag_slots.alarm || a.bag_slots.dispatch_ready === false) ? ['warn', `${esc(toWp(wp))} 이동 중 · 적재함 상태가 배정과 다릅니다 (도착해도 되돌리기 전에는 인계 불가)`]
     : j.phase === 'moving' ? ['move', `${esc(toWp(wp))} 이동 중 · 도착하면 ${j.kind}`]
@@ -187,7 +196,7 @@ function renderNow(a, j, stale) {
       : j.waitSensor ? `<p class="small">${j.target}번 칸${j.step.kind === 'PICKUP' ? '에 가방을 넣어' : '에서 가방을 꺼내'} 주세요. 센서가 확인되면 버튼이 켜집니다.</p>`
       : j.tiles ? '' : `<p class="small">${j.step.kind === 'PICKUP' ? '가방을 실은 뒤' : '가방을 내린 뒤'} 누르세요 <span class="muted">(센서 미사용 · 수동 인계)</span></p>`;
     html = `${hint}<button class="confirm wide" data-handoff="${esc(j.step.step_id)}" ${j.canConfirm ? '' : 'disabled'}>${
-      S.submitting ? '확인 중…' : j.waitSensor ? '센서 확인 대기' : `${slotTxt}${j.kind} 확인`}</button>
+      S.submitting || S.awaitingState ? '확인 중…' : j.waitSensor ? '센서 확인 대기' : `${slotTxt}${j.kind} 확인`}</button>
       ${stale ? '<p class="small err">A 응답 없음: 다시 응답하면 최신 상태로 판단합니다.</p>' : ''}
       ${j.last && j.last.status === 'REJECTED' ? `<p class="small err">직전 요청이 거부됨${j.last.last_error ? ` — ${esc(reasonKo(j.last.last_error))}`
         : j.tiles ? ' — A가 사유를 주지 않았습니다. 대상 칸 센서가 맞아 버튼이 켜지면 다시 누르세요 (새 요청)' : ' — 실제로 인계했다면 다시 누르세요 (새 요청)'}</p>` : ''}`;
@@ -204,7 +213,7 @@ async function sendHandoff(missionId, stepId) {
     const r = await api('/api/handoffs', { method: 'POST', body: JSON.stringify({ mission_id: missionId, step_id: stepId }) });
     msg(`${r.event_id}: ${KO[r.status]}`, r.status === 'ACCEPTED');
   } catch (e) { msg(e.message); }
-  finally { await refresh(); S.submitting = false; render(); }   // 최신 상태·기록과 대조한 뒤 잠금 해제
+  finally { S.awaitingState = !(await refresh(S)); S.submitting = false; render(); }   // 최신 상태·기록과 대조한 뒤 잠금 해제
 }
 
 async function retryHandoff(id, btn) {
@@ -219,6 +228,9 @@ async function retryHandoff(id, btn) {
 function renderSlots(a) {
   const tiles = slotTiles(a);
   $('#slot-summary').textContent = slotSummary(tiles);
+  $('#handoff-hint').textContent = tiles
+    ? '센서 확인 후 현장 인계 화면에서도 적재·하역을 확인할 수 있습니다.'
+    : '센서 미사용 시 적재·하역은 PC 관제 화면에서만 확인합니다.';
   if (!tiles) {
     $('#slots').innerHTML = '<div class="slot none">센서 미사용 — 적재·하역은 버튼으로 수동 확인합니다</div>';
     return;
@@ -235,9 +247,15 @@ function renderSlots(a) {
 // ------------------------------------------------------------------ 운행 승인
 function renderRun(a) {
   // 미션 상태 (#mission-status: PR #32 slot_lab verify_browser.py 가 '완료'를 확인한다)
-  $('#mission-status').innerHTML = a.mission_id ? badge(a.recovery_required ? 'recovery_required' : a.mission_status) : '';
+  // A의 active는 주문 등록 직후부터 인계 대기까지 포함한다.
+  const status = a.recovery_required ? 'recovery_required'
+    : motionUnconfirmed(a) ? 'motion_unknown'
+    : a.mission_status === 'active' && a.waiting_confirmation ? 'waiting_confirmation'
+    : a.mission_status === 'active' && !a.current_goal ? 'pending'
+    : a.mission_status;
+  $('#mission-status').innerHTML = a.mission_id ? badge(status) : '';
   $('#run-state').innerHTML = a.mission_id && a.mission_status !== 'completed' && !a.recovery_required
-    ? badge(a.run_authorized ? 'run_on' : 'run_off') : '';
+    ? badge(a.run_authorized ? 'run_on' : a.current_goal ? 'run_unapproved' : 'run_off') : '';
   $('#plan-line').innerHTML = a.mission_id
     ? `계획 v${a.active_version ?? 0} ${a.plan_status ? badge(a.plan_status) : ''}${a.ready === false ? ' · <span class="err">C·D 준비 안 됨</span>' : ''}`
     : '';
@@ -282,6 +300,7 @@ function renderJobs(view) {
   const a = view.a_state || {};
   const steps = {}; (a.steps || []).forEach((x) => { (steps[x.job_id] ||= {})[x.kind] = x; });
   const b = a.bag_slots, cur = a.current_goal?.step_id;
+  const stepBadge = (s) => !s ? '' : badge(s.status === 'executing' && motionUnconfirmed(a) ? 'motion_unknown' : s.status);
   $('#job-table tbody').innerHTML = (a.jobs || []).map((j) => {
     const p = steps[j.job_id]?.PICKUP, d = steps[j.job_id]?.DROPOFF;
     const held = b ? (b.jobs || []).indexOf(j.job_id) : -1;
@@ -289,7 +308,7 @@ function renderJobs(view) {
     const slot = !b ? '<span class="muted">-</span>' : held >= 0 ? `${held + 1}번` : planned ? `${b.target_slot}번 <span class="muted small">(적재 예정)</span>` : '<span class="muted">-</span>';
     const now = (p && cur === p.step_id) || (d && cur === d.step_id);
     return `<tr class="${now ? 'now' : ''}"><td><b class="jobno">#${esc(shortJob(j.job_id))}</b> <span class="muted small">${esc(j.job_id)}</span></td><td>${esc(p?.waypoint_id)} → ${esc(d?.waypoint_id)}</td>
-      <td>${slot}</td><td>${p ? badge(p.status) : ''}</td><td>${d ? badge(d.status) : ''}</td><td>${badge(j.status)}</td></tr>`;
+      <td>${slot}</td><td>${stepBadge(p)}</td><td>${stepBadge(d)}</td><td>${badge(j.status === 'active' ? 'job_active' : j.status)}</td></tr>`;
   }).join('') || '<tr><td colspan="6" class="muted">A에 등록된 주문이 없습니다</td></tr>';
 }
 
@@ -628,8 +647,9 @@ function setupJobForm() {
 $('#run-btn').onclick = async () => {
   const a = S.snap && S.snap.a_state; if (!a || !a.mission_id) return;
   try { const r = await api('/api/mission/run', { method: 'POST', body: JSON.stringify({ mission_id: a.mission_id }) });
+        if (S.snap?.a_state?.mission_id !== a.mission_id) return;
         msg(r.outcome === 'accepted' ? `미션 실행 허용됨${r.reason ? ` (${reasonKo(r.reason)})` : ''}` : `미션 실행 거부: ${reasonKo(r.reason)}`, r.outcome === 'accepted'); }
-  catch (e) { msg(reasonKo(e.message)); }
+  catch (e) { if (S.snap?.a_state?.mission_id === a.mission_id) msg(reasonKo(e.message)); }
 };
 $('#detail-toggle').onclick = () => {
   const d = $('#detail'); d.hidden = !d.hidden;
@@ -665,8 +685,7 @@ $('#sensor-enabled').onclick = () => api('/api/mock/sensors', { method: 'POST', 
     }
   }
   S.config.waypoints.forEach((w) => { S.wps[w.id] = w; });
-  const sim = S.config.run_mode === 'SIM';
-  $('#mode-badge').textContent = sim ? '공항 SIM' : S.config.run_mode;
+  $('#mode-badge').textContent = S.config.run_mode;
   $('#wp-count').textContent = `${S.config.waypoints.length}개 지점`;
   $('#mock-tools').hidden = S.config.run_mode !== 'MOCK';
   if (!$('#mock-tools').hidden) { $('#sensor-auto').classList.add('on'); $('#sensor-auto').textContent = '자동 변경 켜짐'; }

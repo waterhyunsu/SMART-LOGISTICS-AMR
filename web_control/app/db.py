@@ -10,7 +10,7 @@ from pathlib import Path
 
 # 발신 기록 상태
 #   PENDING_SEND : DB에 먼저 기록함, 아직 A의 결과를 모름 (전송 전/전송 중 종료 가능)
-#   UNCONFIRMED  : 전송했지만 응답 미확인 (타임아웃·통신 오류·A 저장 예외)
+#   UNCONFIRMED  : 응답 미확인 또는 앞선 요청 대기 중 (첫 전송 전이면 attempts=0)
 #   RECOVERY_PENDING : A가 재시작 후 복구 확인 중이라 아직 처리하지 않음
 #   ACCEPTED / REJECTED / CONFLICT : A의 결과를 받음 (최종)
 OPEN_STATUSES = ("PENDING_SEND", "UNCONFIRMED", "RECOVERY_PENDING")
@@ -61,10 +61,13 @@ class Database:
             self._conn.commit()
 
     def execute(self, sql: str, params=()) -> int:
-        with self._lock:
-            cursor = self._conn.execute(sql, params)
-            self._conn.commit()
-            return cursor.rowcount
+        # Roll back a failed COMMIT before another request can reuse this connection.
+        with self._lock, self._conn:
+            return self._conn.execute(sql, params).rowcount
+
+    def executemany(self, sql: str, rows):
+        with self._lock, self._conn:
+            self._conn.executemany(sql, rows)
 
     def all(self, sql: str, params=()) -> list[dict]:
         with self._lock:
