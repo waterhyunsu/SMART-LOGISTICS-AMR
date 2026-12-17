@@ -23,6 +23,22 @@ from sim_environment import require_airport_sim
 HERE = Path(__file__).resolve().parent
 
 
+def dispatch_environment(environment):
+    """Give only the SIM D server more time to match its dispatch response reader."""
+    child = environment.copy()
+    if (child.get("FASTRTPS_DEFAULT_PROFILES_FILE") or child.get("FASTDDS_DEFAULT_PROFILES_FILE")
+            or child.get("SKIP_DEFAULT_XML") == "1" or Path("DEFAULT_FASTRTPS_PROFILES.xml").exists()
+            or Path("DEFAULT_FASTDDS_PROFILES.xml").exists()):
+        return child
+    middleware = child.get("RMW_IMPLEMENTATION")
+    if not middleware:
+        from rclpy.utilities import get_rmw_implementation_identifier
+        middleware = get_rmw_implementation_identifier()
+    if middleware == "rmw_fastrtps_cpp":
+        child["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(HERE / "assets" / "dispatch_reply_fastdds.xml")
+    return child
+
+
 def stop(group):
     # Only signal process groups started by this trial.
     try:
@@ -222,9 +238,9 @@ def main():
             ledger.mkdir(mode=0o700)
             child_env["MOVEIT_SIM_LEDGER"] = str(ledger)
 
-        def start(owner, cmd, log):
+        def start(owner, cmd, log, *, env=child_env):
             stream = owner.enter_context((root / log).open("x"))
-            proc = subprocess.Popen(cmd, env=child_env, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+            proc = subprocess.Popen(cmd, env=env, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
             owner.callback(stop, proc)
             return proc
 
@@ -270,7 +286,8 @@ def main():
             d_cmd = [check[-1], "d"]
         start(services, [sys.executable, *d_cmd, "--ros-args",
                "-p", "use_sim_time:=true", "-p", "wait_for_nav2_before_dispatch:=true",
-               "-p", f"waypoints_file:={HERE / 'assets' / 'waypoints.yaml'}"], prefix + ".d.log")
+               "-p", f"waypoints_file:={HERE / 'assets' / 'waypoints.yaml'}"], prefix + ".d.log",
+              env=dispatch_environment(child_env))
         scenario = args.policy if limit else "multi"
         with (root / (args.policy + ".log")).open("x") as stream:
             subprocess.run([*check, "mission", scenario, str(snapshot), str(result_path)],
