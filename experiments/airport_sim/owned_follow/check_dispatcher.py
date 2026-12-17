@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from amr_navigation.gate1_mock import NavigationObservation
 from owned_stop_dispatcher import OwnedStopDispatcher
 
 
@@ -333,3 +334,70 @@ def test_queued_world_positions_from_before_terminal_cannot_confirm_stop(dispatc
         now = terminal_time + i * 36_000_000
         deliver(now, now)
     assert dispatcher.confirmed_stop(parent)
+
+
+def test_late_follow_is_canceled_after_transient_ledger_read_failure(dispatcher, monkeypatch):
+    from action_msgs.msg import GoalStatus, GoalStatusArray
+    from motion_ownership import reserved_motion
+
+    gid, first, late = "a" * 32, "b" * 32, "c" * 32
+    tree = Path(dispatcher.behavior_tree_for(SimpleNamespace(nav_goal_id=gid)))
+    (tree.parent / first).touch()
+    (tree.parent / late).touch()
+    dispatcher.records[gid] = SimpleNamespace(state="ACTIVE", terminal=None, late=False, ticket=Mock())
+    dispatcher.on_event = Mock()
+    dispatcher.states[first] = GoalStatus.STATUS_SUCCEEDED
+    client = Mock()
+    dispatcher.cancel_clients = {"follow_path": client}
+    read = Mock(side_effect=OSError("temporary ledger read failure"))
+    monkeypatch.setattr("owned_stop_dispatcher.reserved_motion", read)
+    dispatcher._terminal(gid, "ABORTED", "controller stop unconfirmed")
+    assert (tree.parent / "closed").is_file()
+    assert dispatcher.inspect(gid)[:2] == (NavigationObservation.UNKNOWN, False)
+
+    item = GoalStatus()
+    item.goal_info.goal_id.uuid = list(bytes.fromhex(late))
+    item.status = GoalStatus.STATUS_EXECUTING
+    dispatcher._status("follow_path", GoalStatusArray(status_list=[item]))
+    dispatcher._cancel_children()
+    client.call_async.assert_not_called()
+    assert dispatcher.has_pending()
+    dispatcher.log.error.assert_called_once()
+    monkeypatch.setattr("owned_stop_dispatcher.reserved_motion", reserved_motion)
+    dispatcher._cancel_children()
+    client.call_async.assert_called_once()
+    assert bytes(client.call_async.call_args.args[0].goal_info.goal_id.uuid).hex() == late
+    assert dispatcher.has_pending()
+    assert gid not in dispatcher.pending_seals
+    dispatcher.on_event.assert_called_once()
+
+
+@pytest.mark.parametrize("missing", ["motion", "observer"])
+def test_lookup_writer_loss_requires_new_stationary_window(dispatcher, monkeypatch, missing):
+    from stop_evidence import StopEvidence
+
+    gid = "a" * 32
+    dispatcher.records[gid] = SimpleNamespace(state="DONE", terminal="ABORTED", detail="timeout")
+    proof = StopEvidence({"child"})
+    proof.status({"child": 5})
+    dispatcher.proofs[gid] = proof
+    for i in range(61):
+        stamp = 1_000_000_000 + i * 36_000_000
+        proof.position(stamp, (0., 0., 0.), i * .036, stamp)
+    dispatcher.node.get_clock().now().nanoseconds = stamp
+    monkeypatch.setattr("owned_stop_dispatcher.time.monotonic", lambda: 2.16)
+    assert dispatcher.inspect(gid)[:2] == (NavigationObservation.NO_ACTIVE_GOAL, True)
+    source = (dispatcher.motion_status[0].get_publisher_count if missing == "motion"
+              else dispatcher.node.get_publishers_info_by_topic)
+    previous = source.return_value
+    source.return_value = 0 if missing == "motion" else []
+    assert dispatcher.inspect(gid)[:2] == (NavigationObservation.UNKNOWN, False)
+    source.return_value = previous
+    assert dispatcher.inspect(gid)[:2] == (NavigationObservation.UNKNOWN, False)
+    assert dispatcher.has_pending()
+    for i in range(1, 62):
+        stamp = 3_160_000_000 + i * 36_000_000
+        proof.position(stamp, (0., 0., 0.), 2.16 + i * .036, stamp)
+    dispatcher.node.get_clock().now().nanoseconds = stamp
+    monkeypatch.setattr("owned_stop_dispatcher.time.monotonic", lambda: 2.16 + 61 * .036)
+    assert dispatcher.inspect(gid)[:2] == (NavigationObservation.NO_ACTIVE_GOAL, True)

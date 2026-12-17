@@ -105,9 +105,11 @@ class OwnedStopDispatcher(Nav2Dispatcher):
                     return
                 children = reserved_motion(directory)
         except OSError as error:
-            self.pending_seals.discard(gid)
-            # Still cancel the known parent; an unverifiable ledger cannot release the hold.
-            self.log.error(f"Could not seal SIM FollowPath goals for {gid}: {error}")
+            # Retry on the existing timer so a transient read failure cannot
+            # strand a late child. No child can be targeted until the seal succeeds.
+            if gid not in self.pending_seals:
+                self.log.error(f"Could not seal SIM FollowPath goals for {gid}: {error}")
+            self.pending_seals.add(gid)
             return
         self.pending_seals.discard(gid)
         self.proofs[gid] = StopEvidence(children)
@@ -193,6 +195,10 @@ class OwnedStopDispatcher(Nav2Dispatcher):
         if gid in self.consumed:
             return True
         proof = self.proofs.get(gid)
-        return bool(proof and self.records[gid].terminal in UNCONFIRMED_STOP and
-                    self._motion_status_ready() and self._world_observer_ready() and
-                    proof.confirmed(self.node.get_clock().now().nanoseconds, time.monotonic()))
+        if not proof or self.records[gid].terminal not in UNCONFIRMED_STOP:
+            return False
+        if not self._motion_status_ready() or not self._world_observer_ready():
+            # A lookup can observe a writer gap between odometry callbacks.
+            proof.reset_window()
+            return False
+        return proof.confirmed(self.node.get_clock().now().nanoseconds, time.monotonic())
