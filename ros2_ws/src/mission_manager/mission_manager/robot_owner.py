@@ -22,6 +22,11 @@ class LogisticsOwner:
         with self._lock:
             return self._owns_claim()
 
+    def can_advance(self):
+        """Holding a reservation alone never authorizes the next step."""
+        with self._lock:
+            return self._commands.logistics_ready(self._token)
+
     def _owns_claim(self):
         claim = self._commands.logistics_claim()
         return claim is not None and claim['token'] == self._token
@@ -38,6 +43,8 @@ class LogisticsOwner:
                 self._token = token
             elif not self._owns_claim():
                 return {'outcome': 'rejected', 'reason': 'owner_busy'}
+            if not self._commands.logistics_ready(self._token):
+                return {'outcome': 'rejected', 'reason': 'not_ready'}
             result = authorize()
             if fresh and result.get('outcome') == 'rejected':
                 self._release()
@@ -52,4 +59,4 @@ class LogisticsOwner:
     def complete(self):
         """Call only after the manager confirms the final HOME completion."""
         with self._lock:
-            return self._release()
+            return self._commands.logistics_ready(self._token) and self._release()

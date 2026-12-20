@@ -62,6 +62,8 @@ python3 -m mission_manager.navigation_mock --database "$DB" --confirm-idle A04
 python3 -m mission_manager.navigation_mock --database "$DB" --scenario hold
 ```
 
+복구 명령은 기존 전용 DB만 연다. `--confirm-idle`은 지정한 ID가 이미 보류 상태인 경우에만 적용한다. 중단된 시험에서 진행 상태가 그대로 남았다면 원래 MOCK 서버를 같은 DB로 다시 열어 해당 명령의 `REVIEW`를 먼저 확인한다. 잘못된 ID나 다른 지도 설정으로 미완료 명령을 종결할 수 없다.
+
 취소·실패 결과는 유지한다. `REVIEW`는 `CLOSED_UNCONFIRMED`로 종결하며 도착으로 집계하지 않는다. 이 명령은 로컬 시험 전용이다. 웹에서 해제할 수 없다. 새 요청에는 새 ID를 쓴다. 실험을 처음부터 반복하려면 새 임시 DB를 사용한다.
 
 | `--scenario` | 검증할 동작 |

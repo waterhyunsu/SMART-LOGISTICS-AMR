@@ -121,6 +121,9 @@ class NavigationCommands:
         self._lock = Lock()
         self._forwarded = None
         self._pending_review = None
+        # A durable claim blocks other work. Only this live session may also
+        # advance it. A restart or a single bad observation revokes that grant.
+        self._logistics_revision = None
         self._sample = sample
         self._dispatch = dispatch
         self._request_cancel = request_cancel
@@ -143,9 +146,11 @@ class NavigationCommands:
                 # A typo or an empty file must not create a second command ledger.
                 self._db.execute('SELECT command_id FROM navigation_commands LIMIT 0')
                 self._db.execute('SELECT mission_id FROM logistics_claim LIMIT 0')
-                # Offline retirement must refuse occupied ledgers before restart recovery.
-                if self._slot() or self._logistics():
-                    raise NavigationError(409, 'owner_busy')
+                # Inspection and targeted reconciliation are not server restarts.
+                # In particular a logistics query must not rewrite a navigation row.
+                claim = self.logistics_claim()
+                self._interrupted = claim['token'] if claim else None
+                return
             with self._db:
                 self._db.execute(_SCHEMA)
                 self._db.execute("""
@@ -200,10 +205,30 @@ class NavigationCommands:
                 return reason
             with self._db:
                 self._db.execute('INSERT INTO logistics_claim VALUES (1, ?, ?)', (mission_id, token))
+            self._logistics_revision = inputs.map_revision
             return None
+
+    def logistics_ready(self, token):
+        """Refresh the live grant without treating our own claim as a conflict."""
+        with self._lock:
+            if not token or self._logistics_revision is None:
+                return False
+            try:
+                claim = self._logistics()
+                if not claim or claim['token'] != token:
+                    return False
+                self._observe()
+            except (NavigationError, sqlite3.Error):
+                self._logistics_revision = None
+            return self._logistics_revision is not None
 
     def release_logistics(self, token):
         with self._lock, self._db:
+            claim = self._logistics()
+            if not claim or claim['token'] != token:
+                return False
+            # Even a failed DELETE or COMMIT must not allow an automatic retry.
+            self._logistics_revision = None
             return self._db.execute('DELETE FROM logistics_claim WHERE token=?', (token,)).rowcount == 1
 
     def confirm_logistics_idle(self, token):
@@ -244,10 +269,16 @@ class NavigationCommands:
             if not _finite(now):
                 raise ValueError('invalid observation time')
         except Exception:
+            self._logistics_revision = None
             if row and row['state'] in (*_CANCELABLE, 'CANCELING'):
                 self._change(row, 'REVIEW')
             raise NavigationError(503, 'result_unknown') from None
         if logistics is not None:
+            # Check raw evidence first. The paired MOCK keeps the no-load
+            # controller idle throughout a logistics run.
+            if (row or inputs.logistics_busy is not False or not inputs.ready(now)
+                    or inputs.map_revision != self._logistics_revision):
+                self._logistics_revision = None
             inputs = replace(inputs, logistics_busy=True)
         if row and row['state'] not in (*_NEED_APPROVAL, 'REVIEW'):
             if (not inputs.ready(now, moving=True) or inputs.logistics_busy
@@ -420,9 +451,14 @@ class NavigationCommands:
         """Trusted operator action after reconciling D. Never available over HTTP."""
         validate_command_id(command_id)
         with self._lock:
-            inputs, row, now = self._observe()
+            # Only release a hold already recorded for this exact command.
+            # The offline fixture's synthetic map must not create that hold.
+            row = self._slot()
             if (not row or row['command_id'] != command_id
-                    or not self._idle(inputs, now, approved, no_active_goal, no_pending_dispatch)):
+                    or row['state'] not in (*_NEED_APPROVAL, 'REVIEW')):
+                return False
+            inputs, row, now = self._observe()
+            if not self._idle(inputs, now, approved, no_active_goal, no_pending_dispatch):
                 return False
             if row['state'] == 'REVIEW':
                 self._change(row, 'CLOSED_UNCONFIRMED')
@@ -439,9 +475,10 @@ class NavigationCommands:
         """Retire only an absent ID after D and E have both been reconciled."""
         validate_command_id(command_id)
         with self._lock:
-            inputs, slot, now = self._observe()
-            if (slot or reconciled is not True
-                    or not self._idle(inputs, now, approved, no_active_goal, no_pending_dispatch)):
+            if self._slot() or self._logistics() or reconciled is not True:
+                return False
+            inputs, _, now = self._observe()
+            if not self._idle(inputs, now, approved, no_active_goal, no_pending_dispatch):
                 return False
             with self._db:
                 return self._db.execute("""

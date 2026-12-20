@@ -135,3 +135,39 @@ def test_d_rechecks_ownership_before_send(isolated_mock, tmp_path, monkeypatch):
                 assert app[COUNTS]['sends'] == 0
 
     asyncio.run(trial())
+
+
+def test_logistics_latches_stale_pose(isolated_mock, tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    from experiments.classroom_prep.dispatch import synthetic_motion
+    from experiments.classroom_prep.dispatch.unified_mock import COUNTS, unified_app
+
+    async def trial():
+        with unified_app(tmp_path / 'ledger.sqlite') as app:
+            async with TestClient(TestServer(app, host='127.0.0.1')) as http:
+                ready = await until(http, CONTEXT, lambda c: c['ready'])
+                mission = {'mission_id': (await read(http, '/v1/state'))['mission_id']}
+                await post(http, '/v1/jobs', dict(mission, job_id='bag',
+                                                  pickup='PICKUP_1', dropoff='DROP_1'))
+                assert (await post(http, '/v1/run', mission))['outcome'] == 'accepted'
+                await until(http, '/v1/state', lambda s: s['current_goal'])
+
+                # Age only the synthetic pose. Keep A's clock and D's executor running.
+                clock = synthetic_motion.monotonic
+                with monkeypatch.context() as fault:
+                    fault.setattr(synthetic_motion, 'monotonic', lambda: clock() - 2)
+                    await until(http, CONTEXT, lambda c: c['current_pose'] is None)
+                    held = await until(http, '/v1/state', lambda s: s['recovery_required'])
+                    assert not held['ready'] and not held['run_authorized']
+
+                recovered = await until(http, CONTEXT, lambda c: c['current_pose'] is not None)
+                assert recovered['blocked_reason'] == 'owner_busy'
+                assert (await post(http, '/v1/run', mission))['outcome'] == 'rejected'
+                cmd = dict(command_id='s1', waypoint_id='S1', map_revision=ready['map_revision'])
+                assert (await post(http, NAV, cmd, 409))['reason'] == 'owner_busy'
+                after = await read(http, '/v1/state')
+                assert after['recovery_required'] and not after['ready'] and not after['run_authorized']
+                assert after['robot'] == held['robot']
+                assert app[COUNTS]['sends'] == 0
+
+    asyncio.run(trial())

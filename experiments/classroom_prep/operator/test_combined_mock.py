@@ -29,7 +29,15 @@ class Combined(unittest.IsolatedAsyncioTestCase):
     async def open(self):
         from aiohttp.test_utils import TestClient, TestServer
         from combined_mock import create_app
-        app = create_app(self.database, 'hold', interval=.02, speed_scale=30)
+        from mission_manager import navigation_mock
+        classroom = navigation_mock._Classroom
+
+        def fixture(*args, **kwargs):
+            self.room = classroom(*args, **kwargs)
+            return self.room
+
+        with patch.object(navigation_mock, '_Classroom', fixture):
+            app = create_app(self.database, 'hold', interval=.02, speed_scale=30)
         self.client = await self.enterAsyncContext(TestClient(TestServer(app, host='127.0.0.1')))
         self.mid = {'mission_id': (await self.get('/v1/state'))['mission_id']}
         self.order = dict(self.mid, job_id='bag', pickup='PICKUP_1', dropoff='DROP_1')
@@ -109,6 +117,12 @@ class Combined(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         await self.open()
         self.assertNotEqual(previous, self.mid)
+        state = await self.get('/v1/state')
+        self.assertTrue(state['recovery_required'])
+        self.assertEqual(state['mission_status'], 'recovery_required')
+        self.assertFalse(state['run_authorized'] or state['ready'])
+        self.assertIsNone(state.get('robot'))  # No observed HOME on restart.
+        self.assertFalse(state['bag_slots']['dispatch_ready'])
         self.assertEqual(await self.post(NAV, self.command, 409), CONFLICT)
         await self.post('/v1/jobs', self.order)
         self.assertEqual(await self.post(RUN, self.mid), BUSY)
@@ -126,3 +140,53 @@ class Combined(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(run.result(), BUSY)
                 self.assertEqual(res.status, 200)
                 self.assertEqual((await res.json())['state'], 'ACCEPTED')
+
+    async def test_loss_between_ticks_prevents_next_step_even_after_signal_returns(self):
+        await self.post('/v1/jobs', self.order)
+        self.assertEqual((await self.post(RUN, self.mid))['outcome'], 'accepted')
+        self.room.failed = True
+        self.assertFalse((await self.get(CONTEXT))['ready'])
+        self.room.failed = False
+        await asyncio.sleep(.12)
+        state = await self.get('/v1/state')
+        self.assertTrue(state['recovery_required'])
+        self.assertFalse(state['ready'] or state['run_authorized'])
+        self.assertEqual((await self.post(RUN, self.mid))['outcome'], 'rejected')
+        self.assertEqual(await self.post(NAV, self.command, 409), CONFLICT)
+        self.assertEqual((await self.get('/v1/state'))['robot'], state['robot'])
+
+    async def test_new_handoff_cannot_complete_during_readiness_loss(self):
+        await self.post('/v1/jobs', self.order)
+        await self.post(RUN, self.mid)
+        await self.wait('/v1/state', lambda s: s['bag_slots']['handoff_ready'])
+        self.room.failed = True
+        event = dict(self.mid, step_id='bag-PICKUP', event_id='after-loss')
+        response = await self.post('/v1/handoffs', event, 409)
+        self.assertEqual(response, {'error': 'recovery_pending'})
+        self.room.failed = False
+        state = await self.get('/v1/state')
+        self.assertTrue(state['recovery_required'])
+        self.assertFalse(state['bag_slots']['handoff_ready'])
+        self.assertFalse(state['waiting_confirmation'])
+        self.assertEqual(state['current_goal']['step_id'], 'bag-PICKUP')
+        self.assertEqual(await self.post(NAV, self.command, 409), CONFLICT)
+
+    async def test_failed_home_release_keeps_receipt_and_recovery_lock(self):
+        import sqlite3
+        from contextlib import closing
+
+        await self.post('/v1/jobs', dict(self.order, dropoff='HOME'))
+        await self.post(RUN, self.mid)
+        await self.wait('/v1/state', lambda s: s['bag_slots']['handoff_ready'])
+        await self.post('/v1/handoffs', dict(self.mid, step_id='bag-PICKUP', event_id='p'))
+        await self.wait('/v1/state', lambda s: s['bag_slots']['handoff_ready'])
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute('''CREATE TRIGGER deny BEFORE DELETE ON logistics_claim
+                          BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END''')
+        event = dict(self.mid, step_id='bag-DROPOFF', event_id='d')
+        await self.post('/v1/handoffs', event, 503)
+        state = await self.get('/v1/state')
+        self.assertTrue(state['recovery_required'])
+        self.assertFalse(state['ready'] or state['run_authorized'])
+        self.assertEqual(await self.post('/v1/handoffs', event), {'outcome': 'accepted'})
+        self.assertEqual(await self.post(NAV, self.command, 409), CONFLICT)

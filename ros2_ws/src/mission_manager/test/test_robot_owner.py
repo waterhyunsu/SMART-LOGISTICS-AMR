@@ -145,8 +145,10 @@ def test_offline_cli_only_retires_matching_interrupted_claim(tmp_path, capsys):
         assert LogisticsOwner(service, 'M').run(lambda: ACCEPTED) == ACCEPTED
         claim = service.logistics_claim()
         assert not service.confirm_logistics_idle(claim['token'])
-        with pytest.raises(BlockingIOError):
+        with pytest.raises(SystemExit) as locked:
             mock_cli(args + ['--confirm-logistics-idle', claim['token']])
+        assert locked.value.code == 2 and 'locked' in capsys.readouterr().err
+        assert service.logistics_claim() == claim
     mock_cli(args + ['--logistics-status'])
     assert literal_eval(capsys.readouterr().out) == claim
     with pytest.raises(SystemExit) as err:
@@ -179,6 +181,9 @@ def test_release_error_leaves_claim_in_place(tmp_path):
         with pytest.raises(sqlite3.Error):
             owner.complete()
         assert owner.held()
+        with closing(sqlite3.connect(path)) as db:
+            db.execute('DROP TRIGGER deny')
+        assert not owner.complete()  # storage recovery cannot auto-release a failed attempt
         with pytest.raises(NavigationError, match='owner_busy'):
             submit(service)
 
@@ -229,3 +234,89 @@ def test_retirement_never_initializes_a_ledger(tmp_path, kind):
         mock_cli(['--database', str(path), '--retire-missing', 'lost', '--reconciled'])
     assert error.value.code == 2
     assert (path.read_bytes() if path.exists() else None) == before
+
+
+@pytest.mark.parametrize('change', [
+    dict(hardware=False), dict(approved=False), dict(navigation=False), dict(stopped=False),
+    dict(logistics_busy=True), dict(stamp=4), dict(map_revision='replaced'), dict(pose=None),
+])
+def test_loss_observed_by_navigation_locks_existing_logistics_claim(tmp_path, change):
+    from dataclasses import replace
+
+    with closing(ledger(tmp_path / 'db', [])) as service:
+        owner = LogisticsOwner(service, 'M')
+        assert owner.run(lambda: ACCEPTED) == ACCEPTED
+        trusted = service._sample
+        service._sample = lambda: replace(trusted(), **change)
+        service.context()
+        service._sample = trusted
+        assert owner.run(lambda: pytest.fail('resumed after evidence loss'))['outcome'] == 'rejected'
+        assert owner.held() and not owner.complete()
+        assert service.context()['blocked_reason'] == 'owner_busy'
+
+
+def test_recheck_after_claim_commit_before_approval(tmp_path):
+    with closing(ledger(tmp_path / 'db', [])) as service:
+        trusted = service._sample()
+        responses = iter([trusted, Conditions()])
+        service._sample = lambda: next(responses, trusted)
+        owner = LogisticsOwner(service, 'M')
+        result = owner.run(lambda: pytest.fail('authorized after evidence loss'))
+        assert result['outcome'] == 'rejected'
+        assert owner.held() and not owner.complete()
+
+
+def test_unreadable_sample_still_requires_review_when_reader_recovers(tmp_path):
+    with closing(ledger(tmp_path / 'db', [])) as service:
+        owner = LogisticsOwner(service, 'M')
+        assert owner.run(lambda: ACCEPTED) == ACCEPTED
+        trusted = service._sample
+        service._sample = lambda: 1 / 0
+        with pytest.raises(NavigationError, match='result_unknown'):
+            service.context()
+        service._sample = trusted
+        assert not owner.complete()
+        assert owner.held()
+
+
+@pytest.mark.parametrize('flags', [
+    ['--logistics-status'], ['--confirm-logistics-idle', 'stale'], ['--confirm-idle', 'A'],
+])
+@pytest.mark.parametrize('kind', ['missing', 'empty', 'unrelated'])
+def test_offline_commands_only_open_existing_mock_ledger(tmp_path, flags, kind):
+    path = tmp_path / 'db'
+    if kind == 'empty':
+        path.touch()
+    elif kind == 'unrelated':
+        with closing(sqlite3.connect(path)) as db:
+            db.execute('CREATE TABLE jobs(id INTEGER)')
+    before = path.read_bytes() if path.exists() else None
+    with pytest.raises(SystemExit) as error:
+        mock_cli(['--database', str(path), *flags])
+    assert error.value.code == 2
+    assert (path.read_bytes() if path.exists() else None) == before
+
+
+def test_logistics_status_does_not_run_navigation_restart_recovery(tmp_path, capsys):
+    path = tmp_path / 'db'
+    with closing(ledger(path, [])) as service:
+        submit(service)
+    before = path.read_bytes()
+    mock_cli(['--database', str(path), '--logistics-status'])
+    assert capsys.readouterr().out.strip() == 'None'
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('key', ['other', 'A'])
+def test_idle_confirmation_cannot_reclassify_active_command_using_another_map(tmp_path, key):
+    from dataclasses import replace
+
+    path = tmp_path / 'db'
+    with closing(ledger(path, [])) as service:
+        sample = replace(service._sample(), map_revision='unified-map')
+        service._sample = lambda: sample
+        service.submit('A', 'S1', 'unified-map')
+    before = path.read_bytes()
+    with pytest.raises(SystemExit):
+        mock_cli(['--database', str(path), '--confirm-idle', key])
+    assert path.read_bytes() == before

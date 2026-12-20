@@ -128,36 +128,36 @@ def main(args=None):
     settings = parser.parse_args(args)
     if settings.reconciled != (settings.retire_missing is not None):
         parser.error('--retire-missing and --reconciled must be used together')
-    if settings.retire_missing is not None:
+    if (settings.retire_missing is not None or settings.logistics_status
+            or settings.confirm_logistics_idle is not None or settings.confirm_idle is not None):
+        # Never initialize a missing ledger, run startup recovery on a status
+        # query, or close a different owner as a side effect of a failed check.
         try:
-            key = validate_command_id(settings.retire_missing)
-            # Exclusive lock and a stopped in-process MOCK rule out active or delayed sends.
             with closing(_Classroom(settings.database, 'hold', 1.0, existing_only=True).commands) as a:
-                if not a.retire(key, reconciled=settings.reconciled, approved=True,
-                                no_active_goal=True, no_pending_dispatch=True):
-                    parser.error('command already recorded or MOCK robot reserved')
+                if settings.logistics_status:
+                    print(a.logistics_claim())
+                elif settings.confirm_logistics_idle is not None:
+                    if not a.confirm_logistics_idle(settings.confirm_logistics_idle):
+                        parser.error('no matching interrupted MOCK logistics reservation')
+                    print('Interrupted MOCK logistics reservation closed without confirming arrival')
+                elif settings.confirm_idle is not None:
+                    key = validate_command_id(settings.confirm_idle)
+                    if not a.confirm_idle(key, approved=True, no_active_goal=True,
+                                          no_pending_dispatch=True):
+                        parser.error('no matching held MOCK command')
+                    print(a.get(key))
+                else:
+                    key = validate_command_id(settings.retire_missing)
+                    if not a.retire(key, reconciled=True, approved=True,
+                                    no_active_goal=True, no_pending_dispatch=True):
+                        parser.error('command already recorded or MOCK robot reserved')
+                    print(f'{key}: retired_command')
         except NavigationError as exc:
             parser.error(exc.reason)
+        except BlockingIOError:
+            parser.error('the MOCK ledger is locked, stop its server first')
         except (OSError, sqlite3.Error, ValueError):
             parser.error('stop the MOCK server and specify its existing navigation database')
-        print(f'{key}: retired_command')
-        return
-    if settings.logistics_status or settings.confirm_logistics_idle is not None:
-        with closing(_Classroom(settings.database, 'hold', 1.0).commands) as commands:
-            if settings.logistics_status:
-                print(commands.logistics_claim())
-            elif not commands.confirm_logistics_idle(settings.confirm_logistics_idle):
-                parser.error('no matching interrupted MOCK logistics reservation')
-            else:
-                print('Interrupted MOCK logistics reservation closed without confirming arrival')
-        return
-    if settings.confirm_idle is not None:
-        # Exclusive file lock, no live task, no other dispatch source in this mock.
-        with closing(_Classroom(settings.database, 'hold', 1.0).commands) as commands:
-            if not commands.confirm_idle(settings.confirm_idle, approved=True,
-                                         no_active_goal=True, no_pending_dispatch=True):
-                parser.error('no matching held MOCK command')
-            print(commands.get(settings.confirm_idle))
         return
     web.run_app(create_app(settings.database, settings.scenario),
                 host='127.0.0.1', port=settings.port)
