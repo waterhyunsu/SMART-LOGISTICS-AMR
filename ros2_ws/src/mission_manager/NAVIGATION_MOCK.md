@@ -87,7 +87,7 @@ python3 -m mission_manager.navigation_mock --database "$DB" --retire-missing A05
 python3 -m mission_manager.navigation_mock --database "$DB" --scenario hold
 ```
 
-터미널 2에서 `curl -i "$BASE/commands/A05"`로 확인한다. 종결된 ID의 조회·이동·취소는 모두 HTTP 409와 `retired_command`를 반환한다. 뒤늦은 요청도 실행되지 않는다. E는 결과를 표시하고 사용자가 새로 요청할 때만 새 ID를 만든다. 이 절차는 로컬 MOCK 전용이다.
+터미널 2에서 `curl -i "$BASE/commands/A05"`로 확인한다. 종결된 ID의 조회·이동·취소는 모두 HTTP 409와 `retired_command`를 반환한다. 뒤늦은 요청도 실행되지 않는다. 여기까지는 로컬 MOCK에서 A의 HTTP 응답을 확인한다. E 화면 연동 시 종결 결과가 표시되고 사용자가 새로 요청할 때만 새 ID가 생성되는지 별도로 확인한다.
 
 ## 회귀 검사
 

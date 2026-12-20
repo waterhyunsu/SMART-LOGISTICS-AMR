@@ -143,6 +143,9 @@ class NavigationCommands:
                 # A typo or an empty file must not create a second command ledger.
                 self._db.execute('SELECT command_id FROM navigation_commands LIMIT 0')
                 self._db.execute('SELECT mission_id FROM logistics_claim LIMIT 0')
+                # Offline retirement must refuse occupied ledgers before restart recovery.
+                if self._slot() or self._logistics():
+                    raise NavigationError(409, 'owner_busy')
             with self._db:
                 self._db.execute(_SCHEMA)
                 self._db.execute("""

@@ -89,7 +89,7 @@ web_control/.venv/bin/python -m mission_manager.navigation_mock --database "$A_D
 web_control/.venv/bin/python experiments/classroom_prep/operator/combined_mock.py --database "$A_DB" --scenario hold
 ```
 
-터미널 3에서 같은 ID를 다시 조회하면 HTTP 409와 `retired_command`가 나와야 한다. E는 이 결과를 표시하고 이전 요청을 자동으로 재전송하지 않는다.
+터미널 3에서 같은 ID를 다시 조회하면 HTTP 409와 `retired_command`가 나와야 한다. 여기까지는 A의 HTTP 응답을 확인한다. E 화면 연동 시 종결 결과가 표시되고 이전 요청이 자동으로 재전송되지 않는지 별도로 확인한다.
 
 ## 4. 자동 검증
 

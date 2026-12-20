@@ -197,9 +197,12 @@ def test_missing_id_retirement_requires_reconciliation_and_idle_ledger(tmp_path,
             submit(a, 'other')
         elif guard == 'logistics':
             assert a.claim_logistics('mission', 'token') is None
+    # Check the original ledger before a real restart can recover the pending command.
+    before = path.read_bytes()
     with pytest.raises(SystemExit) as error:
         mock_cli(args if guard == 'unconfirmed' else args + ['--reconciled'])
     assert error.value.code == 2
+    assert path.read_bytes() == before
     with closing(ledger(path, [])) as a:
         if guard == 'known':
             assert a.get('lost')['goal_uuid'] == sent['goal_uuid']

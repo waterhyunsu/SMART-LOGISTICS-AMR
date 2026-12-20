@@ -136,8 +136,8 @@ def main(args=None):
                 if not a.retire(key, reconciled=settings.reconciled, approved=True,
                                 no_active_goal=True, no_pending_dispatch=True):
                     parser.error('command already recorded or MOCK robot reserved')
-        except NavigationError:
-            parser.error('invalid command ID')
+        except NavigationError as exc:
+            parser.error(exc.reason)
         except (OSError, sqlite3.Error, ValueError):
             parser.error('stop the MOCK server and specify its existing navigation database')
         print(f'{key}: retired_command')
