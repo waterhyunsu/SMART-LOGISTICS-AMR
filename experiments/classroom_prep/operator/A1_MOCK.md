@@ -78,6 +78,19 @@ web_control/.venv/bin/python -m mission_manager.navigation_mock --database "$A_D
 
 무적재 잠금 정리는 [기존 명령별 확인 절차](../../../ros2_ws/src/mission_manager/NAVIGATION_MOCK.md)를 따른다. 브라우저에서 강제로 해제할 수 없다.
 
+### A-5·6 미접수 확인 연습
+
+터미널 3에서 `curl -i "$A/v1/navigation/commands/A05"`로 **사용한 적 없는** ID의 404를 확인한다. 수신한 영수증이 있는 ID라면 잠금을 유지하고 서버와 장부를 대조한다. 이 경우 아래 절차를 진행하지 않는다.
+
+[미접수 확인 절차](../../../ros2_ws/src/mission_manager/NAVIGATION_MOCK.md#404가-계속되는-명령-id-확인)에 따라 A·D·E가 미접수와 대기 중인 전송이 없음을 확인하고, 점유가 없는 상태에서 두 서버를 종료한다. 터미널 1에서 기존 A 장부 경로 `$A_DB`를 유지한다. 새 임시 DB를 만들지 않는다.
+
+```bash
+web_control/.venv/bin/python -m mission_manager.navigation_mock --database "$A_DB" --retire-missing A05 --reconciled
+web_control/.venv/bin/python experiments/classroom_prep/operator/combined_mock.py --database "$A_DB" --scenario hold
+```
+
+터미널 3에서 같은 ID를 다시 조회하면 HTTP 409와 `retired_command`가 나와야 한다. E는 이 결과를 표시하고 이전 요청을 자동으로 재전송하지 않는다.
+
 ## 4. 자동 검증
 
 저장소 루트에서 실행한다. 테스트가 별도 포트와 임시 DB를 사용한다.

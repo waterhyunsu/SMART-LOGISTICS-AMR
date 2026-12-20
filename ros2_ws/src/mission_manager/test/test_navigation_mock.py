@@ -152,3 +152,37 @@ def test_background_write_failure_requires_review_and_clean_shutdown(tmp_path, f
             await wait_for(client, 'lost', 'REVIEW')
 
     asyncio.run(run())
+
+
+def test_missing_id_offline_retirement_blocks_late_http_requests(tmp_path):
+    from mission_manager.navigation_mock import create_app, main
+
+    db = tmp_path / 'demo.db'
+    args = ['--database', str(db), '--retire-missing', 'lost', '--reconciled']
+    path = COMMANDS + '/lost'
+
+    async def before():
+        async with TestClient(TestServer(create_app(db), host='127.0.0.1')) as client:
+            async with client.get(path) as response:
+                assert response.status == 404
+            async with client.post(path + '/retire') as response:
+                assert response.status == 404
+            with pytest.raises(SystemExit) as error:
+                main(args)
+            assert error.value.code == 2
+            async with client.get(path) as response:
+                assert response.status == 404
+
+    async def after():
+        async with TestClient(TestServer(create_app(db), host='127.0.0.1')) as client:
+            late = dict(command_id='lost', waypoint_id='S1', map_revision='classroom-example-01')
+            for method, url, payload in [('GET', path, None), ('POST', path + '/cancel', None),
+                                         ('POST', COMMANDS, late)]:
+                async with client.request(method, url, json=payload) as response:
+                    assert response.status == 409
+                    assert await response.json() == {'error': 'conflict', 'reason': 'retired_command'}
+            await start(client, 'new', 'S1')
+
+    asyncio.run(before())
+    main(args)
+    asyncio.run(after())

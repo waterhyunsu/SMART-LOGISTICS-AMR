@@ -3,11 +3,14 @@ import argparse
 import asyncio
 from contextlib import closing, suppress
 import logging
+import sqlite3
 from time import monotonic
 
 from aiohttp import web
 
-from mission_manager.navigation_commands import Conditions, NavigationCommands
+from mission_manager.navigation_commands import (
+    Conditions, NavigationCommands, NavigationError, validate_command_id,
+)
 from mission_manager.navigation_http import make_app
 
 
@@ -16,25 +19,28 @@ _POSES = {'S1': (3.5, 1.0, 0.0), 'HOME': (2.2, 2.35, 0.0)}
 
 
 class _Classroom:
-    def __init__(self, path, scenario, interval):
+    def __init__(self, path, scenario, interval, *, existing_only=False):
         self.closing = False
         self.failed = False
         self.scenario = scenario
         self.interval = interval
         self.pose = _POSES['HOME']
+        self.stopped = True
         self.task = None
         self.cancel = None
         self.commands = NavigationCommands(
-            path, sample=self.sample, dispatch=self.start, request_cancel=self.request_cancel)
+            path, sample=self.sample, dispatch=self.start, request_cancel=self.request_cancel,
+            existing_only=existing_only)
 
     def sample(self):
         if self.closing or self.failed or self.scenario == 'not-ready':
             return Conditions()
         return Conditions(pose=self.pose, stamp=monotonic(), hardware=True, navigation=True,
-                          approved=True, stopped=self.task is None or self.task.done(),
+                          approved=True, stopped=self.stopped,
                           logistics_busy=self.scenario == 'busy')
 
     def start(self, ticket):
+        self.stopped = False
         self.cancel = asyncio.Event()
         self.task = asyncio.create_task(self.run(ticket, self.cancel))
 
@@ -64,6 +70,8 @@ class _Classroom:
                 await asyncio.wait_for(cancel.wait(), self.interval)
             if cancel.is_set():
                 await asyncio.sleep(self.interval)
+                # The simulated stop precedes its report, while the task is still running.
+                self.stopped = True
                 self.commands.report(ticket, seq, 'CANCELED', stopped=True,
                                      no_active_goal=True, no_pending_dispatch=True)
                 return
@@ -71,6 +79,7 @@ class _Classroom:
                 return
             if event == 'SUCCEEDED':
                 self.pose = _POSES[ticket.waypoint_id]
+                self.stopped = True
 
     async def shutdown(self, app):
         # run_app drains request-created tasks before on_cleanup. Interrupt now
@@ -112,7 +121,27 @@ def main(args=None):
                          help='offline MOCK only: show a held logistics claim')
     options.add_argument('--confirm-logistics-idle', metavar='TOKEN',
                          help='offline MOCK only: retire an interrupted logistics reservation')
+    options.add_argument('--retire-missing', metavar='COMMAND_ID',
+                         help='offline MOCK only: block a reconciled, never received ID')
+    parser.add_argument('--reconciled', action='store_true',
+                        help='confirm E has no unsent request and the original MOCK is stopped')
     settings = parser.parse_args(args)
+    if settings.reconciled != (settings.retire_missing is not None):
+        parser.error('--retire-missing and --reconciled must be used together')
+    if settings.retire_missing is not None:
+        try:
+            key = validate_command_id(settings.retire_missing)
+            # Exclusive lock and a stopped in-process MOCK rule out active or delayed sends.
+            with closing(_Classroom(settings.database, 'hold', 1.0, existing_only=True).commands) as a:
+                if not a.retire(key, reconciled=settings.reconciled, approved=True,
+                                no_active_goal=True, no_pending_dispatch=True):
+                    parser.error('command already recorded or MOCK robot reserved')
+        except NavigationError:
+            parser.error('invalid command ID')
+        except (OSError, sqlite3.Error, ValueError):
+            parser.error('stop the MOCK server and specify its existing navigation database')
+        print(f'{key}: retired_command')
+        return
     if settings.logistics_status or settings.confirm_logistics_idle is not None:
         with closing(_Classroom(settings.database, 'hold', 1.0).commands) as commands:
             if settings.logistics_status:

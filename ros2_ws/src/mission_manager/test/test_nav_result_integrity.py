@@ -1,6 +1,7 @@
 """Contradictory D results and missing A observations must hold the MOCK slot."""
 from contextlib import closing
 from dataclasses import replace
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -77,3 +78,55 @@ def test_unrepresentable_pose_or_stamp_never_proves_readiness(rig, sample):
     context = rig.commands.context()
     assert context['current_pose'] is None
     assert context['blocked_reason'] == 'not_ready'
+
+
+@pytest.mark.parametrize('in_flight', [False, True])
+def test_failed_review_write_cannot_revive_queued_or_moving_goal(rig, in_flight):
+    a = rig.commands
+    if in_flight:
+        ticket = start(rig)
+    else:
+        a.submit('A', 'S1', READY.map_revision)
+        ticket, = rig.sent
+
+    a._db.execute("""CREATE TRIGGER deny_review BEFORE UPDATE ON navigation_commands
+                     WHEN NEW.state='REVIEW'
+                     BEGIN SELECT RAISE(ABORT, 'review unavailable'); END""")
+    rig.sample = replace(READY, map_revision='other-map')
+    with pytest.raises(sqlite3.Error, match='review unavailable'):
+        a.context()
+    rig.sample = READY
+    with pytest.raises(sqlite3.Error, match='review unavailable'):
+        a.get('A')
+    a._db.execute('DROP TRIGGER deny_review')
+
+    if in_flight:
+        assert not a.report(ticket, 2, 'SUCCEEDED', nav2_error_code=0)
+    else:
+        sent = []
+        a.dispatch_queued(ticket, lambda: sent.append(ticket))
+        assert not sent
+    assert a.get('A')['state'] == 'REVIEW'
+    assert a.context()['blocked_reason'] == 'review'
+    assert a.claim_logistics('mission', 'token') == 'owner_busy'
+    assert a.confirm_idle('A', approved=True, no_active_goal=True, no_pending_dispatch=True)
+    assert a.submit('B', 'HOME', READY.map_revision)['state'] == 'ACCEPTED'
+
+
+@pytest.mark.parametrize('event', ['CANCELED', 'ABORTED', 'REJECTED'])
+@pytest.mark.parametrize('stopped', [False, None])
+def test_stop_report_conflicting_with_observation_needs_review(rig, event, stopped):
+    a = rig.commands
+    if event == 'REJECTED':
+        a.submit('A', 'S1', READY.map_revision)
+        ticket, = rig.sent
+    else:
+        ticket = start(rig)
+        if event == 'CANCELED':
+            a.cancel('A')
+    rig.sample = replace(READY, stopped=stopped)
+    assert a.report(ticket, 2, event, **STOPPED)
+    rig.sample = READY
+    assert a.get('A')['state'] == 'REVIEW'
+    assert not a.report(ticket, 3, 'SUCCEEDED', nav2_error_code=0)
+    assert not a.context()['can_cancel']

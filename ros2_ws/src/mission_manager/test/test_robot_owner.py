@@ -181,3 +181,48 @@ def test_release_error_leaves_claim_in_place(tmp_path):
         assert owner.held()
         with pytest.raises(NavigationError, match='owner_busy'):
             submit(service)
+
+
+@pytest.mark.parametrize('guard', ['unconfirmed', 'known', 'pending', 'logistics'])
+def test_missing_id_retirement_requires_reconciliation_and_idle_ledger(tmp_path, guard):
+    path = tmp_path / 'db'
+    args = ['--database', str(path), '--retire-missing', 'lost']
+    tickets = []
+    with closing(ledger(path, tickets)) as a:
+        if guard == 'known':
+            sent = submit(a, 'lost')
+            a.report(tickets[0], 1, 'ACCEPTED')
+            a.report(tickets[0], 2, 'SUCCEEDED', nav2_error_code=0)
+        elif guard == 'pending':
+            submit(a, 'other')
+        elif guard == 'logistics':
+            assert a.claim_logistics('mission', 'token') is None
+    with pytest.raises(SystemExit) as error:
+        mock_cli(args if guard == 'unconfirmed' else args + ['--reconciled'])
+    assert error.value.code == 2
+    with closing(ledger(path, [])) as a:
+        if guard == 'known':
+            assert a.get('lost')['goal_uuid'] == sent['goal_uuid']
+            assert a.get('lost')['state'] == 'ARRIVED'
+        else:
+            with pytest.raises(NavigationError, match='unknown_command'):
+                a.get('lost')
+        if guard == 'pending':
+            assert a.get('other')['state'] == 'REVIEW'
+        if guard == 'logistics':
+            assert a.logistics_claim()['token'] == 'token'
+
+
+@pytest.mark.parametrize('kind', ['missing', 'empty', 'unrelated'])
+def test_retirement_never_initializes_a_ledger(tmp_path, kind):
+    path = tmp_path / 'db'
+    if kind == 'empty':
+        path.touch()
+    elif kind == 'unrelated':
+        with closing(sqlite3.connect(path)) as db:
+            db.execute('CREATE TABLE jobs(id INTEGER)')
+    before = path.read_bytes() if path.exists() else None
+    with pytest.raises(SystemExit) as error:
+        mock_cli(['--database', str(path), '--retire-missing', 'lost', '--reconciled'])
+    assert error.value.code == 2
+    assert (path.read_bytes() if path.exists() else None) == before
