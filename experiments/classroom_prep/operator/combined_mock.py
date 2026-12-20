@@ -33,6 +33,12 @@ def _fields(pairs):
 
 
 def create_app(database, scenario='arrive', *, interval=1.0, speed_scale=4.0):
+    return navigation_app(database, scenario, interval=interval,
+                          configure=logistics_routes(speed_scale))
+
+
+def logistics_routes(speed_scale=4.0):
+    """Install logistics endpoints on the selected A ledger, never a second owner."""
     waypoints = {w['id']: w for w in json.loads(WAYPOINTS.read_text(encoding='utf-8'))['waypoints']}
     # Only the guarded loop below may tick. Never start the independent E runner.
     mock = MockMissionManager(waypoints, speed_scale=speed_scale, auto_run=False, bag_sensors=True)
@@ -118,7 +124,7 @@ def create_app(database, scenario='arrive', *, interval=1.0, speed_scale=4.0):
         post('/v1/run', set(), run)
         post('/v1/handoffs', {'event_id', 'step_id'}, handoff)
 
-    return navigation_app(database, scenario, interval=interval, configure=configure)
+    return configure
 
 
 if __name__ == '__main__':

@@ -2,6 +2,8 @@
 
 **브라우저 → E FastAPI (8000) → A 통합 MOCK (18766)**
 
+아래는 ROS 없이 확인하는 방법이다. D와 가짜 Nav2까지 연결하거나 최종 보고 유실을 재현하려면 [별도 통합 서버](../dispatch/UNIFIED_MOCK.md)로 터미널 1을 교체한다. 두 A 서버는 동시에 실행하지 않는다. 지도 버전은 선택한 서버의 context에서 읽는다.
+
 물류와 무적재 요청을 같은 A 프로세스에 보낸다. A는 [#50 이동 API](../../../docs/REAL_NAVIGATION_API.md)와 물류 실행이 **한 번에 기체 한 대를 한 작업에만 배정**하도록 SQLite에 점유를 먼저 기록한다. UI의 버튼이 늦게 잠겨도 이 규칙이 적용된다.
 
 - [combined_mock.py](combined_mock.py)는 무적재 명령과 물류 실행을 같은 장부에서 판정한다. 물류 진행과 센서는 E의 `MockMissionManager`로 모사한다. 자동 출발은 꺼져 있다.

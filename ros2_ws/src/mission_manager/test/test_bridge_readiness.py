@@ -1,5 +1,7 @@
 """No ROS graph. Drive A's timer and D's report callback in adversarial orders."""
+from concurrent.futures import Future
 from contextlib import closing
+import sqlite3
 from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -16,7 +18,7 @@ from test_robot_owner import MAP, submit
 
 
 @pytest.fixture
-def flow(tmp_path, monkeypatch):
+def dispatched(tmp_path, monkeypatch, request):
     monkeypatch.setenv('ROS_AUTOMATIC_DISCOVERY_RANGE', 'OFF')
     monkeypatch.delenv('ROS_STATIC_PEERS', raising=False)
     f = SimpleNamespace(approved=True, now=10., cancel=Client())
@@ -25,26 +27,38 @@ def flow(tmp_path, monkeypatch):
     f.endpoints = [SimpleNamespace(endpoint_gid=b'a'*16)]
     node.get_publishers_info_by_topic.return_value = f.endpoints
     clients = {DispatchGoal: Client(), LookupGoal: Client(), CancelGoal: f.cancel}
+    f.dispatch = clients[DispatchGoal]
     node.create_client.side_effect = lambda srv, name: clients[srv]
 
     def sample():
         return Conditions(stamp=monotonic(), pose=(0, 0, 0), hardware=True, navigation=True,
                           approved=f.approved, stopped=True)
 
+    options = getattr(request, 'param', {})
     with closing(no_load_bridge.NoLoadBridge(node, tmp_path / 'a.db', sample, MAP,
-                                            timeout=6.)) as bridge:
+                                            timeout=6., **options)) as bridge:
         f.a, f.poll = bridge.commands, bridge._poll
         submit(f.a)
         f.poll()
-        exchange = bridge._exchange
-        clients[DispatchGoal].reply.set_result(receipt(exchange))
-        f.poll()
+        f.permits = bridge.permits_dispatch
+        f.first = bridge._exchange
 
-        def report(name, seq):
-            return bridge._report(event(exchange, name, seq), ReportGoalEvent.Response()).handled
+        def receive():
+            f.dispatch.reply.set_result(receipt(bridge._exchange))
+            f.poll()
 
-        f.report = report
+        def report(name, seq, target=None):
+            msg = event(target or bridge._exchange, name, seq)
+            return bridge._report(msg, ReportGoalEvent.Response()).handled
+
+        f.report, f.receive = report, receive
         yield f
+
+
+@pytest.fixture
+def flow(dispatched):
+    dispatched.receive()
+    return dispatched
 
 
 @pytest.mark.parametrize('key,value', [
@@ -65,6 +79,23 @@ def test_nonisolated_a_never_constructs_clients(monkeypatch, key, value, tmp_pat
 def navigating(f):
     assert f.report('ACCEPTED', 1)
     assert f.a.context()['can_cancel']
+
+
+def test_only_current_pre_acceptance_ticket_is_dispatchable(dispatched):
+    f = dispatched
+    req = f.first.request()
+    assert f.permits(req, MAP)
+    assert not f.permits(req, 'other-version')
+    other = f.first.request()
+    other.attempt_id = 'other'
+    assert not f.permits(other, MAP)
+    f.now += 6.
+    assert not f.permits(req, MAP)
+    assert f.a.get('A')['state'] == 'REVIEW'
+
+
+def test_no_second_dispatch_after_receipt(flow):
+    assert not flow.permits(flow.first.request(), MAP)
 
 
 def test_timer_latches_lost_approval_even_without_http_reads(flow):
@@ -118,3 +149,116 @@ def test_late_acceptance_cannot_beat_timer_after_dispatch_receipt(flow):
     flow.poll()
     assert flow.a.get('A')['state'] == 'REVIEW'
     assert not flow.report('SUCCEEDED', 2)
+
+
+def test_missing_result_holds_once_without_http_or_resending(flow, tmp_path):
+    navigating(flow)
+    flow.now += 29.
+    assert flow.report('ACCEPTED', 2)  # repeated acceptance cannot extend the wait
+    flow.now += 1.
+    flow.poll()
+    with closing(sqlite3.connect(tmp_path / 'a.db')) as db:
+        assert db.execute("SELECT state FROM navigation_commands").fetchone() == ('REVIEW',)
+    assert not flow.report('SUCCEEDED', 3)
+    assert submit(flow.a)['state'] == 'REVIEW'
+    assert flow.a.context()['blocked_reason'] == 'review'
+    flow.poll()
+    assert len(flow.dispatch.messages) == 1
+    assert not flow.cancel.messages
+
+
+@pytest.mark.parametrize('first', ['context', 'get', 'cancel', 'result'])
+def test_expiry_cannot_be_bypassed_between_timer_ticks(flow, first):
+    navigating(flow)
+    flow.now += 30.
+    if first == 'context':
+        assert flow.a.context()['blocked_reason'] == 'review'
+    elif first == 'get':
+        assert flow.a.get('A')['state'] == 'REVIEW'
+    elif first == 'cancel':
+        with pytest.raises(NavigationError, match='cancel_unavailable'):
+            flow.a.cancel('A')
+    else:
+        assert not flow.report('SUCCEEDED', 2)
+    assert not flow.report('SUCCEEDED', 3)
+    assert flow.a.get('A')['state'] == 'REVIEW'
+    assert not flow.cancel.messages
+
+
+@pytest.mark.parametrize('dispatched', [{'result_timeout': 2.}], indirect=True)
+@pytest.mark.parametrize('receipt_first', [True, False])
+def test_result_deadline_starts_only_after_both_confirmations(dispatched, receipt_first):
+    f = dispatched
+    if receipt_first:
+        f.receive()
+    else:
+        assert f.report('ACCEPTED', 1)
+    f.now += 5.
+    if receipt_first:
+        navigating(f)
+    else:
+        f.receive()
+    f.now += 1.
+    f.poll()
+    assert f.a.get('A')['state'] == 'NAVIGATING'
+    f.now += 1.
+    assert not f.report('SUCCEEDED', 2)
+    assert f.a.get('A')['state'] == 'REVIEW'
+
+
+def test_late_receipt_cannot_release_an_early_success(dispatched):
+    assert dispatched.report('ACCEPTED', 1)
+    assert dispatched.report('SUCCEEDED', 2)
+    dispatched.now += 6.
+    dispatched.receive()
+    assert dispatched.a.get('A')['state'] == 'REVIEW'
+
+
+def test_expiry_during_cancel_commit_cannot_forward_cancel(flow, monkeypatch):
+    navigating(flow)
+    # The pre-commit observation is timely. The send callback is too late.
+    monkeypatch.setattr(no_load_bridge, 'monotonic', iter([39., 40.]).__next__)
+    with pytest.raises(NavigationError, match='result_unknown'):
+        flow.a.cancel('A')
+    assert flow.a.get('A')['state'] == 'REVIEW'
+    assert not flow.cancel.messages
+
+
+def test_timely_cancel_has_its_own_deadline(flow):
+    navigating(flow)
+    flow.now += 29.
+    assert flow.a.cancel('A')['state'] == 'CANCELING'
+    flow.now += 5.
+    flow.poll()
+    assert flow.a.get('A')['state'] == 'CANCELING'
+    flow.now += 1.
+    flow.poll()
+    assert flow.a.get('A')['state'] == 'REVIEW'
+    assert len(flow.cancel.messages) == 1
+
+
+def test_manual_recovery_after_http_expiry_gives_next_command_a_fresh_deadline(flow):
+    navigating(flow)
+    flow.now += 30.
+    assert flow.a.get('A')['state'] == 'REVIEW'
+    assert flow.a.confirm_idle('A', approved=True, no_active_goal=True, no_pending_dispatch=True)
+    flow.dispatch.reply = Future()
+    assert submit(flow.a, 'B')['state'] == 'ACCEPTED'
+    flow.poll()
+    flow.receive()
+    navigating(flow)
+    assert not flow.report('SUCCEEDED', 2, flow.first)
+    flow.now += 29.
+    assert flow.report('SUCCEEDED', 2)
+    assert flow.a.get('B')['state'] == 'ARRIVED'
+    assert flow.a.get('A')['state'] == 'CLOSED_UNCONFIRMED'
+    assert len(flow.dispatch.messages) == 2
+
+
+@pytest.mark.parametrize('seconds', [0., -1., float('nan'), float('inf')])
+def test_result_timeout_must_be_positive_and_finite(tmp_path, monkeypatch, seconds):
+    monkeypatch.setenv('ROS_AUTOMATIC_DISCOVERY_RANGE', 'OFF')
+    monkeypatch.delenv('ROS_STATIC_PEERS', raising=False)
+    with pytest.raises(ValueError):
+        no_load_bridge.NoLoadBridge(Mock(), tmp_path / 'a.db', Mock(), MAP,
+                                    result_timeout=seconds)

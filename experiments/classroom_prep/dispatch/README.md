@@ -2,6 +2,8 @@
 
 S1 이동 요청과 취소가 각각 한 번만 전달되는지, A가 같은 목표의 도착 또는 정지 근거를 확인한 뒤에만 HTTP 결과를 확정하는지 점검한다.
 
+[한 A 서버에서 E 물류 요청과 무적재 주행을 함께 확인하기](UNIFIED_MOCK.md)에서 같은 장부를 사용하는 실행 방법과 최종 보고 유실 시나리오를 확인한다. 웹 연동 검사 3건까지 실행하려면 해당 문서의 `--with-web` 절차를 사용한다.
+
 ## 로컬에서 재현하기
 
 Ubuntu 24.04 · ROS 2 Jazzy · Python 3.12에서 저장소 루트 기준으로 실행한다. 워크스페이스 빌드 의존성과 pytest, aiohttp, PyYAML, Pillow가 필요하다.
@@ -55,6 +57,6 @@ bash experiments/classroom_prep/dispatch/run_mock.sh
 
 ## 적용 범위
 
-- [#51의 E·A 통합 MOCK](../operator/A1_MOCK.md)은 기존 관제와 무적재 이동의 점유를 검사한다. 위 A·D 시험은 전용 HTTP 클라이언트로 요청한다. 두 시험을 통과해도 E의 로컬 `/navigate` 화면부터 실제 로봇까지 연결된 것은 아니다.
+- [#51의 E·A 통합 MOCK](../operator/A1_MOCK.md)은 ROS 없이 점유만 확인할 때 사용한다. [통합 서버](UNIFIED_MOCK.md)는 기존 E FastAPI 물류 요청과 무적재 HTTP 대역 요청을 하나의 A 장부에서 처리하고, 무적재 목표를 D와 가짜 Nav2에 전달한다. E의 로컬 `/navigate` 화면부터 실차까지의 연결은 미확인이다.
 - 일반 D 실행 설정은 그대로다. [MotionOwner](../../../ros2_ws/src/amr_navigation/amr_navigation/motion_owner.py)는 가짜 제어기의 하위 동작을 송신 전부터 결과 수신까지 추적한다. 실제 Nav2 내부의 FollowPath를 직접 관측하지 않는다. 실제 제어기 동작과 지연 송신을 빠짐없이 확인할 수단, 지도 버전 전달, C·D의 관측과 현장 정지·복구 절차가 준비될 때까지 REAL 연결은 보류한다.
 - 실제 지도와 지점이 생기면 해당 원본으로 파일부터 다시 대조한다. [이전 강의실 SIM 기록](../../classroom_sim/2026-12-15/README.md)에서 S1은 네 차례 모두 Nav2 성공이었으나 월드 기준 정차 오차는 26.23~33.72 cm였다. 실제 위치 오차는 주행 결과와 따로 기록한다.
