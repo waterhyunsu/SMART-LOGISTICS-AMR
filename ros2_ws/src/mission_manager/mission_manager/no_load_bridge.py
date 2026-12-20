@@ -13,6 +13,7 @@ from rclpy.qos import qos_profile_sensor_data
 from logistics_msgs.srv import DispatchGoal, LookupGoal, ReportGoalEvent
 from mission_manager.command_cancel import CancelableExchange
 from mission_manager.navigation_commands import NavigationCommands
+from mission_manager.navigation_services import _matches
 
 
 class NoLoadBridge:
@@ -20,9 +21,12 @@ class NoLoadBridge:
 
     Only one command can be queued, dispatched or canceling. HTTP callbacks and
     spin_once must be serialized. Never block a ROS service while waiting for D.
+    result_timeout is an isolated MOCK budget in seconds from the later of
+    D's receipt and Nav2 acceptance. An initiated cancel uses its own timeout.
     """
 
-    def __init__(self, node, database, sample, map_revision, *, timeout=6.0):
+    def __init__(self, node, database, sample, map_revision, *, timeout=6.0,
+                 result_timeout=30.0):
         if (os.getenv('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'OFF'
                 or any(map(os.getenv, ('ROS_STATIC_PEERS', 'ROS_DISCOVERY_SERVER',
                                         'ROS_LOCALHOST_ONLY', 'FASTRTPS_DEFAULT_PROFILES_FILE',
@@ -31,6 +35,9 @@ class NoLoadBridge:
             raise RuntimeError('no-load bridge requires isolated MOCK discovery')
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('invalid transport timeout')
+        if not math.isfinite(result_timeout) or result_timeout <= 0:
+            raise ValueError('invalid movement result timeout')
+        self._result_timeout = result_timeout
         self._node = node
         self._read = sample
         self._revision = map_revision
@@ -55,6 +62,12 @@ class NoLoadBridge:
 
     def _sample(self):
         obs = self._read()
+        # HTTP can run between ticks. The ledger lock prevents calling hold()
+        # here. Close this exchange and let _observe persist REVIEW on this
+        # sample, so a later manual reconciliation can take a fresh sample.
+        if not self._queued and self._expired():
+            self._exchange.closed = True
+            return replace(obs, navigation=False, cancel_available=False)
         available = (obs.cancel_available is True and not self._queued
                      and self._exchange is not None
                      and self._exchange.can_cancel())
@@ -62,7 +75,24 @@ class NoLoadBridge:
                                         and obs.map_revision == self._revision),
                        cancel_available=available)
 
+    def permits_dispatch(self, target, map_revision):
+        """Revalidate D's pending send in this process, before calling Nav2.
+
+        This is a synchronous check on the shared MOCK executor, not a remote
+        grant. A receipt or goal acceptance has already consumed this attempt.
+        """
+        exchange = self._exchange
+        if (not exchange or exchange.closed or exchange.received or exchange.accepted
+                or self._queued or not _matches(target, exchange.context)
+                or map_revision != self._revision):
+            return False
+        row = self.commands.get(exchange.ticket.command_id)
+        return (row['state'] == 'ACCEPTED' and row['goal_uuid'] == target.nav_goal_id
+                and row['map_revision'] == map_revision and not self._expired())
+
     def _request_cancel(self, ticket):
+        if self._expired():  # CANCELING was persisted since the last sample
+            raise ValueError('movement deadline elapsed')
         self._exchange.request_cancel(ticket)
         # Missing evidence must never prevent forwarding a valid cancel.
         # Pin the only odometry source for the subsequent standstill proof.
@@ -91,14 +121,26 @@ class NoLoadBridge:
                 return
             exchange.odometry(message)
 
+    def _start_result_timer(self):
+        exchange = self._exchange
+        if (self._result_deadline is None and exchange.received and exchange.accepted
+                and not exchange.closed):
+            self._result_deadline = monotonic() + self._result_timeout
+
     def _expired(self):
         exchange = self._exchange
-        return not (exchange.received and exchange.accepted) and monotonic() >= self._deadline
+        if exchange is None or exchange.closed or exchange.canceling:
+            return False
+        deadline = (self._result_deadline if self._result_deadline is not None
+                    else self._transport_deadline)
+        return monotonic() >= deadline
 
     def _report(self, msg, reply):
-        if self._exchange is not None and not self._exchange.closed and self._expired():
+        if self._expired():
             self._exchange.hold()
         reply.handled = self._exchange is not None and self._exchange.report(msg)
+        if reply.handled:
+            self._start_result_timer()
         return reply
 
     def _poll(self):
@@ -108,8 +150,10 @@ class NoLoadBridge:
             ticket = self._queued.popleft()
             self._exchange = CancelableExchange(
                 self.commands, ticket, self._revision, self._cancel, self._lookup,
-                now_ns=lambda: self._node.get_clock().now().nanoseconds, timeout=self._timeout)
-            self._deadline = monotonic() + self._timeout
+                now_ns=lambda: self._node.get_clock().now().nanoseconds,
+                clock=monotonic, timeout=self._timeout)
+            self._result_deadline = None
+            self._transport_deadline = monotonic() + self._timeout
             self._receipt = self._exchange.dispatch(self._dispatch.call_async)
             if self._receipt is None:
                 self._exchange.hold()
@@ -122,6 +166,7 @@ class NoLoadBridge:
         if not exchange.received and self._receipt.done():
             try:
                 exchange.receipt(self._receipt.result())
+                self._start_result_timer()
             except Exception:
                 exchange.hold()
                 return

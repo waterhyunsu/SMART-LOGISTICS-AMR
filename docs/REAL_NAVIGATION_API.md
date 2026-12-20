@@ -10,6 +10,8 @@
 
 > A의 [로컬 MOCK 실행 방법](../ros2_ws/src/mission_manager/NAVIGATION_MOCK.md)에 따라 네 경로를 시험할 수 있다. 현재는 **MOCK만** 연결한다. 기존 [SIM 게이트웨이](../ros2_ws/src/mission_manager/WEB_SIM.md)의 도메인·시뮬레이션 시간 제한과 E의 REAL 차단을 유지한다.
 
+[D 연동 통합 MOCK](../experiments/classroom_prep/dispatch/UNIFIED_MOCK.md)은 E 물류와 무적재 이동에 같은 A 장부를 사용한다. 주행 수락 뒤 최종 결과를 받지 못하면 기본 30초 후 `REVIEW`로 전환한다. 이 시간은 격리 시험용이다. E는 자체 타이머로 도착·실패·정지를 확정하지 않고 기존 명령을 조회한다.
+
 ## 1. 누가 무엇을 결정하나
 
 브라우저 → **E FastAPI** → **A Mission Manager** → **D Nav2** 순으로 요청한다. 브라우저는 E에만 연결한다. 아래 경로는 E 서버가 A에 호출할 HTTP/JSON 계약이다. E의 브라우저용 경로는 E가 관리한다.
