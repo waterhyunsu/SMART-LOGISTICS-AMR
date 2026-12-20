@@ -46,26 +46,44 @@ def logistics_routes(speed_scale=4.0):
     def configure(app, commands):
         owner = LogisticsOwner(commands, mock.mission_id)
 
+        def hold():
+            mock.run_authorized = False
+            mock.recovery_required = True
+            mock.ready = False
+
+        # The simulator is volatile. A new mission cannot inherit either the
+        # interrupted run's approval or knowledge of its last physical pose.
+        interrupted = commands.logistics_claim() is not None
+        if interrupted:
+            hold()
+
+        def check_run():
+            if mock.run_authorized and not owner.can_advance():
+                hold()
+            return mock.run_authorized
+
         def finish():
-            if mock.mission_status == 'completed' and owner.held():
-                owner.complete()
+            if mock.run_authorized and mock.mission_status == 'completed':
                 mock.run_authorized = False
+                try:
+                    if not owner.complete():
+                        hold()
+                except Exception:
+                    # The final HOME handoff also calls finish outside tick().
+                    hold()
+                    raise
 
         async def tick():
             while True:
                 await asyncio.sleep(.05)
-                if not mock.run_authorized:
-                    continue
                 try:
-                    if not owner.held():
-                        raise RuntimeError('missing logistics owner')
+                    if not check_run():
+                        continue
                     mock.tick()
                     finish()
                 except Exception:
                     # Do not let a failed tick drop ownership or retry a dispatch.
-                    mock.run_authorized = False
-                    mock.recovery_required = True
-                    mock.ready = False
+                    hold()
                     logging.getLogger(__name__).exception('MOCK logistics requires review')
 
         async def simulation(app):
@@ -80,7 +98,16 @@ def logistics_routes(speed_scale=4.0):
         app.cleanup_ctx.append(simulation)
 
         async def state(request):
-            return web.json_response(await mock.snapshot(), headers={'Cache-Control': 'no-store'})
+            check_run()
+            data = await mock.snapshot()
+            if interrupted:
+                data.pop('robot', None)
+            if mock.recovery_required:
+                data['waiting_confirmation'] = False
+                data['bag_slots']['dispatch_ready'] = False
+            elif not mock.run_authorized:
+                data['ready'] = data['ready'] and commands.context()['ready']
+            return web.json_response(data, headers={'Cache-Control': 'no-store'})
 
         def register(job_id, pickup, dropoff):
             if pickup == dropoff or not {pickup, dropoff} <= waypoints.keys():
@@ -94,9 +121,16 @@ def logistics_routes(speed_scale=4.0):
             return dict(outcome='accepted', mission_id=mock.mission_id, job_id=job_id)
 
         def run():
-            return owner.run(lambda: mock._request_mission_run(mock.mission_id))
+            check_run()
+            if mock.recovery_required:
+                return {'outcome': 'rejected', 'reason': 'owner_busy'}
+            result = owner.run(lambda: mock._request_mission_run(mock.mission_id))
+            if not mock.run_authorized and owner.held():
+                hold()
+            return result
 
         def handoff(event_id, step_id):
+            check_run()
             outcome = mock._handoff(event_id, mock.mission_id, step_id)
             finish()
             return {'outcome': outcome}

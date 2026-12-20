@@ -85,3 +85,55 @@ def test_lost_approval_keeps_owner_and_no_resume_without_ownership(tmp_path):
         submit(commands, 'B')
         web.advance()
         assert not web.authorized and not sends
+
+
+def test_shared_ledger_rechecks_approval_when_web_manager_is_still_ready(tmp_path):
+    from test_web_gateway import ready_bridge
+    from mission_manager.navigation_commands import Conditions
+
+    with closing(ledger(tmp_path / 'nav.db', [])) as commands:
+        local, _, sends = ready_bridge()
+        web = WebMission(local.manager, local.navigation, 'r', {'HOME'}, commands=commands)
+        assert web.run('m')['outcome'] == 'accepted'
+        trusted = commands._sample
+        commands._sample = Conditions
+        web.advance()
+        assert not web.authorized and not sends
+        commands._sample = trusted
+        assert web.run('m')['outcome'] == 'rejected'
+        assert not sends and commands.logistics_claim()
+
+
+def test_lost_readiness_blocks_new_handoff_but_allows_receipt_lookup(tmp_path, endpoints):
+    from mission_manager.navigation_commands import Conditions
+
+    manager, _, executor, optimizer = endpoints
+    sends = []
+    service = SimpleNamespace(service_is_ready=lambda: True)
+    nav = SimpleNamespace(dispatch_client=service, lookup_client=service,
+                          dispatch=lambda goal: sends.append(goal) or True)
+    with closing(ledger(tmp_path / 'nav.db', [])) as commands:
+        web = WebMission(manager, nav, 'r1', {'HOME', 'S4'}, commands=commands)
+        mid = manager.state.mission_id
+        web.register(mid, 'bag', 'S4', 'HOME')
+        until(lambda: manager.plan_status == 'applied', executor, optimizer)
+        assert web.run(mid)['outcome'] == 'accepted'
+        web.advance()
+        pickup, = sends
+        assert manager.handle_navigation_observation(pickup, NavigationObservation.ARRIVED)
+        assert web.handoff(mid, pickup.step_id, 'pickup')['outcome'] == 'accepted'
+        web.advance()
+        dropoff = sends[1]
+        assert manager.handle_navigation_observation(dropoff, NavigationObservation.ARRIVED)
+        assert web.snapshot()['waiting_confirmation']
+        trusted = commands._sample
+        commands._sample = Conditions
+        with pytest.raises(RecoveryPending):
+            web.handoff(mid, dropoff.step_id, 'blocked')
+        commands._sample = trusted
+        assert web.handoff(mid, pickup.step_id, 'pickup')['outcome'] == 'accepted'
+        state = web.snapshot()
+        assert not state['ready'] and not state['run_authorized']
+        assert not state['waiting_confirmation'] and state['recovery_required']
+        assert 'blocked' not in manager.state.handoff_results
+        assert commands.logistics_claim()

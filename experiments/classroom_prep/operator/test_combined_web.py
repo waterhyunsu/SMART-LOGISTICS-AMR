@@ -99,3 +99,23 @@ def test_web_and_navigation_cannot_both_start(tmp_path):
                         assert response.json()['outcome'] == 'accepted' and authorized
                         assert active is None
         assert not (folder / 'wrong.sqlite').exists()
+
+
+def test_web_shows_recovery_after_interrupted_logistics(tmp_path):
+    ledger = tmp_path / 'a.sqlite'
+    with _server('combined_mock.py', ledger, '/v1/state') as a:
+        mission = dict(mission_id=a.get('/v1/state').json()['mission_id'])
+        job = dict(mission, job_id='bag', pickup='PICKUP_1', dropoff='DROP_1')
+        assert a.post('/v1/jobs', json=job).json()['outcome'] == 'accepted'
+        assert a.post('/v1/run', json=mission).json()['outcome'] == 'accepted'
+
+    with _server('combined_mock.py', ledger, '/v1/state') as a:
+        with _server('combined_web.py', tmp_path / 'e.sqlite', '/api/config',
+                     '--a-port', str(a.base_url.port)) as e:
+            snapshot = e.get('/api/state').json()
+            assert snapshot['a_connected']
+            state = snapshot['a_state']
+            assert state['mission_status'] == 'recovery_required' and state['recovery_required']
+            assert not state['ready'] and not state['run_authorized']
+            assert not state.get('robot')
+            assert a.get('/v1/navigation/context').json()['blocked_reason'] == 'owner_busy'

@@ -137,12 +137,15 @@ class WebMission:
             self._awaiting_restart_run = False
         return {'outcome': 'rejected' if reason else 'accepted', 'reason': reason}
 
+    def _dispatch_ready(self):
+        return self.ready() and (self._owner is None or self._owner.can_advance())
+
     def bag_resume(self):
         if not self.manager.state.recovery_required or not isinstance(self.navigation, NavigationServices):
             return None
         status = self.navigation.bag_resume()
         if status:
-            status['ready'] = status['ready'] and self.ready()
+            status['ready'] = status['ready'] and self._dispatch_ready()
         return status
 
     def resume(self, mission_id, attempt_id):
@@ -188,7 +191,7 @@ class WebMission:
             return
         if not self.authorized:
             return
-        if self.manager.mission_status == 'completed' or not self.ready():
+        if self.manager.mission_status == 'completed' or not self._dispatch_ready():
             self.authorized = False
             return
         if state.waiting or not self.manager.payload_ready():
@@ -207,12 +210,12 @@ class WebMission:
             goal = self.manager.current_goal() or self.manager.claim_next_goal()
             if goal is None:
                 return
-            # Service discovery may change during either SQLite commit.
-            if not self.ready():
+            # Readiness and ownership may change during either SQLite commit.
+            if not self._dispatch_ready():
                 self.authorized = False
             elif isinstance(self.navigation, NavigationServices):
                 ticket = self.navigation.boundary.prepare_dispatch(goal)
-                if (ticket is None or not self.ready()
+                if (ticket is None or not self._dispatch_ready()
                         or not self.navigation.dispatch(goal, prepared=ticket)):
                     self.authorized = False
             elif self.navigation.dispatch(goal) is False:
@@ -222,35 +225,53 @@ class WebMission:
             self.authorized = False
             self.manager.get_logger().error(f'Could not persist dispatch: {error}')
 
+    def _ownership_review(self):
+        if self._owner is None:
+            return False
+        if not (self.authorized or self.manager.state.waiting or self.commands.logistics_claim()):
+            return False
+        if self._owner.can_advance():
+            return False
+        self.authorized = False
+        return True
+
     def _handoff_requires_run(self):
         state = self.manager.state
         return self._awaiting_restart_run and state.waiting and not state.recovery_required
 
     def handoff(self, mission_id, step_id, event_id):
         self.check_mission(mission_id)
-        if self._handoff_requires_run() and event_id not in self.manager.state.handoff_results:
-            raise RecoveryPending('operator run approval required for the restored handoff')
+        if event_id not in self.manager.state.handoff_results:
+            if self._ownership_review():
+                raise RecoveryPending('logistics ownership or readiness requires review')
+            if self._handoff_requires_run():
+                raise RecoveryPending('operator run approval required for the restored handoff')
         return {'outcome': self.manager.handoff(event_id, mission_id, step_id)}
 
     def snapshot(self):
         manager = self.manager
         state = manager.state
         goal = manager.current_goal()
+        review = self._ownership_review()
+        slots = manager.slot_status() if state.slot_jobs is not None else None
+        if review and slots is not None:
+            slots = dict(slots, handoff_ready=False, dispatch_ready=False)
         steps = [{
             'job_id': step.job_id, 'step_id': step.step_id, 'waypoint_id': step.waypoint_id,
             'kind': 'PICKUP' if step.kind == TaskStep.PICKUP else 'DROPOFF',
             'prerequisite_ids': list(step.prerequisite_ids), 'status': manager.step_status(step.step_id),
         } for step in state.steps.values()]
         return {
-            **({'bag_slots': manager.slot_status()} if state.slot_jobs is not None else {}),
+            **({'bag_slots': slots} if slots is not None else {}),
             'bag_resume': self.bag_resume(),
-            'source': 'SIM', 'mission_id': state.mission_id, 'mission_status': manager.mission_status,
+            'source': 'SIM', 'mission_id': state.mission_id,
+            'mission_status': 'recovery_required' if review else manager.mission_status,
             'plan_status': manager.plan_status, 'cost_revision': self.revision,
-            'active_version': state.active_version, 'recovery_required': state.recovery_required,
+            'active_version': state.active_version, 'recovery_required': review or state.recovery_required,
             'run_authorized': self.authorized and manager.mission_status not in ('completed', 'recovery_required'),
-            'ready': self.ready(), 'current_goal': asdict(goal) if goal else None,
-            'waiting_confirmation': state.waiting and not state.recovery_required,
-            'handoff_requires_run': self._handoff_requires_run(),
+            'ready': not review and self.ready(), 'current_goal': asdict(goal) if goal else None,
+            'waiting_confirmation': state.waiting and not state.recovery_required and not review,
+            'handoff_requires_run': not review and self._handoff_requires_run(),
             'steps': steps, 'order': state.order,
             'jobs': [{'job_id': job, 'status': manager.job_status(job)}
                      for job in dict.fromkeys(s['job_id'] for s in steps)],
