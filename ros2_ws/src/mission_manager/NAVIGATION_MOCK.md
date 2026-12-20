@@ -53,7 +53,7 @@ curl -sS "$BASE/commands/A04"; echo
 
 ## 다시 실행할 때
 
-터미널 1에서 Ctrl+C로 종료한다. 같은 DB를 다시 열면 장부가 유지되고 합성 위치는 HOME으로 초기화된다. 진행 중이던 명령은 자동 재전송 없이 `REVIEW`에 잠긴다. 주행 상태를 저장하지 못했을 때도 저장소가 복구된 뒤 조회하면 `REVIEW`에 잠긴다. 새 명령을 보내기 전에 기존 ID를 조회한다.
+터미널 1에서 Ctrl+C로 종료한다. 같은 DB를 다시 열면 장부가 유지되고 합성 위치는 HOME으로 초기화된다. 진행 중이던 명령은 자동 재전송 없이 `REVIEW`에 잠긴다. 주행 상태를 저장하지 못했을 때도 저장소가 복구된 뒤 조회하면 `REVIEW`에 잠긴다. 취소·실패 보고와 현재 정지 관측이 서로 다르거나 정지를 확인할 수 없을 때도 `REVIEW`가 된다. 새 명령을 보내기 전에 기존 ID를 조회한다.
 
 `CANCELED`·`FAILED` 또는 `REVIEW`로 잠긴 시험을 정리하려면 서버를 끈 상태에서 해당 ID를 지정한다. 다음은 위 A04 취소 예제에 이어 실행한다.
 
@@ -72,10 +72,28 @@ python3 -m mission_manager.navigation_mock --database "$DB" --scenario hold
 | `not-ready` | 위치 미확인과 준비 미충족으로 신규 접수 차단 |
 | `busy` | 물류 작업 점유로 신규 접수 차단 |
 
+## 404가 계속되는 명령 ID 확인
+
+접수 응답이 유실되면 E는 같은 ID를 보존하고 조회한다. 404만으로 미접수를 확정할 수 없다. **접수 영수증을 한 번이라도 받았다면 아래 명령을 실행하지 않는다.** 잠금을 유지하고 A의 서버 주소와 장부를 대조한다.
+
+영수증이 없고 A의 원래 장부에도 ID가 없을 때만 다음 순서를 따른다.
+
+1. E에 지연 전송이나 재시도가 없고 D에 진행 중인 목표나 대기 중인 송신이 없는지 대조한다. 물류 미션과 무적재 이동이 모두 비어 있는지 확인한다.
+2. 로컬 MOCK 서버를 모두 종료한다. 터미널 1의 기존 `$DB`를 그대로 쓴다. 아래 `A05`는 대조를 마친 미접수 ID 예시다. `--reconciled`는 담당자가 확인을 마쳤다는 표시다.
+3. 같은 장부에서 ID를 종결하고 서버를 다시 실행한다.
+
+```bash
+python3 -m mission_manager.navigation_mock --database "$DB" --retire-missing A05 --reconciled
+python3 -m mission_manager.navigation_mock --database "$DB" --scenario hold
+```
+
+터미널 2에서 `curl -i "$BASE/commands/A05"`로 확인한다. 종결된 ID의 조회·이동·취소는 모두 HTTP 409와 `retired_command`를 반환한다. 뒤늦은 요청도 실행되지 않는다. 여기까지는 로컬 MOCK에서 A의 HTTP 응답을 확인한다. E 화면 연동 시 종결 결과가 표시되고 사용자가 새로 요청할 때만 새 ID가 생성되는지 별도로 확인한다.
+
 ## 회귀 검사
 
 `ros2_ws/src/mission_manager`에서 실행한다. 테스트는 임시 DB와 로컬 HTTP만 사용한다.
 
 ```bash
-python3 -m pytest -q test/test_navigation_{commands,http,examples,mock}.py
+python3 -m pytest -q test/test_navigation_{commands,http,examples,mock}.py \
+  test/test_nav_result_integrity.py test/test_robot_owner.py
 ```

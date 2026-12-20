@@ -116,16 +116,18 @@ class NavigationCommands:
     service from a send callback. D observations arrive later via report().
     """
 
-    def __init__(self, path, *, sample, dispatch, request_cancel, clock=monotonic):
+    def __init__(self, path, *, sample, dispatch, request_cancel, clock=monotonic,
+                 existing_only=False):
         self._lock = Lock()
         self._forwarded = None
+        self._pending_review = None
         self._sample = sample
         self._dispatch = dispatch
         self._request_cancel = request_cancel
         self._clock = clock
         if str(path) in ('', ':memory:'):
             raise ValueError('a persistent MOCK database file is required')
-        self._file = open(path, 'a+b')
+        self._file = open(path, 'r+b' if existing_only else 'a+b')
         try:
             fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self._db = sqlite3.connect(path, check_same_thread=False, timeout=0.25)
@@ -137,6 +139,13 @@ class NavigationCommands:
             """).fetchone()
             if other_table:
                 raise ValueError('use a dedicated MOCK database')
+            if existing_only:
+                # A typo or an empty file must not create a second command ledger.
+                self._db.execute('SELECT command_id FROM navigation_commands LIMIT 0')
+                self._db.execute('SELECT mission_id FROM logistics_claim LIMIT 0')
+                # Offline retirement must refuse occupied ledgers before restart recovery.
+                if self._slot() or self._logistics():
+                    raise NavigationError(409, 'owner_busy')
             with self._db:
                 self._db.execute(_SCHEMA)
                 self._db.execute("""
@@ -203,6 +212,9 @@ class NavigationCommands:
 
     def _change(self, row, state, *, seq=None, accepted=False):
         slot = None if state in ('ARRIVED', 'CLOSED_UNCONFIRMED') else 1
+        # One slot, under the ledger lock. Keep the ID if UPDATE or COMMIT
+        # fails, even when the next sample looks healthy. Restart also holds it.
+        self._pending_review = row['command_id']
         with self._db:
             self._db.execute("""
                 UPDATE navigation_commands SET state=?, revision=revision+?,
@@ -211,11 +223,14 @@ class NavigationCommands:
                 WHERE command_id=?
             """, (state, int(state != row['state']), str(seq) if seq is not None else None,
                   accepted, state == 'CANCELING', slot, row['command_id']))
+        self._pending_review = None
         return self._find(row['command_id'])
 
     def _observe(self):
         """Loss of evidence latches REVIEW even if the next sample is good."""
         row = self._slot()
+        if row and self._pending_review == row['command_id']:
+            row = self._change(row, 'REVIEW')
         logistics = self._logistics()
         try:
             inputs = self._sample()
@@ -333,7 +348,7 @@ class NavigationCommands:
                stopped=False, no_active_goal=False, no_pending_dispatch=False):
         """D-side fixture only. A dispatch receipt is not a goal acceptance."""
         with self._lock:
-            _, row, _ = self._observe()
+            inputs, row, _ = self._observe()
             if (not row or row['state'] in (*_NEED_APPROVAL, 'REVIEW')
                     or not isinstance(ticket, MockGoal) or type(ticket.plan_version) is not int
                     or ticket != _goal(row) or type(event_seq) is not int
@@ -351,7 +366,8 @@ class NavigationCommands:
             elif (event == 'SUCCEEDED' and accepted
                   and type(nav2_error_code) is int and nav2_error_code == 0):
                 state = 'ARRIVED'
-            elif (event in ('CANCELED', 'ABORTED', 'REJECTED') and stopped is True
+            elif (event in ('CANCELED', 'ABORTED', 'REJECTED')
+                  and stopped is True and inputs.stopped is True
                   and no_active_goal is True and no_pending_dispatch is True
                   and (event != 'CANCELED' or row['cancel_requested'])
                   and accepted == (event != 'REJECTED')):
