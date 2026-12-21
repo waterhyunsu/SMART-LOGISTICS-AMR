@@ -58,3 +58,4 @@ classroom_sim/2026-12-14/planning/results/detour_gazebo_trace.csv,2641,78210,921
 classroom_sim/2026-12-14/planning/results/navfn_paths.csv,148,13619,2daa695f7d985dabb59f0f301e3d85fe29d0c87131a560cc324cd61bc17bd6d9
 classroom_sim/2026-12-14/planning/results/two_order_example.csv,6,421,4e5ce8f707cbfd6c041b42b4611d10bf1640bbd4cd2a0d71de6ba6527377baf3
 classroom_sim/2026-12-14/planning/waypoints.yaml,,444,d505a8d3351c4bf313273cc898070ccc6a8bf45703bf151d455213c702277f02
+lidar_occlusion/scans_mm.json,,14961,9b2b40061408e707241edee8d6c31213e83572805df1d8119e57ef970acbf000
