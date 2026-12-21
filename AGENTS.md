@@ -31,7 +31,7 @@
 
 | 담당 | 이름 | 책임 |
 |---|---|---|
-| A | 윤현수 | Mission Manager, 상태 머신, 재계획 적용 정책, 시스템 통합, 전방 장애물 대기·주행 재개 기능 개발 및 SIM 검증 |
+| A | 윤현수 | Mission Manager, 상태 머신, 재계획 적용 정책, 시스템 통합, 전방 장애물 대기·주행 재개 및 LiDAR 기둥 음영 탐지·재관측 각도 선택 알고리즘 개발과 SIM 검증 |
 | B | 정지호 | A*·Dijkstra 전역 경로 탐색 비교 및 최적화 |
 | C | 이현수 | 물류 방문 순서 최적화, 동적 재계획 계산, 하드웨어·Bringup |
 | D | 홍근태 | Nav2·AMCL, DWB·RPP, 자율주행, 도착 정밀 정렬 |
@@ -90,6 +90,7 @@ C가 담당하는 하드웨어·Bringup과 물류 최적화는 별도 소프트�
 |---|---|
 | `logistics_msgs` | A 관리, 팀 공통 |
 | `mission_manager` | A |
+| `experiments/lidar_occlusion/` (LiDAR 기둥 음영 SIM) | A |
 | 전역 플래너 비교 코드·설정 | B |
 | `route_optimizer` | C |
 | `amr_bringup` | C |

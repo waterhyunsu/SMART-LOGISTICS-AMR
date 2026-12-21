@@ -1,6 +1,6 @@
 # MOVEIT 연구 결과 색인
 
-2026-12-14 기준 · ROS 2 Jazzy · Nav2 · TurtleBot3 · 아래 주행 실험은 SIM이다.
+주행 자료 2026-12-14 · LiDAR 자료 2026-12-21 · ROS 2 Jazzy · Nav2 · TurtleBot3 · 아래 주행 실험은 SIM이다.
 
 **강의실 통합 시험의 기준은 NavFn Dijkstra와 MPPI 0.8 m다.** 교통약자 이동지원에서 장애물과의 간격과 복구 빈도를 주행 시간보다 우선했다. 공항에서 가방이 갑자기 나타난 장면은 이 판단의 근거다. 움직이는 물체가 통로를 가로지른 강의실 ④는 미통과다. 실차의 보행자 대응, 정차 정밀도와 자동 후진을 검증하지 않았다.
 
@@ -14,6 +14,7 @@
 | 0.8 m의 의미와 실제 오차는? | [MPPI 30행](classroom_sim/2026-12-14/detour/detour_trials.csv) · [S1 정차 좌표](classroom_sim/2026-12-14/detour/t08_stop.csv) | 두 critic의 전환 거리다. 기본 도착 허용치는 0.25 m다. |
 | 정지 후 재개와 횡단은 성공했나? | [공항 대기·재개 #39](airport_sim/obstacle_wait/README.md) · [강의실 ③](classroom_sim/2026-12-14/gate/gate_trials.csv) · [④](classroom_sim/2026-12-14/crossing/crossing04_trials.csv) | ③에서 원래 목표 도착 10/10, ④에서 1/3. |
 | 관제부터 HOME까지 연결됐나? | [강의실 통합 시험](classroom_sim/2026-12-14/README.md#mission) · [공항 시나리오](airport_sim/README.md) · [웹 연동](../ros2_ws/src/mission_manager/WEB_SIM.md) · [두 칸 인계 시험](slot_lab/README.md) | 강의실 두 시나리오는 별도 통합 사본에서 로컬 HTTP로 각 1회 실행했다. |
+| 상판 기둥에 가려진 장애물을 어떻게 확인했나? | [A · 고정 음영 탐지와 재관측](lidar_occlusion/) | 13개 정지 SIM 장면에서 재관측 각도를 선택했다. 실차 회전은 미검증이다. |
 | 다음 단계의 검증 범위는? | [SIM → REAL](../docs/SIM_TO_REAL.md) · [정지 점검 및 재승인 PR](https://github.com/waterhyunsu/SMART-LOGISTICS-AMR/pull/33) · [현장 화면 PR](https://github.com/waterhyunsu/SMART-LOGISTICS-AMR/pull/37) | PR별 시험 범위와 공통 브랜치 적용 여부는 따로 확인한다. |
 
 [강의실 ①~④와 관제 기록 전체](classroom_sim/2026-12-14/README.md) · [데이터 목록과 SHA-256](evidence_manifest.csv)

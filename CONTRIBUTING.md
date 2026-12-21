@@ -46,6 +46,7 @@
 |---|---|
 | `logistics_msgs` | A 관리, 공통 |
 | `mission_manager` | A |
+| `experiments/lidar_occlusion/` (LiDAR 기둥 음영 SIM) | A |
 | 전역 플래너 연구 코드·설정 | B |
 | `route_optimizer` | C |
 | `amr_bringup` | C |
