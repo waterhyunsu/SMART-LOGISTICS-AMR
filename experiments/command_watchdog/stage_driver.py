@@ -1,0 +1,177 @@
+"""Build inputs for a separate, version-checked Jazzy Waffle Pi experiment."""
+import argparse
+import hashlib
+from pathlib import Path
+import shutil
+
+HERE = Path(__file__).resolve().parent
+BASE = {
+    'src/turtlebot3.cpp': 'b9320febf38e78f480b9a94a702f19ba24554703d190a406686437b220e935a4',
+    'include/turtlebot3_node/turtlebot3.hpp': '8de3d0f0ff11a6e36e713a607846b51b14c9098f7c6a90ffabdf98397892adda',
+    'src/dynamixel_sdk_wrapper.cpp': '0082a155ffb6b60f1f8f2f703fc67f2d8ad5f37e0d4e52f66777915577476e1c',
+    'src/node_main.cpp': '5104933c393f32e2944e9f361ae8e52e72ed93c970a41e8ba8063cb1776598f2',
+    'include/turtlebot3_node/control_table.hpp': '582f3fa1888e206a20c28dd5cc255645b566ebe8548057317c598e0eb61e5aee',
+    'include/turtlebot3_node/dynamixel_sdk_wrapper.hpp': 'ddf4f7a3185712ec80b3ff066a504a1c918602d8581d115ef13bd66ff8528783',
+    'src/devices/motor_power.cpp': 'db5cbc2070cd94727ed41d9bfd7dc11656440378c793732693b4f690c858acc2',
+    'CMakeLists.txt': '8ae4bbefa884afb98263a0069383e22604cfd5ab94dea6175c0c96dd4e7d5795',
+}
+
+
+def replace(path, old, new):
+    text = path.read_text()
+    if text.count(old) != 1:
+        raise ValueError(f"Unexpected driver layout in {path}")
+    path.write_text(text.replace(old, new))
+
+
+def stage(src, dest, hardware=False):
+    if dest.resolve().is_relative_to(src.resolve()):
+        raise ValueError('Use a new workspace outside the source package')
+    for name, expected in BASE.items():
+        if hashlib.sha256((src/name).read_bytes()).hexdigest() != expected:
+            raise ValueError(f'Unreviewed driver version: {name}')
+    dest.mkdir(parents=True, exist_ok=False)
+    for name in ('src', 'include', 'param'):
+        shutil.copytree(src/name, dest/name)
+    for name in ('package.xml', 'CMakeLists.txt'):
+        shutil.copyfile(src/name, dest/name)
+    inc = dest/'include/turtlebot3_node'
+    for name in ('watchdog.hpp', 'driver_guard.hpp'):
+        shutil.copyfile(HERE/name, inc/name)
+    main = dest/'src/node_main.cpp'
+    # Never fall back to a real device if a test argument is missed.
+    replace(main, 'std::string usb_port = "/dev/ttyACM0";', 'std::string usb_port;')
+    port = ('usb_port != "/dev/ttyACM0"' if hardware else
+            'usb_port.rfind("/dev/pts/", 0) != 0 || usb_port.size() <= 9 || '
+            'usb_port.find_first_not_of("0123456789", 9) != std::string::npos')
+    replace(main, '  rclcpp::executors::SingleThreadedExecutor executor;',
+            '  if (' + port + ') return 42;\n  rclcpp::executors::SingleThreadedExecutor executor;')
+    # The worker and the ROS driver share the same protected SDK connection.
+    sdk = inc/'dynamixel_sdk_wrapper.hpp'
+    replace(sdk, '#include <mutex>', '#include <mutex>\n#include <atomic>')
+    replace(sdk, '  bool is_connected_to_device();', '''  bool is_connected_to_device();
+  std::atomic<bool> guard_fault{false};
+  template<typename Select>
+  bool write_guarded(Select select) {
+    uint8_t data[24] = {};
+    std::lock_guard<std::mutex> lock(sdk_mutex_);
+    select(data);
+    const bool ok = transmit(device_.id, 150, sizeof(data), data, nullptr);
+    if (!ok) guard_fault = true;
+    return ok;
+  }
+  template<typename Healthy>
+  void heartbeat_if(Healthy healthy, uint8_t count) {
+    std::lock_guard<std::mutex> lock(sdk_mutex_);
+    if (!guard_fault && healthy() && !transmit(device_.id, 19, 1, &count, nullptr)) {
+      guard_fault = true;
+    }
+  }''')
+    replace(sdk, '  bool write_register(', '''  bool transmit(uint8_t, uint16_t, uint16_t, uint8_t *, const char **);
+  bool write_register(''')
+    cpp = dest/'src/dynamixel_sdk_wrapper.cpp'
+    # There is exactly one OpenCR per trial process. Once a transaction is lost,
+    # a late reply must never be consumed as the reply to a later operation.
+    replace(cpp, 'using robotis::turtlebot3::DynamixelSDKWrapper;', '''
+using robotis::turtlebot3::DynamixelSDKWrapper;
+namespace {
+std::atomic<bool> serial_failed{false};  // Latched for the entire process.
+}
+''')
+    replace(cpp, '  int32_t dxl_comm_result = COMM_RX_FAIL;', '''  if (serial_failed) {
+    if (log) *log = "Serial fault latched";
+    return false;
+  }
+  int32_t dxl_comm_result = COMM_RX_FAIL;''')
+    replace(cpp, '  int32_t dxl_comm_result = COMM_TX_FAIL;', '''  const bool ok = transmit(id, address, length, data, log);
+  if (!ok) guard_fault = true;
+  return ok;
+}
+
+bool DynamixelSDKWrapper::transmit(
+  uint8_t id, uint16_t address, uint16_t length, uint8_t * data, const char ** log)
+{
+  if (serial_failed) {
+    // Best effort only. Never read an ACK or report success on this link again.
+    if (((address == 150 && length == 24) || (address == 149 && length == 1)) &&
+        std::all_of(data, data + length, [](uint8_t b) {return b == 0;})) {
+      packetHandler_->writeTxOnly(portHandler_, id, address, length, data);
+    }
+    if (log) *log = "Serial fault latched";
+    return false;
+  }
+  int32_t dxl_comm_result = COMM_TX_FAIL;''')
+    replace(cpp, '    LOG_ERROR("DynamixelSDKWrapper", "Failed to read[%s]", log);',
+            '    guard_fault = true;\n    LOG_ERROR("DynamixelSDKWrapper", "Failed to read[%s]", log);')
+    text = cpp.read_text()
+    start = text.index('bool DynamixelSDKWrapper::read_register(')
+    failures = '    return false;'
+    if text[start:].count(failures) != 6:
+        raise ValueError('Unexpected SDK failure paths')
+    cpp.write_text(text[:start] + text[start:].replace(
+        failures, '    guard_fault = true;\n    serial_failed = true;\n    return false;'))
+    replace(cpp, '    *msg = "Failed to write data" + std::string(log);',
+            '    guard_fault = true;\n    *msg = "Failed to write data" + std::string(log);')
+    # No torque-on request is permitted in the trial. Off also revokes the approval.
+    replace(dest/'src/devices/motor_power.cpp', '  res->success = dxl_sdk_wrapper_->set_data_to_device(',
+            '''  dxl_sdk_wrapper_->guard_fault = true;
+  if (req.data) {
+    res->success = false;
+    res->message = "Trial driver does not enable torque";
+    return;
+  }
+  res->success = dxl_sdk_wrapper_->set_data_to_device(''')
+    node = inc/'turtlebot3.hpp'
+    replace(node, '#include "turtlebot3_node/twist_subscriber.hpp"',
+            '#include "turtlebot3_node/driver_guard.hpp"')
+    replace(node, '  std::unique_ptr<TwistSubscriber> cmd_vel_sub_;',
+            '  std::unique_ptr<moveit_guard::DriverGuard> guard_;')
+    cpp = dest/'src/turtlebot3.cpp'
+    # cmd_vel_callback is the last function in this exact, checked source.
+    cpp.write_text(cpp.read_text().split('void TurtleBot3::cmd_vel_callback()')[0] +
+                   '''void TurtleBot3::cmd_vel_callback()
+{
+  guard_ = std::make_unique<moveit_guard::DriverGuard>(*this, *dxl_sdk_wrapper_);
+}
+''')
+    replace(cpp, '      for (const auto & sensor : sensors_) {',
+            '''      if (!guard_->feedback()) {
+        RCLCPP_ERROR(this->get_logger(), "Stale OpenCR feedback; trial locked");
+        return;
+      }
+      for (const auto & sensor : sensors_) {''')
+    # OpenCR calibrates at power-up. Its extra calibration write can block
+    # longer than a serial transaction. Never exempt it from the watchdog.
+    text = cpp.read_text()
+    start = text.index('    std::string sdk_msg;', text.index('void TurtleBot3::check_device_status()'))
+    end = text.index('  } else {', start)
+    cpp.write_text(text[:start] + '''    if (!dxl_sdk_wrapper_->write_guarded([](uint8_t *) {})) {
+      throw std::runtime_error("Initial zero not acknowledged");
+    }
+    dxl_sdk_wrapper_->read_data_set();
+    if (dxl_sdk_wrapper_->guard_fault ||
+        dxl_sdk_wrapper_->get_data_from_device<uint8_t>(59, 1) != 0) {
+      throw std::runtime_error("Initial read failed or IMU calibration in progress");
+    }
+    RCLCPP_INFO(this->get_logger(), "Using existing OpenCR gyro calibration");
+''' + text[end:])
+    replace(cpp, '  parameter_event_callback();', '  // No dynamic motor tuning in the trial.')
+    replace(cpp, '''  devices_["reset"] =
+    new devices::Reset(node_handle_, dxl_sdk_wrapper_, "reset");''',
+            '  // No IMU reset while the trial driver is active.')
+    text = cpp.read_text()
+    start = text.index('      std::string msg;', text.index('void TurtleBot3::heartbeat_timer('))
+    end = text.index('      count++;', start)
+    cpp.write_text(text[:start] + '''      dxl_sdk_wrapper_->heartbeat_if(
+        [this] {return guard_->healthy();}, count);
+''' + text[end:])
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source', type=Path)
+    parser.add_argument('destination', type=Path)
+    parser.add_argument('--hardware-build', action='store_true',
+                        help='Prepare a separate hardware build for team review only')
+    args = parser.parse_args()
+    stage(args.source, args.destination, args.hardware_build)

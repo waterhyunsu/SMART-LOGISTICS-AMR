@@ -1,0 +1,137 @@
+"""PTY-only OpenCR stand-in for the Waffle Pi driver's DYNAMIXEL 2.0 reads/writes.
+
+No hardware port or ROS graph is opened. Logs record packets received, not
+physical motion. The registers model a stationary, level robot.
+"""
+import os
+import pty
+import select
+import struct
+import threading
+import time
+import tty
+
+_HEADER = b"\xff\xff\xfd\x00"
+_MARK = _HEADER[:3]
+_ID = 200
+
+
+def _crc(data):
+    """DYNAMIXEL Protocol 2.0 CRC-16, over the stuffed wire packet."""
+    value = 0
+    for byte in data:
+        value ^= byte << 8
+        for _ in range(8):
+            value = ((value << 1) ^ (0x8005 if value & 0x8000 else 0)) & 0xffff
+    return value
+
+
+def _status(data=b"", error=0):
+    body = (bytes((0x55, error)) + data).replace(_MARK, _MARK + b"\xfd")
+    wire = _HEADER + struct.pack("<BH", _ID, len(body) + 2) + body
+    return wire + struct.pack("<H", _crc(wire))
+
+
+class MockOpenCR:
+    """Create a fresh PTY pair in a with block. Pass only board.port to the test."""
+
+    def __init__(self):
+        self.commands = []
+        self.heartbeats = []
+        self.drop_writes = False
+        self.delay_read = 0
+        self.freeze_clock = False
+        self._stop = threading.Event()
+        self._memory = bytearray(256)
+        self._memory[7] = _ID
+        self._memory[149] = 1  # Mock torque flag only. Both speed registers stay zero.
+        struct.pack_into("<ii", self._memory, 42, 1220, 85)
+        struct.pack_into("<f", self._memory, 80, 9.81)
+        struct.pack_into("<f", self._memory, 96, 1.0)
+
+    def set_mock_torque(self, enabled):
+        self._memory[149] = int(enabled)
+
+    def __enter__(self):
+        if hasattr(self, "_thread"):
+            raise RuntimeError("Use a fresh MockOpenCR for each test")
+        self._master, self._slave = pty.openpty()
+        try:
+            tty.setraw(self._slave)
+            self.port = os.ttyname(self._slave)
+            self._start = time.monotonic_ns()
+            self._thread = threading.Thread(target=self._serve, daemon=True)
+            self._thread.start()
+            return self
+        except BaseException:
+            os.close(self._master)
+            os.close(self._slave)
+            raise
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join()
+        os.close(self._master)
+        os.close(self._slave)
+
+    def _serve(self):
+        pending = bytearray()
+        while not self._stop.is_set():
+            if not select.select([self._master], [], [], .05)[0]:
+                continue
+            pending.extend(os.read(self._master, 4096))
+            while len(pending) >= 7:
+                start = pending.find(_HEADER)
+                if start < 0:
+                    del pending[:-3]
+                    break
+                del pending[:start]
+                if len(pending) < 7:
+                    break
+                size = struct.unpack_from("<H", pending, 5)[0]
+                if not 3 <= size <= 512:
+                    del pending[0]
+                    continue
+                end = 7 + size
+                if len(pending) < end:
+                    break
+                wire = bytes(pending[:end])
+                del pending[:end]
+                if wire[4] != _ID or _crc(wire[:-2]) != int.from_bytes(wire[-2:], "little"):
+                    continue
+                body = wire[7:-2].replace(_MARK + b"\xfd", _MARK)
+                reply = self._handle(body[0], body[1:])
+                if reply and select.select([], [self._master], [], .05)[1]:
+                    os.write(self._master, reply)
+
+    def _handle(self, instruction, params):
+        memory = self._memory
+        if instruction == 2 and len(params) == 4:
+            if self.delay_read:
+                delay, self.delay_read = self.delay_read, 0
+                time.sleep(delay)
+            address, length = struct.unpack("<HH", params)
+            if not length or address + length > len(memory):
+                return _status(error=4)
+            us = (time.monotonic_ns() - self._start) // 1000
+            if not self.freeze_clock:
+                struct.pack_into("<II", memory, 10, (us // 1000) & 0xffffffff, us & 0xffffffff)
+            return _status(memory[address:address + length])
+        if instruction == 3 and len(params) >= 3:
+            address = struct.unpack_from("<H", params)[0]
+            data = params[2:]
+            if address + len(data) > len(memory):
+                return _status(error=4)
+            if address == 150:
+                if len(data) != 24:
+                    return _status(error=5)
+                linear, angular = struct.unpack("<i16xi", data)
+                self.commands.append((time.monotonic(), linear, angular))
+            if address == 19:
+                self.heartbeats.append(time.monotonic())
+            memory[address:address + len(data)] = data
+            # Lost acknowledgment: the write may already have taken effect.
+            if self.drop_writes and address == 150:
+                return None
+            return _status()
+        return _status(error=5 if instruction in (2, 3) else 2)
