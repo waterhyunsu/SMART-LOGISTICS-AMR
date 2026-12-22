@@ -98,3 +98,18 @@ html, body, button { touch-action: manipulation; -webkit-tap-highlight-color: tr
   .log .side { display: grid; grid-template-columns: 1fr 1fr; border-right: 0; border-bottom: 1px solid var(--line); }
   .log li { grid-template-columns: 64px minmax(0, 1fr) auto; column-gap: 8px; overflow-wrap: anywhere; }
 }
+
+.navbtn { display: flex; align-items: center; justify-content: center; height: 56px; margin-top: 10px; border-radius: 14px; border: 2px solid #93c5fd; background: #eff6ff; color: #1d4ed8; font-size: 20px; font-weight: 800; text-decoration: none; }
+.navbtn.hide { display: none; }
+
+/* 무적재 이동: 짐이 없을 때 인계 화면 본문 자리에 이동 조작을 띄운다 */
+.navframe { flex: 1; width: 100%; border: 0; min-height: 0; }
+.navframe.hide { display: none; }
+body.navmode main { display: none; }
+
+/* MOCK 전용: 센서 흉내 페이지로 (실제 센서·실차에는 없음) */
+.mocksens { font-size: 13px; font-weight: 800; color: #b45309; background: #fdf1dc; border-radius: 7px; padding: 3px 9px; text-decoration: none; white-space: nowrap; }
+.mocksens.hide { display: none; }
+/* 인계 화면(메인)에서 무적재 이동을 펼치는 버튼 */
+.btn.navgo { height: 64px; font-size: 22px; background: #eff6ff; color: #1d4ed8; border: 2px solid #93c5fd; }
+.btn.navgo.hide { display: none; }

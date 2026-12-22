@@ -125,6 +125,10 @@ function view(j, a) {
     if (rk.kind === 'slot_cleared' || (rk.kind === 'generic' && H.recSawSlot)) return { ...V, where: ['bad', `${at}주행 정지 · 칸 정상`],
       say: '관제 담당자에게<br>알려 주세요', sub: '칸은 원래대로 돌아왔지만 A가 아직 주행 정지를 풀지 않았어요. 웹에서는 다시 출발시킬 수 없습니다.',
       btn: ['locked', '관제 확인 대기'], note: '다시 안내할 때까지 칸에 가방을 넣거나 꺼내지 마세요.', nc: 'bad' };
+    // A 재시작으로 운행 기록·위치를 잃음 (#56) — 저절로 풀리지 않음, 인계 잠금
+    if (rk.kind === 'restart') return { ...V, where: ['bad', '운행 멈춤 · 로봇 위치 미확인'], say: '관제 담당자에게<br>알려 주세요',
+      sub: `로봇 시스템이 다시 시작돼 이전 운행 기록과 로봇 위치를 잃었어요. 확인 전까지 적재·하역을 할 수 없어요.${keep}`,
+      btn: ['locked', '관제 확인 대기'], note: '기다려도 저절로 풀리지 않습니다. 관제 담당자가 정리하면 이 화면이 바뀝니다.', nc: 'bad' };
     // 모든 인계 뒤 HOME 복귀 중 정지 (주행 실패 등) — 현장에서 할 일 없음
     if (rk.kind === 'home') return { ...V, where: ['bad', 'HOME 복귀 정지'], say: 'HOME 복귀가<br>멈췄습니다',
       sub: '모든 가방은 전달했어요. 관제 담당자에게 알려 주세요.', btn: ['locked', '관제 확인 대기'], note: '이 화면에서 할 일은 없습니다.', nc: 'bad' };
@@ -136,7 +140,13 @@ function view(j, a) {
     return { ...V, where: ['warn', `${at}복구 확인 중`], say: '잠시<br>기다려 주세요', sub: `A가 로봇의 도착 기록을 확인하고 있어요.${keep}`,
       btn: ['locked', '복구 확인 중'], note: '보통 몇 초 안에 끝납니다.', nc: 'warn', dim: true };
   }
-  if (j.phase === 'completed') return { ...V, where: ['', '운행 종료'], say: '모든 인계가<br>끝났습니다', sub: '로봇이 HOME에 도착했습니다.' };
+  if (j.phase === 'completed') {
+    const left = (a.bag_slots?.occupied || []).map((o, i) => (o !== false ? i + 1 : 0)).filter(Boolean);
+    return left.length
+      ? { ...V, where: ['warn', '운행 종료 · 적재함 확인'], say: `${left.join('·')}번 칸을<br>비워 주세요`,
+          sub: '칸에 물건이 감지됐거나 센서 값을 알 수 없어요. 비우면 무적재 이동이 열립니다.', nc: 'warn' }
+      : { ...V, where: ['', '운행 종료'], say: '모든 인계가<br>끝났습니다', sub: '로봇이 HOME에 도착했습니다.' };
+  }
   if (motionUnconfirmed(a)) return { ...V, where: ['warn', `${esc(wp)} · 실행 미승인`],
     say: KO.motion_unknown, sub: '관제 담당자에게 알려 주세요. 확인 전까지 가방을 그대로 두세요.' };
   // 출발 전 · 이동 중 · 다음 목표 준비 중: 적재함이 배정과 다르면 A가 출발을 막는다 → 무엇을 해야 하는지 먼저 안내
@@ -158,6 +168,11 @@ function view(j, a) {
         say: `<b>${unknown.n}번 칸</b>을<br>확인해 주세요`, sub: '센서 신호를 받지 못했어요. 관제 담당자에게 알려 주세요.',
         note: '센서가 확인되면 출발할 수 있습니다.', nc: 'warn' };
     }
+  }
+  if (j.phase === 'idle') {   // 주문이 없는데 칸에 물건이 남음 (다음 운행이 열린 뒤 등) — 무적재 이동도 잠기므로 이유를 보인다
+    const left = (a.bag_slots?.occupied || []).map((o, i) => (o !== false ? i + 1 : 0)).filter(Boolean);
+    if (left.length) return { ...V, where: ['warn', '대기 중 · 적재함 확인'], say: `${left.join('·')}번 칸을<br>비워 주세요`,
+      sub: '진행 중인 주문이 없는데 칸에 물건이 감지됐거나 센서 값을 알 수 없어요. 비우면 무적재 이동이 열립니다.', nc: 'warn' };
   }
   if (j.phase === 'idle' || j.phase === 'not_run') return { ...V, where: ['move', j.phase === 'idle' ? '대기 중' : '출발 대기'],
     say: j.phase === 'idle' ? '진행 중인<br>주문이 없습니다' : '관제에서 실행하면<br>출발합니다', sub: '로봇이 도착하면 이 화면에서 안내합니다.' };
@@ -232,6 +247,12 @@ function view(j, a) {
 }
 const sayAsk = (j, t) => (j.step.kind === 'PICKUP' ? `<b>${t}번 칸</b>에<br>실으셨나요?` : `<b>${t}번 칸</b>에서<br>꺼내셨나요?`);
 
+function cargoEmpty(a) {   // 적재를 마쳤는데 하역 안 한 주문이 없고, 칸 배정·센서에 짐이 없음 (센서 값 모름이면 비었다고 보지 않음)
+  const st = a.steps || [], done = (job, kind) => st.some((x) => x.job_id === job && x.kind === kind && x.status === 'completed');
+  if (st.some((x) => x.kind === 'PICKUP' && done(x.job_id, 'PICKUP') && !done(x.job_id, 'DROPOFF'))) return false;
+  const b = a.bag_slots;
+  return !b || (!(b.jobs || []).some((x) => x) && !(b.occupied || []).some((x) => x !== false));
+}
 function render() {
   const s = H.snap; if (!s) return;
   if (s.a_connected) H.last = s.a_state || {};
@@ -269,6 +290,25 @@ function render() {
       : v.resume ? () => sendResume(a.mission_id, v.resume) : null;   // 이전 핸들러 교체
   } else { b.onclick = null; b.disabled = true; }
   $$('note').className = `note ${v.nc}`; $$('note').textContent = v.note;
+  // 물류가 없거나 끝났고 적재함이 비었을 때만 이 화면에 무적재 이동 조작을 띄운다 (짐이 있거나 물류 운행 중이면 인계 화면)
+  // 무적재 이동이 진행 중이면(취소 버튼이 필요) 센서가 잠깐 흔들려도 내리지 않는다
+  const f = $$('navframe');
+  let navBusy = false;
+  try { navBusy = !!f.contentWindow?.navBusy; } catch { /* 아직 없음 */ }
+  const navOk = !!(s.a_connected && H.ws && ['idle', 'not_run', 'completed'].includes(j.phase) && (cargoEmpty(a) || navBusy));   // 주문 등록만(실행 전)은 허용 — 등록 ≠ 실행
+  if (navOk && !f.getAttribute('src')) f.src = '/navigate?embed=1';   // 미리 불러 두기만 (숨김) — 진행 중 이동 여부를 알기 위해
+  // 메인은 인계 화면. 무적재 이동은 버튼을 눌러야 같은 화면 안에 펼친다 (새 창 없음)
+  if (navBusy) H.navOpen = true;    // 이동 중(다른 기기 요청 포함)이면 펼쳐 둔다 — 결과·취소 버튼이 보여야 함
+  if (!navOk) H.navOpen = false;    // 물류 시작·짐 감지·연결 끊김이면 인계 화면으로
+  const show = navOk && !!H.navOpen;
+  f.classList.toggle('hide', !show);
+  document.body.classList.toggle('navmode', show);
+  document.querySelector('header .title').textContent = show ? '무적재 이동' : '수하물 인계';
+  const go = $$('navgo');
+  go.classList.toggle('hide', !navOk || show || !!v.btn);   // 인계 버튼이 있으면 그게 먼저
+  go.onclick = () => { H.navOpen = true; render(); };
+  // 돌아가기 버튼은 이동 조작 안(이동 요청 아래)에 있다 — 이동 중에는 그 자리에 '이동 취소'가 나오고 접히지 않는다
+  window.navClose = () => { let busy = false; try { busy = !!f.contentWindow?.navBusy; } catch { /* 없음 */ } if (!busy) { H.navOpen = false; render(); } };
   if (!$$('log').classList.contains('hide')) renderLog(s, a, j);
 }
 
@@ -356,3 +396,14 @@ $$('logbtn').onclick = () => { $$('log').classList.remove('hide'); render(); };
 $$('log-close').onclick = () => { $$('log').classList.add('hide'); };
 
 connect();
+
+// MOCK 에서 센서 자동 변경이 꺼져 있으면(가방 넣기/꺼내기를 사람이 흉내) 머리줄에 센서 페이지 바로가기
+(async () => {
+  try {
+    const cfg = await (await fetch('/api/config')).json();
+    if (cfg.run_mode !== 'MOCK') return;
+    const r = await fetch('/api/mock/sensors', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    const j = await r.json();
+    if (r.ok && j.auto === false) document.getElementById('mocksens').classList.remove('hide');
+  } catch { /* 없으면 표시 안 함 */ }
+})();
