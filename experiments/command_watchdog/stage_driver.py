@@ -145,15 +145,29 @@ bool DynamixelSDKWrapper::transmit(
     replace(node, '#include "turtlebot3_node/twist_subscriber.hpp"',
             '#include "turtlebot3_node/driver_guard.hpp"')
     replace(node, '  std::unique_ptr<TwistSubscriber> cmd_vel_sub_;',
-            '  std::unique_ptr<moveit_guard::DriverGuard> guard_;')
+            '''  int64_t initial_read_started_ = 0;
+  bool first_periodic_read_ = true;
+  std::unique_ptr<moveit_guard::DriverGuard> guard_;''')
     cpp = dest/'src/turtlebot3.cpp'
     # cmd_vel_callback is the last function in this exact, checked source.
     cpp.write_text(cpp.read_text().split('void TurtleBot3::cmd_vel_callback()')[0] +
                    '''void TurtleBot3::cmd_vel_callback()
 {
-  guard_ = std::make_unique<moveit_guard::DriverGuard>(*this, *dxl_sdk_wrapper_);
+  guard_ = std::make_unique<moveit_guard::DriverGuard>(
+    *this, *dxl_sdk_wrapper_, initial_read_started_);
 }
 ''')
+    # add_sensors() reads the board before constructing JointState and the
+    # services. The guard must age this baseline from the original transaction.
+    replace(cpp, '''  dxl_sdk_wrapper_->read_data_set();
+  sensors_.push_back(''', '''  initial_read_started_ = moveit_guard::sample().mono;
+  dxl_sdk_wrapper_->read_data_set();
+  if (dxl_sdk_wrapper_->guard_fault) {
+    throw std::runtime_error("Initial joint state read failed");
+  }
+  sensors_.push_back(''')
+    # The controller is constructed after this timer starts. Keep the first
+    # overdue read, then base the next deadline on that successful read once.
     replace(cpp, '      rclcpp::Time now = this->now();', '''      guard_->check_sources(*this);
       const auto read_started = moveit_guard::sample().mono;
       rclcpp::Time now = this->now();''')
@@ -161,6 +175,10 @@ bool DynamixelSDKWrapper::transmit(
             '''      if (!guard_->feedback(read_started, now.nanoseconds())) {
         RCLCPP_ERROR(this->get_logger(), "Stale OpenCR feedback; trial locked");
         return;
+      }
+      if (first_periodic_read_) {
+        publish_timer_->reset();
+        first_periodic_read_ = false;
       }
       for (const auto & sensor : sensors_) {''')
     # OpenCR calibrates at power-up. Its extra calibration write can block

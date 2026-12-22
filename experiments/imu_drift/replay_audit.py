@@ -24,7 +24,7 @@ def _stream(key, records):
     return samples
 
 
-def replay(capture, *, driver_start=False):
+def replay(capture, *, driver_start=False, turns=False):
     """Preserve the recorded timestamps. Only startup captures have a known origin."""
     if not isinstance(capture, dict) or not isinstance(capture.get('data'), dict):
         raise ValueError('missing capture data')
@@ -48,7 +48,11 @@ def replay(capture, *, driver_start=False):
         error = remainder(odom_delta-imu_delta, 2*pi)
         metadata['startup_tracking_error_deg'] = abs(degrees(error))
         rows = {k: {t: stream[t] for t in stamps[1:]} for k, stream in rows.items()}
-    return {**metadata, **compare(rows)}
+    result = {**metadata, **compare(rows)}
+    if turns:
+        from .turn_replay import analyze
+        result['turn_report'] = analyze(capture, rows, result['intervals'])
+    return result
 
 
 def main():
@@ -56,9 +60,12 @@ def main():
     parser.add_argument('capture', type=Path)
     parser.add_argument('--driver-start', action='store_true',
                         help='report the first interval separately for a known cold start')
+    parser.add_argument('--turns', action='store_true',
+                        help='separate guarded wheel motion from settled wall comparisons')
     args = parser.parse_args()
     try:
-        result = replay(json.loads(args.capture.read_text()), driver_start=args.driver_start)
+        result = replay(json.loads(args.capture.read_text()),
+                        driver_start=args.driver_start, turns=args.turns)
         print(json.dumps(result, allow_nan=False))
         return 0 if result['status'] == 'correction_observed' else 2
     except (ValueError, OverflowError, OSError) as error:

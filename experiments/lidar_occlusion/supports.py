@@ -1,7 +1,7 @@
 """Separate measured self returns in the perception view, never in the stop path."""
 from dataclasses import dataclass, replace
 from itertools import pairwise
-from math import atan2, cos, degrees, hypot, isfinite, nan, radians, sin, sqrt
+from math import atan2, cos, degrees, hypot, nan, radians, sin, sqrt
 
 from .field import MIN_M, NEAR_M, TURN_EPS_DEG
 from .occlusion import Scan, Sector, observe, post, wrap
@@ -14,6 +14,7 @@ class Support:
     forward: float
     left: float
     diameter: float
+    uncertainty_m: float = 0.  # bound on centre displacement plus radius error
 
     def __post_init__(self):
         d = hypot(self.forward, self.left)
@@ -21,33 +22,52 @@ class Support:
         # centimetre/mm input mistakes rather than generating a wide mask.
         if not (0 < self.diameter <= .02 and self.diameter < d <= NEAR_M):
             raise ValueError("expected a measured Waffle Pi support in metres")
+        if not 0 <= self.uncertainty_m < d - self.diameter / 2:
+            raise ValueError("invalid support survey uncertainty")
 
     @property
     def shadow(self):
         return post(degrees(atan2(self.left, self.forward)),
-                    hypot(self.forward, self.left), self.diameter)
+                    hypot(self.forward, self.left), self.diameter + 2 * self.uncertainty_m)
 
     def contains_return(self, angle, distance):
-        """Strict ray/disc intersection, without expanding into free space."""
+        """True only inside the post for every allowed survey error."""
+        return self._region(angle, distance) == "core"
+
+    def _region(self, angle, distance):
+        """Classify the endpoint against the outer and inner survey discs."""
         a = radians(angle)
         along = self.forward * cos(a) + self.left * sin(a)
-        across = self.left * cos(a) - self.forward * sin(a)
-        half_chord_sq = (.5 * self.diameter)**2 - across**2
-        if along <= 0 or half_chord_sq <= 0:
-            return False
-        half = sqrt(half_chord_sq)
-        # Only allow a floating-point roundoff margin. Never subtract the
-        # sensor's ±10 mm accuracy from the predicted near face.
-        entry = along - half
-        return entry - 1e-8 <= distance <= min(along + half, entry + .010) + 1e-8
+        across = abs(self.left * cos(a) - self.forward * sin(a))
+        outer = .5 * self.diameter + self.uncertainty_m
+        if along <= 0 or across > outer:
+            return None
+        half = sqrt(outer**2 - across**2)
+        earliest = along - half
+        # Only tolerate float32 roundoff at the measured range.
+        if not earliest - 1e-8 <= distance <= along + half + 1e-8:
+            return None
+
+        inner = .5 * self.diameter - self.uncertainty_m
+        if across >= inner:
+            return "uncertain"
+        half = sqrt(inner**2 - across**2)
+        # Use the latest possible near face and cap depth at 10 mm
+        # from the earliest possible face. Never expand toward the laser.
+        if along - half - 1e-8 <= distance <= min(along + half, earliest + .010) + 1e-8:
+            return "core"
+        return "uncertain"
 
 
 @dataclass(frozen=True)
 class SupportReview:
+    raw: Scan
     view: Scan
     shadows: tuple[Sector, ...]
     self_hits: tuple[int, ...]
     candidate_pair: tuple[int, ...]
+    near_hits: tuple[int, ...]
+    ambiguous_hits: tuple[int, ...]
 
     @property
     def motion_authorized(self):
@@ -57,11 +77,10 @@ class SupportReview:
         return observe(self.view, target, self.shadows, limit_m)
 
 
-def _rear_pair(scan):
+def _rear_pair(scan, near_hits):
     """Diagnostic signature from the field recordings. Never a rejection rule."""
-    near = [(i, wrap(scan.angle(i)), round(value * 1000))
-            for i, value in enumerate(scan.ranges)
-            if scan.valid(value) and value <= NEAR_M and 117 <= wrap(scan.angle(i)) <= 127]
+    near = [(i, wrap(scan.angle(i)), round(scan.ranges[i] * 1000)) for i in near_hits
+            if 117 <= wrap(scan.angle(i)) <= 127]
     if scan.full_turn and near:
         near.append(near[0])
     # An extra return before or after a pair must not make it eligible
@@ -76,18 +95,17 @@ def _rear_pair(scan):
 
 
 def review(scan: Scan, supports=(), *, shadows=()):
-    """Use only surveyed posts. An empty survey preserves all raw returns.
+    """Keep all raw evidence. Separate only isolated, unambiguous survey hits.
 
-    A near cluster can be a real obstacle crossing a post. Only an isolated
-    return bounded by two valid, distant beams may be marked unobserved.
-    The observer still treats any remaining obstacle as higher priority.
+    A near cluster can be a real obstacle crossing a post. Both adjacent
+    beams must be valid and distant before a match can become unobserved.
     """
+    if not isinstance(scan.ranges, tuple):
+        scan = replace(scan, ranges=tuple(scan.ranges))
     supports = tuple(supports)
-    pair = _rear_pair(scan)
+    near = tuple(i for i, r in enumerate(scan.ranges) if scan.valid(r) and r <= NEAR_M)
+    pair = _rear_pair(scan, near)
     sectors = tuple(shadows) + tuple(s.shadow for s in supports)
-    if not supports:
-        return SupportReview(scan, sectors, (), pair)
-
     n = len(scan.ranges)
 
     def distant(index):
@@ -96,17 +114,23 @@ def review(scan: Scan, supports=(), *, shadows=()):
         value = scan.ranges[index % n]
         return scan.valid(value) and value > NEAR_M
 
-    hits = []
-    for i, value in enumerate(scan.ranges):
-        if (i in pair or not scan.valid(value) or not MIN_M <= value <= NEAR_M
-                or not distant(i - 1) or not distant(i + 1)):
+    hits, ambiguous = [], []
+    for i in near:
+        value = scan.ranges[i]
+        regions = [s._region(scan.angle(i), value) for s in supports]
+        if not any(regions):
             continue
-        if sum(p.contains_return(scan.angle(i), value) for p in supports) == 1:
+        if (regions.count("core") == 1 and "uncertain" not in regions
+                and i not in pair and value >= MIN_M and distant(i - 1) and distant(i + 1)):
             hits.append(i)
+        else:
+            ambiguous.append(i)
 
+    view = scan
     if hits:
         ranges = list(scan.ranges)
         for i in hits:
             ranges[i] = nan
-        scan = replace(scan, ranges=tuple(ranges))
-    return SupportReview(scan, sectors, tuple(hits), pair)
+        view = replace(scan, ranges=tuple(ranges))
+    return SupportReview(raw=scan, view=view, shadows=sectors, self_hits=tuple(hits),
+                         candidate_pair=pair, near_hits=near, ambiguous_hits=tuple(ambiguous))

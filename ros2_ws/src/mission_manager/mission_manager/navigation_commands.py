@@ -117,7 +117,7 @@ class NavigationCommands:
     """
 
     def __init__(self, path, *, sample, dispatch, request_cancel, clock=monotonic,
-                 existing_only=False):
+                 existing_only=False, ledger_identity=None):
         self._lock = Lock()
         self._forwarded = None
         self._pending_review = None
@@ -135,12 +135,20 @@ class NavigationCommands:
             fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self._db = sqlite3.connect(path, check_same_thread=False, timeout=0.25)
             self._db.row_factory = sqlite3.Row
-            other_table = self._db.execute("""
-                SELECT 1 FROM sqlite_schema WHERE type='table'
-                AND name NOT IN ('navigation_commands', 'logistics_claim')
-                AND name NOT GLOB 'sqlite_*' LIMIT 1
-            """).fetchone()
-            if other_table:
+            tables = {r[0] for r in self._db.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")}
+            known = {'navigation_commands', 'logistics_claim'}
+            if ledger_identity is not None:
+                # Reject mismatches *before* the restart UPDATE. An old or unlabeled
+                # database cannot be adopted by a field or test session.
+                if not _code(ledger_identity) or existing_only:
+                    raise ValueError('invalid scoped ledger')
+                known.add('ledger_identity')
+                if tables:
+                    if tables != known or [r[0] for r in self._db.execute(
+                            'SELECT identity FROM ledger_identity')] != [ledger_identity]:
+                        raise ValueError('ledger identity mismatch')
+            if tables - known:
                 raise ValueError('use a dedicated MOCK database')
             if existing_only:
                 # A typo or an empty file must not create a second command ledger.
@@ -152,6 +160,10 @@ class NavigationCommands:
                 self._interrupted = claim['token'] if claim else None
                 return
             with self._db:
+                if ledger_identity is not None and not tables:
+                    self._db.execute('BEGIN IMMEDIATE')
+                    self._db.execute('CREATE TABLE ledger_identity (identity TEXT NOT NULL)')
+                    self._db.execute('INSERT INTO ledger_identity VALUES (?)', (ledger_identity,))
                 self._db.execute(_SCHEMA)
                 self._db.execute("""
                     CREATE TABLE IF NOT EXISTS logistics_claim (
@@ -177,6 +189,15 @@ class NavigationCommands:
                     self._db.close()
             finally:
                 self._file.close()
+
+    def last_arrival(self):
+        """Return only an independently completed last leg, never a live pose."""
+        with self._lock:
+            row = self._db.execute("""
+                SELECT state, waypoint_id FROM navigation_commands
+                WHERE reason IS NULL ORDER BY rowid DESC LIMIT 1
+            """).fetchone()
+            return row['waypoint_id'] if row and row['state'] == 'ARRIVED' else None
 
     def _find(self, key):
         return self._db.execute(

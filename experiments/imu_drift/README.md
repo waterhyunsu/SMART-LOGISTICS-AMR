@@ -95,3 +95,18 @@ python3 -m experiments.imu_drift.replay_audit "$CAPTURE"
 **드라이버 시작부터 전체를 저장한 기록에서만** `--driver-start`를 추가한다. 보정 출력 전의 원본 입력을 제외하고 보정 출력부터 끝까지 다섯 스트림의 시각이 모두 같아야 한다. 첫 /odom과 TF가 0인지 확인하고 첫 증분의 차이를 `startup_tracking_error_deg`로 별도 보고한다. 두 번째 공통 표본부터 상대각과 정지 대기를 다시 계산한다. `recorded_samples`는 원래 스트림별 표본 수, `samples`는 비교한 공통 표본 수다.
 
 실측 원본·좌표·접속 정보는 저장소에 넣지 않는다.
+
+## 회전 구간과 정착 후 누적 오차 대조
+
+기동부터 저장한 회전 기록으로 다음을 실행한다.
+
+```bash
+python3 -m experiments.imu_drift.replay_audit "$CAPTURE" --driver-start --turns
+```
+
+기존 다섯 스트림 외에 다음 배열을 사용한다.
+
+- `snapshots`는 출발 전과 각 회전 후 정착한 시점의 `raw`, `corrected`, `odom`, `wall` 방향각(°)이다. 같은 고정 벽과 같은 법선 방향을 사용한다. 각 회전은 180° 미만이다.
+- `segments`는 회전마다 [명령 시작 시각, 정지 요청 시각, 정지 지연 기록] 한 행이다. 시각은 양륜 수신과 같은 시계의 초 단위다. 지연 기록은 각도 계산에 사용하지 않는다.
+
+`turn_report.settled`는 정착 시점 간 벽 기준 상대 오차다. `moving`은 양륜 속도 중 하나라도 0이 아닌 연속 구간 직전부터 직후까지의 각도 변화다. 각 명령에 한 구간씩 대응하고 양쪽 경계에 속도 0 표본이 있어야 한다. `moving_total_deg`는 부호를 유지한 합이다. 회전 중 독립 기준이 없으므로 `moving_error_deg`는 null이다. `stationary_total_deg`는 감사기가 정지로 판정한 증분만 더하며 해당 구간이 없으면 null이다. 경계 기준이 서로 다르므로 정지·이동 합으로 정착 후 오차를 계산하지 않는다.

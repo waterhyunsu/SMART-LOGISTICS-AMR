@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <csignal>
 #include <cstring>
 #include <mutex>
@@ -48,6 +49,7 @@ class DriverGuard {
   int64_t sensor_at_ = 0;
   uint32_t board_ms_ = 0;
   bool torque_ = false;
+  bool feedback_failed_ = false;
   rclcpp::Subscription<Twist>::SharedPtr subscription_;
   rclcpp::Subscription<Imu>::SharedPtr imu_;
   rclcpp::Subscription<Odom>::SharedPtr odom_;
@@ -118,9 +120,12 @@ class DriverGuard {
   }
 
 public:
-  DriverGuard(rclcpp::Node & node, Device & device)
+  DriverGuard(rclcpp::Node & node, Device & device, int64_t initial_read_started)
   : device_(device) {
-    feedback(0, 0);
+    // The pre-executor read is only a baseline. It neither counts toward a
+    // stop nor gains extra lifetime while ROS publishers and services start.
+    if (initial_read_started <= 0 || initial_read_started > sample().mono) fault();
+    feedback(initial_read_started, 0);
     if (!node.declare_parameter<bool>("enable_stamped_cmd_vel", true) ||
         node.get_parameter("use_sim_time").as_bool()) {
       throw std::runtime_error("Guard requires stamped commands and a system clock");
@@ -229,15 +234,26 @@ public:
                         device_.get_data_from_device<uint8_t>(26, 1) == 0 &&
                         device_.get_data_from_device<uint8_t>(27, 1) == 0 &&
                         device_.get_data_from_device<int32_t>(42, 4) >= 1120;
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     const auto now = sample().mono;
-    const bool fresh = !sensor_at_ ||
-      (board_ms > board_ms_ && board_ms - board_ms_ < 180 && now-sensor_at_ < 180000000);
-    if (!torque || !usable || !fresh || device_.guard_fault) fault();
-    if (gate_.failed()) return false;
+    const auto timing = classify_feedback(board_ms_, board_ms, sensor_at_, now);
+    if (!torque || !usable || timing.reason || device_.guard_fault) fault();
+    if (gate_.failed()) {
+      // Later reads compare against a frozen baseline. Only the first
+      // rejection is diagnostic. Never log while holding the worker lock.
+      const bool first = !feedback_failed_;
+      feedback_failed_ = true;
+      lock.unlock();
+      if (first && timing.reason) {
+        RCLCPP_ERROR(rclcpp::get_logger("moveit_guard"),
+          "OpenCR reason=%s board_delta_ms=%" PRId64 " host_delta_ns=%" PRId64,
+          timing.reason, timing.board_delta_ms, timing.host_delta_ns);
+      }
+      return false;
+    }
     board_ms_ = board_ms;
     torque_ = torque;
-    sensor_at_ = now;
+    sensor_at_ = stamp ? now : read_started;
     if (stamp) telemetry_.produced(stamp);
     if (!gate_.moving() && !stop_.wheels(read_started, now, stopped, ticks)) gate_.reject();
     return true;

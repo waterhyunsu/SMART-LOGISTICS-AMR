@@ -1,0 +1,253 @@
+// In-memory trace tests. No ROS, serial writes, network or wall clock.
+#include "session.hpp"
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+
+using namespace moveit_guard::continuous;
+using moveit_guard::Time;
+using moveit_guard::Command;
+#define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (false)
+
+namespace {
+constexpr int64_t ms = 1000000;
+constexpr double pi = 3.141592653589793;
+const Binding sources{Goal{1}, Gid(24, 's'), {Gid(16, 'r'), Gid(16, 'w'),
+                      Gid(16, 'i'), Gid(16, 'o')}, Gid(16, 'l'), Gid(16, 'n')};
+bool zero(Command out) { return !out.linear && !out.angular; }
+
+struct Trial {
+  Session guard{sources};
+  Time now{2000*ms, 1000000*ms};
+  int64_t ack_at = 0;
+  double x = 0, yaw = 0;
+  std::array<int32_t,2> ticks{}, velocity{};
+  Input next(double v = 0, double w = 0) const {
+    Input in;
+    in.sources = sources;
+    in.publishers = 1;
+    in.active = in.unique_sensors = in.watchdog_ok = true;
+    in.interlocks_ok = in.clearance_ok = in.localized = true;
+    in.board_ok = in.torque_on = in.buttons_clear = in.telemetry_ok = true;
+    in.voltage_cv = 1200;
+    in.ack = guard.sequence();
+    in.ack_at = ack_at;
+    const auto stamp = now.wall - ms;
+    in.sample = Sample{now.mono-ms, static_cast<uint32_t>(now.mono/ms),
+                      stamp, stamp, stamp, ticks, velocity, x, 0, yaw};
+    in.scan = Scan{stamp, true, 0};
+    in.command = Twist{sources.goal, sources.sender, sources.navigator, stamp, v, w};
+    return in;
+  }
+  Command cycle(const Input & in) {
+    auto out = guard.step(now, in);
+    ack_at = now.mono + ms;
+    now.mono += 50*ms;
+    now.wall += 50*ms;
+    x += .0005*out.linear;
+    yaw = std::remainder(yaw + .0005*out.angular, 2*pi);
+    for (int i=0; i<2; ++i) {
+      velocity[i] = 12*out.linear + (i ? 2 : -2)*out.angular;
+      ticks[i] += velocity[i];
+    }
+    return out;
+  }
+  Input approve() const {
+    Input in = next();
+    in.manual = Approval{sources.goal, now.mono-ms};
+    return in;
+  }
+  void zeros(int count) {
+    for (int i=0; i<count; ++i) CHECK(zero(cycle(next())));
+  }
+  void start() {
+    zeros(5);
+    CHECK(zero(cycle(approve())));
+    CHECK(guard.state() == State::approved);
+    zeros(1);
+    CHECK(guard.state() == State::ready);
+    CHECK(cycle(next(.02)).linear == 2);
+  }
+  void ended(Reason r) {
+    CHECK(guard.state() == State::ended && guard.reason() == r);
+    zeros(6);
+    CHECK(zero(cycle(approve())));
+    CHECK(zero(cycle(next(.02))));
+    CHECK(guard.state() == State::ended && guard.reason() == r);
+  }
+};
+
+void valid_trace() {
+  Trial t;
+  t.start();
+  // Each command differs, including alternating curvature across zero.
+  for (int i=0; i<680; ++i) {
+    auto in=t.next(i%2 ? .02 : .03, i%2 ? .05 : -.04);
+    if (i%2) in.scan.reset();  // 10 Hz laser, 20 Hz feedback
+    const auto c=t.cycle(in);
+    CHECK(c.linear == (i%2 ? 2 : 3) && c.angular == (i%2 ? 5 : -4));
+  }
+  CHECK(t.guard.state()==State::driving);
+  CHECK(std::abs(t.x-.851)<1e-9);  // input integration only, not position truth
+  t.zeros(1);
+  t.ended(Reason::stop);
+  // Independent second attempt crosses +/- pi; distance/angle remain cumulative.
+  Trial u;
+  u.start();
+  for (int i=0;i<630;++i) CHECK(u.cycle(u.next(0,.1)).angular == 10);
+  for (int i=0;i<560;++i) CHECK(u.cycle(u.next(.03)).linear == 3);
+  for (int i=0;i<630;++i) CHECK(u.cycle(u.next(0,.1)).angular == 10);
+  u.zeros(1);
+  u.ended(Reason::stop);
+}
+
+void approvals() {
+  { Session empty({}); CHECK(zero(empty.step({1,1}, {}))); CHECK(empty.state()==State::ended); }
+  { Trial t; t.zeros(5); CHECK(zero(t.cycle(t.next(.02)))); t.ended(Reason::approval); }
+  { Trial t; t.zeros(4); CHECK(zero(t.cycle(t.approve()))); t.ended(Reason::approval); }
+  { Trial t; t.zeros(5); auto p=t.approve(); p.manual->requested-=100*ms;
+    CHECK(zero(t.cycle(p))); t.ended(Reason::approval); }
+  { Trial t; t.zeros(5); auto p=t.approve(); p.manual->goal[0]++;
+    CHECK(zero(t.cycle(p))); t.ended(Reason::approval); }
+  { Trial t; t.zeros(5); CHECK(zero(t.cycle(t.approve())));
+    CHECK(zero(t.cycle(t.next(.02)))); t.ended(Reason::approval); }
+  { Trial t; t.zeros(5); CHECK(zero(t.cycle(t.approve())));
+    t.zeros(16); t.ended(Reason::timeout); }
+  { Trial t; t.zeros(4); auto in=t.next(); in.sample->ticks[0]=3;
+    CHECK(zero(t.cycle(in))); t.ended(Reason::sensor); }
+  { Trial t; t.zeros(1); auto in=t.next(); in.sample->read_at=t.ack_at;
+    CHECK(zero(t.cycle(in))); t.ended(Reason::sensor); }
+}
+
+template<class Mutation> void veto(Mutation change, Reason r) {
+  Trial t;
+  t.start();
+  auto in=t.next(.03, .07);
+  change(in);
+  CHECK(zero(t.cycle(in)));
+  t.ended(r);
+}
+void vetoes() {
+  veto([](Input& i){ i.active=false; }, Reason::identity);
+  veto([](Input& i){ i.publishers=2; }, Reason::identity);
+  veto([](Input& i){ i.unique_sensors=false; }, Reason::identity);
+  veto([](Input& i){ i.sources.goal[0]++; }, Reason::identity);
+  veto([](Input& i){ i.sources.navigator[0]++; }, Reason::identity);
+  veto([](Input& i){ i.command->navigator[0]++; }, Reason::identity);
+  veto([](Input& i){ i.sources.navigator[0]++; i.command->navigator[0]++; }, Reason::identity);
+  veto([](Input& i){ i.sources.sensors[2][3]++; }, Reason::identity);
+  veto([](Input& i){ i.sources.laser[7]++; }, Reason::identity);
+  veto([](Input& i){ i.command->sender[23]++; }, Reason::identity);
+  veto([](Input& i){ i.command->goal[15]++; }, Reason::identity);
+  veto([](Input& i){ i.watchdog_ok=false; }, Reason::watchdog);
+  veto([](Input& i){ i.interlocks_ok=false; }, Reason::interlock);
+  veto([](Input& i){ i.localized=false; }, Reason::interlock);
+  veto([](Input& i){ i.torque_on=false; }, Reason::interlock);
+  veto([](Input& i){ i.board_ok=false; }, Reason::interlock);
+  veto([](Input& i){ i.voltage_cv=1119; }, Reason::interlock);
+  veto([](Input& i){ i.voltage_cv=1301; }, Reason::interlock);
+  veto([](Input& i){ i.buttons_clear=false; }, Reason::interlock);
+  veto([](Input& i){ i.clearance_ok=false; }, Reason::obstacle);
+  veto([](Input& i){ i.scan->coverage_ok=false; }, Reason::obstacle);
+  veto([](Input& i){ i.scan->raw_near_hits=1; }, Reason::obstacle);
+  veto([](Input& i){ i.ack--; }, Reason::ack);
+  veto([](Input& i){ i.ack_at=0; }, Reason::ack);
+  veto([](Input& i){ i.telemetry_ok=false; }, Reason::sensor);
+  veto([](Input& i){ i.sample->board_ms-=50; }, Reason::sensor);
+  veto([](Input& i){ i.sample->board_ms+=130; }, Reason::sensor);
+  veto([](Input& i){ i.sample->read_at-=179*ms; }, Reason::sensor);
+  veto([](Input& i){ i.sample->imu_stamp--; }, Reason::sensor);
+  veto([](Input& i){ i.sample->odom_stamp++; }, Reason::sensor);
+  veto([](Input& i){ i.sample->x=std::numeric_limits<double>::infinity(); }, Reason::sensor);
+  veto([](Input& i){ i.sample->y=std::numeric_limits<double>::quiet_NaN(); }, Reason::sensor);
+  veto([](Input& i){ i.sample->yaw=std::numeric_limits<double>::quiet_NaN(); }, Reason::sensor);
+  veto([](Input& i){ i.scan->stamp-=50*ms; }, Reason::sensor);
+  veto([](Input& i){ i.command->linear=.031; }, Reason::command);
+  veto([](Input& i){ i.command->linear=-.01; }, Reason::command);
+  veto([](Input& i){ i.command->angular=-.101; }, Reason::command);
+  veto([](Input& i){ i.command->angular_x=.02; }, Reason::command);
+  veto([](Input& i){ i.command->angular=.009; }, Reason::command);
+  veto([](Input& i){ i.command->linear=std::numeric_limits<double>::quiet_NaN(); },
+       Reason::command);
+  veto([](Input& i){ i.command->angular=std::numeric_limits<double>::infinity(); },
+       Reason::command);
+  veto([](Input& i){ i.command->stamp-=50*ms; }, Reason::command);
+  veto([](Input& i){ i.command->stamp+=ms+1; }, Reason::command);
+  veto([](Input& i){ i.manual=Approval{sources.goal,1}; }, Reason::approval);
+}
+void expiration() {
+  for (int fault=0; fault<5; ++fault) {
+    Trial t; t.start();
+    for(int i=0;i<9;++i) {
+      auto in=t.next(.02, i%2 ? .03 : -.03);
+      if (fault==0) in.sample->velocity={};
+      if (fault==1) in.sample->ticks={};
+      if (fault==2) in.sample->velocity[1]=0;
+      if (fault==3) in.sample->ticks[0]=(i%2 ? 1 : -1);
+      if (fault==4) {
+        in.sample->velocity[1]*=-1;
+        in.sample->ticks[1]*=-1;
+      }
+      CHECK(t.cycle(in).linear==2);
+    }
+    // A recovery at exactly 500 ms must not erase either fault.
+    CHECK(zero(t.cycle(t.next(.02)))); t.ended(Reason::stall);
+  }
+  { Trial t; t.start(); t.now.mono+=50*ms; t.now.wall+=50*ms;
+    CHECK(zero(t.cycle(t.next(.02)))); t.ended(Reason::watchdog); }
+  { Trial t; t.start(); t.now.wall+=31*ms;
+    CHECK(zero(t.cycle(t.next(.02)))); t.ended(Reason::clock); }
+  { Trial t; t.start();
+    for(int i=0;i<3;++i) { auto in=t.next(); in.command.reset();
+      CHECK(t.cycle(in).linear==2); }
+    CHECK(zero(t.cycle(t.next(.02)))); t.ended(Reason::timeout); }
+  { Trial t; t.start();
+    for(int i=0;i<3;++i) { auto in=t.next(.02); in.sample.reset(); CHECK(t.cycle(in).linear==2); }
+    CHECK(zero(t.cycle(t.next(.02)))); t.ended(Reason::sensor); }
+  { Trial t; t.start();
+    for(int i=0;i<9;++i) { auto in=t.next(.02); in.scan.reset(); CHECK(t.cycle(in).linear==2); }
+    CHECK(zero(t.cycle(t.next(.02)))); t.ended(Reason::sensor); }
+}
+void budgets() {
+  { Trial t; t.start();
+    for(int i=0;i<650 && t.guard.state()==State::driving;++i) {
+      auto in=t.next(.03); in.sample->x=0; t.cycle(in); }
+    t.ended(Reason::distance); }
+  { Trial t; t.start();
+    for(int i=0;i<500 && t.guard.state()==State::driving;++i) {
+      auto in=t.next(.01); in.sample->x=i%2 ? .003 : 0; t.cycle(in); }
+    t.ended(Reason::distance); }
+  { Trial t; t.start();
+    for(int i=0;i<1500 && t.guard.state()==State::driving;++i) {
+      auto in=t.next(0, i%2 ? .10 : -.10); in.sample->yaw=0; t.cycle(in); }
+    t.ended(Reason::turn); }
+  { Trial t; t.start();
+    for(int i=0;i<1000 && t.guard.state()==State::driving;++i) {
+      auto in=t.next(0,.01); in.sample->yaw=i%2 ? .01 : 0; t.cycle(in); }
+    t.ended(Reason::turn); }
+  { Trial t; t.start();
+    for(int i=0;i<2200 && t.guard.state()==State::driving;++i) t.cycle(t.next(0,.01));
+    t.ended(Reason::timeout); }
+}
+void original_v5() {
+  moveit_guard::Watchdog guard;
+  Time t{1000*ms,1000*ms};
+  const auto tick=[&](double v){
+    guard.receive(t,t.wall,"v5",v,0);
+    const auto out=guard.output(t);
+    t.mono+=50*ms; t.wall+=50*ms;
+    return out;
+  };
+  for (int i=0;i<3;++i) CHECK(zero(tick(0)));
+  CHECK(guard.approve(t,t.mono));
+  CHECK(zero(tick(0))); CHECK(zero(tick(0)));
+  for(int i=0;i<20;++i) CHECK(tick(.02).linear==2);
+  CHECK(zero(tick(.02)));
+}
+}  // namespace
+
+int main() {
+  valid_trace(); approvals(); vetoes(); expiration(); budgets(); original_v5();
+  std::cout << "In-memory checks passed: controlled updates, independent loss and "
+               "budget checks, latched rejection, original v5 one-second cap.\n";
+}

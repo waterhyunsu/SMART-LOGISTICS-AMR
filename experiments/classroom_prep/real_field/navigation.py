@@ -1,0 +1,342 @@
+"""One supervised field trip. HTTP only reserves, the ROS owner calls step().
+
+The driver boundary must independently enforce its stop deadline. No Web
+client can set observations, authorize a leg, release a hold or set poses.
+"""
+from dataclasses import dataclass
+import math
+import threading
+import time
+from typing import Protocol
+
+from mission_manager.navigation_commands import (
+    Conditions, NavigationCommands, NavigationError, validate_command, validate_command_id,
+)
+
+
+def _valid_pose(pose):
+    return (isinstance(pose, tuple) and len(pose) == 3 and
+            all(type(v) in (int, float) and math.isfinite(v) for v in pose)
+            and abs(pose[2]) <= math.pi)
+
+
+@dataclass(frozen=True)
+class Observation:
+    """Local trusted observations only. Stamp is the oldest input, monotonic seconds."""
+    stamp: float
+    revision: str
+    pose: tuple | None
+    voltage: float
+    raw_near_hits: int
+    hw_ready: bool
+    clearance: bool
+    localized: bool
+    navigation_ready: bool
+    continuous_ready: bool
+    brake_verified: bool
+    comm_loss_verified: bool
+    supervised: bool
+    logistics_idle: bool
+    stopped: bool
+    no_active_goal: bool
+    no_pending_dispatch: bool
+    # Live cross-host check, independent of the local monotonic sample age.
+    clock_ok: bool = False
+    # Driver ownership from binding through the fresh post-stop report.
+    goal_id: str | None = None
+
+    def valid(self, now, revision):
+        return (self.revision == revision and _valid_pose(self.pose)
+                and type(self.stamp) in (float, int) and 0 <= now - self.stamp < .180
+                and type(self.voltage) in (float, int) and 11.20 <= self.voltage <= 13.
+                and type(self.raw_near_hits) is int and self.raw_near_hits == 0
+                and all(v is True for v in (
+                    self.hw_ready, self.clearance, self.localized, self.navigation_ready,
+                    self.continuous_ready, self.brake_verified, self.comm_loss_verified,
+                    self.supervised, self.logistics_idle, self.clock_ok)))
+
+    def idle(self):
+        return (self.stopped is True and self.no_active_goal is True
+                and self.no_pending_dispatch is True)
+
+
+class Driver(Protocol):
+    """One local owner. Binding a stopped session never enables the motors."""
+    def bind(self, goal_id: str, status_gid: bytes) -> bool: ...
+    def revoke(self, goal_id: str) -> None: ...
+    def release(self, goal_id: str) -> bool: ...
+
+
+class FieldNavigation:
+    """Thread-safe API around A's durable ledger, polled from one ROS executor."""
+
+    def __init__(self, path, revision, targets, transport, driver: Driver, *,
+                 clock=time.monotonic, bench=False):
+        if not isinstance(revision, str) or not revision.strip():
+            raise ValueError('map and targets revision required')
+        if type(bench) is not bool:
+            raise ValueError('expected explicit boolean mode')
+        if not bench:
+            from .destinations import FieldFiles
+            if not isinstance(targets, FieldFiles):
+                raise ValueError('REAL needs reconciled field files')
+            targets = targets.load(revision)
+        self._points = {k: tuple(targets[k]) for k in ('S1', 'HOME')}
+        if (not all(_valid_pose(p) for p in self._points.values()) or
+                not .16 < math.dist(*[p[:2] for p in self._points.values()]) <= .90):
+            raise ValueError('invalid or out-of-budget field pair')
+        self._revision = revision
+        self._transport, self._driver, self._clock = transport, driver, clock
+        self._lock = threading.Lock()
+        self._mode = 'BENCH' if bench else 'REAL'
+        self._next = 'S1'
+        self._obs = self._permit = self._ticket = None
+        self._sent = self._accepted = self._cancel = self._halted = False
+        self._revoked = False
+        self._endpoint = False
+        self._finished = None
+        self._ledger = NavigationCommands(path, sample=self._conditions,
+                                          dispatch=self._queue, request_cancel=self._interrupt,
+                                          clock=clock, ledger_identity=f'{self._mode}/{revision}')
+        # No saved observation or permission survives restart. Only a confirmed
+        # arrival can change which stop may be approved after fresh observations.
+        last = self._ledger.last_arrival()
+        if last is not None:
+            self._next = 'HOME' if last == 'S1' else None
+
+    @property
+    def mode(self):
+        return self._mode
+
+    def _queue(self, ticket):
+        if self._ticket is not None:
+            raise RuntimeError('already occupied')
+        self._ticket = ticket
+
+    def _interrupt(self, ticket):
+        if ticket != self._ticket:
+            raise RuntimeError('unknown cancellation')
+        self._cancel = True
+        # Revoke locally even if the ROS loop is delayed. The only operation
+        # allowed here is a thread-safe, nonblocking stop latch.
+        if self._sent and not self._revoked:
+            self._driver.revoke(ticket.goal_uuid)
+            self._revoked = True
+
+    def _fresh(self):
+        return (self._obs is not None and self._endpoint and not self._halted
+                and self._obs.valid(self._clock(), self._revision))
+
+    def _at(self, name):
+        pose, target = self._obs.pose, self._points[name]
+        return (math.dist(pose[:2], target[:2]) <= .08 and
+                abs(math.remainder(pose[2] - target[2], math.tau)) <= .10)
+
+    def _start_ok(self):
+        return (self._next is not None and self._fresh() and self._obs.idle()
+                and self._obs.goal_id is None
+                and self._at('HOME' if self._next == 'S1' else 'S1')
+                and math.dist(self._obs.pose[:2], self._points[self._next][:2]) <= .90)
+
+    def _conditions(self):
+        obs = self._obs
+        valid = self._fresh()
+        start = not self._sent and self._start_ok()
+        grant = self._permit
+        allowed = self._sent or (
+            start and grant is not None and 0 <= self._clock() - grant[2] < 2.)
+        return Conditions(map_revision=self._revision, waypoints=('S1', 'HOME'),
+                          pose=obs.pose if valid else None, stamp=obs.stamp if valid else None,
+                          hardware=valid, navigation=valid, approved=allowed,
+                          stopped=valid and obs.stopped is True,
+                          logistics_busy=not valid or obs.logistics_idle is not True,
+                          cancel_available=self._ticket is not None and not self._cancel)
+
+    def grant(self, command_id, waypoint_id):
+        """Local operator only. A distinct one-use grant is required per leg."""
+        validate_command(command_id, waypoint_id, self._revision)
+        with self._lock:
+            if (self._next != waypoint_id or self._ticket or not self._start_ok()
+                    or self._ledger.context()['blocked_reason'] in ('review', 'owner_busy')):
+                raise NavigationError(409, 'not_ready')
+            self._permit = command_id, waypoint_id, self._clock()
+
+    def context(self):
+        with self._lock:
+            data = self._ledger.context()
+            data.update(mode=self._mode, waypoints=[self._next] if self._next else [])
+            if not self._fresh() or data['blocked_reason'] == 'review':
+                data.update(current_pose=None, ready=False)
+                data['waypoints'] = []
+            return data
+
+    def get(self, command_id):
+        with self._lock:
+            return self._ledger.get(command_id)
+
+    def submit(self, command_id, waypoint_id, map_revision):
+        validate_command(command_id, waypoint_id, map_revision)
+        with self._lock:
+            if map_revision != self._revision or waypoint_id not in self._points:
+                raise NavigationError(409, 'unknown_stop_or_map')
+            # Replay the original receipt without requiring another operator action.
+            try:
+                receipt = self._ledger.get(command_id)
+            except NavigationError as exc:
+                if exc.status != 404:
+                    raise
+            else:
+                if (receipt['waypoint_id'], receipt['map_revision']) != (waypoint_id, map_revision):
+                    raise NavigationError(409, 'command_id_conflict')
+                return receipt
+            if (self._ticket or self._permit is None or self._next != waypoint_id
+                    or self._permit[:2] != (command_id, waypoint_id)):
+                raise NavigationError(409, 'owner_busy' if self._ticket else 'not_ready')
+            return self._ledger.submit(command_id, waypoint_id, map_revision)
+
+    def cancel(self, command_id):
+        validate_command_id(command_id)
+        with self._lock:
+            return self._ledger.cancel(command_id)
+
+    def _stop(self):
+        ticket = self._ticket
+        if ticket is not None:
+            try:
+                if not self._revoked:
+                    self._driver.revoke(ticket.goal_uuid)
+                    self._revoked = True
+            finally:
+                if self._sent:
+                    self._transport.cancel()
+
+    def _hold(self):
+        self._halted = True
+        self._permit = None
+        try:
+            self._stop()
+        finally:
+            if self._ticket:
+                self._ledger.require_review(self._ticket)
+
+    def _dispatch(self):
+        ticket = self._ticket
+        gid = ticket.goal_uuid
+        # Hold the ledger reservation across the last check and asynchronous send.
+        def send():
+            owner = self._transport.status_gid
+            if not isinstance(owner, bytes) or len(owner) not in (16, 24) or not any(owner):
+                # Lost navigator identity. Fall through to a durable hold without
+                # killing the owner loop needed for late result processing.
+                return None
+            if (not self._conditions().ready(self._clock()) or
+                    self._driver.bind(gid, owner) is not True or
+                    not self._conditions().ready(self._clock())):
+                raise RuntimeError('driver reservation not confirmed')
+            def admit():
+                if self._sent or self._cancel or not self._conditions().ready(self._clock()):
+                    return False
+                self._sent = True
+                return True
+
+            sent = self._transport.send(self._points[ticket.waypoint_id],
+                                        goal_id=gid, admit=admit)
+            return sent if self._sent else None
+
+        if self._ledger.dispatch_queued(ticket, send) != gid:
+            self._hold()
+        self._permit = None
+
+    def _finish(self, state):
+        ticket = self._ticket
+        if self._finished is None:
+            if not self._revoked:
+                self._driver.revoke(ticket.goal_uuid)
+                self._revoked = True
+            self._finished = self._clock()
+            return
+        obs = self._obs
+        if self._clock() - self._finished >= 2.:
+            self._hold()
+            return
+        if obs.stamp <= self._finished or not obs.idle():
+            return
+        if state == 'succeeded':
+            if self._cancel or not self._at(ticket.waypoint_id):
+                self._hold()
+                return
+        # Retire the already revoked binding only after fresh idle proof. A
+        # failed handoff cannot free the durable slot for the return leg.
+        if self._driver.release(ticket.goal_uuid) is not True:
+            self._hold()
+            return
+        if not self._ledger.report(ticket, 2, state.upper(), nav2_error_code=0,
+                                   stopped=True, no_active_goal=True, no_pending_dispatch=True):
+            self._hold()
+            return
+        arrived = self._ledger.get(ticket.command_id)['state'] == 'ARRIVED'
+        self._next = 'HOME' if arrived and ticket.waypoint_id == 'S1' else None
+        self._ticket = self._finished = None
+        self._sent = self._accepted = self._cancel = self._revoked = False
+
+    def step(self, observation):
+        """One serialized ROS owner tick. Keep polling even on loss for late cancellation."""
+        with self._lock:
+            if self._halted:
+                self._transport.poll()
+                return
+            try:
+                now = self._clock()
+                previous = self._obs
+                gap = previous and (not previous.valid(now, self._revision) or
+                                    observation.stamp < previous.stamp)
+                self._obs = observation
+                self._endpoint = self._transport.available()
+                if (gap or not self._fresh() or
+                        (not self._sent and self._permit and not self._start_ok())):
+                    self._permit = None
+                    if self._ticket:
+                        self._hold()
+                    return
+                ticket = self._ticket
+                if ticket is None:
+                    return
+                if self._ledger.get(ticket.command_id)['state'] == 'REVIEW':
+                    self._hold()
+                    return
+                if not self._sent:
+                    if self._cancel:
+                        self._hold()
+                    else:
+                        self._dispatch()
+                    return
+                if self._cancel:
+                    self._stop()
+                state = self._transport.poll()
+                if (state == 'lost' or self._transport.goal_id != ticket.goal_uuid
+                        or observation.goal_id != ticket.goal_uuid):
+                    self._hold()
+                    return
+                if state not in ('pending', 'rejected') and not self._accepted:
+                    # A pre-accept cancellation can still end in a rejection.
+                    if state == 'canceling':
+                        return
+                    if not self._ledger.report(ticket, 1, 'ACCEPTED'):
+                        self._hold()
+                        return
+                    self._accepted = True
+                if state in ('succeeded', 'canceled', 'aborted', 'rejected'):
+                    self._finish(state)
+                elif state not in ('pending', 'active', 'canceling'):
+                    self._hold()
+            except Exception:
+                self._hold()
+                raise
+
+    def close(self):
+        with self._lock:
+            try:
+                if self._ticket:
+                    self._hold()
+            finally:
+                self._ledger.close()

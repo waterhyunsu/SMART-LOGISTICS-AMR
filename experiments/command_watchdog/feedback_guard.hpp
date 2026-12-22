@@ -6,6 +6,26 @@
 #include "watchdog.hpp"
 
 namespace moveit_guard {
+struct FeedbackTiming {
+  const char * reason = nullptr;
+  int64_t board_delta_ms = 0, host_delta_ns = 0;
+};
+
+constexpr FeedbackTiming classify_feedback(uint32_t previous_ms, uint32_t board_ms,
+                                            int64_t previous_ns, int64_t host_ns) {
+  if (!previous_ns) return {};  // First sample establishes both baselines.
+  const auto board = static_cast<int64_t>(board_ms) - previous_ms;
+  const auto host = host_ns - previous_ns;
+  const char * reason = nullptr;
+  if (board == 0) reason = "board_duplicate";
+  else if (board < 0) reason = "board_backward";
+  else if (board >= 180) reason = host >= 180000000 ? "board_and_host_gap" : "board_gap";
+  else if (host == 0) reason = "host_duplicate";
+  else if (host < 0) reason = "host_backward";
+  else if (host >= 180000000) reason = "host_gap";
+  return {reason, board, host};
+}
+
 class StopEvidence {
   int64_t stopped_at_ = 0;
   int64_t eligible_at_ = 0;
