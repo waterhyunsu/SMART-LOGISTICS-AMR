@@ -3,8 +3,8 @@ from dataclasses import dataclass, replace
 from itertools import pairwise
 from math import atan2, cos, degrees, hypot, isfinite, nan, radians, sin, sqrt
 
-from .field import NEAR_M
-from .occlusion import EPS, Scan, Sector, observe, post, wrap
+from .field import MIN_M, NEAR_M, TURN_EPS_DEG
+from .occlusion import Scan, Sector, observe, post, wrap
 
 
 @dataclass(frozen=True)
@@ -61,11 +61,15 @@ def _rear_pair(scan):
     """Diagnostic signature from the field recordings. Never a rejection rule."""
     near = [(i, wrap(scan.angle(i)), round(value * 1000))
             for i, value in enumerate(scan.ranges)
-            if 0 < value <= NEAR_M and 117 <= wrap(scan.angle(i)) <= 127]
+            if scan.valid(value) and value <= NEAR_M and 117 <= wrap(scan.angle(i)) <= 127]
+    if scan.full_turn and near:
+        near.append(near[0])
     # An extra return before or after a pair must not make it eligible
     # for removal. An intervening close beam already vetoes both hits.
     for (i, a, first), (j, b, second) in pairwise(near):
-        if (119.4 <= a <= 121.8 and 122.2 <= b <= 124.3 and j - i in (1, 2)
+        gap = (j - i) % len(scan.ranges) if scan.full_turn else j - i
+        if (119.4 - TURN_EPS_DEG <= a <= 121.8 + TURN_EPS_DEG
+                and 122.2 - TURN_EPS_DEG <= b <= 124.3 + TURN_EPS_DEG and gap in (1, 2)
                 and 163 <= first <= 164 and 185 <= second <= 187):
             return i, j
     return ()
@@ -85,17 +89,16 @@ def review(scan: Scan, supports=(), *, shadows=()):
         return SupportReview(scan, sectors, (), pair)
 
     n = len(scan.ranges)
-    full = abs(n * scan.step - 360.) <= EPS
 
     def distant(index):
-        if not full and not 0 <= index < n:
+        if not scan.full_turn and not 0 <= index < n:
             return False
         value = scan.ranges[index % n]
         return scan.valid(value) and value > NEAR_M
 
     hits = []
     for i, value in enumerate(scan.ranges):
-        if (i in pair or not scan.valid(value) or not .160 <= value <= NEAR_M
+        if (i in pair or not scan.valid(value) or not MIN_M <= value <= NEAR_M
                 or not distant(i - 1) or not distant(i + 1)):
             continue
         if sum(p.contains_return(scan.angle(i), value) for p in supports) == 1:

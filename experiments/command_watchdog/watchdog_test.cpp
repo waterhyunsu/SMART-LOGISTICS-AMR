@@ -1,5 +1,5 @@
 // Standalone C++17 regression tests. No ROS, serial port or motor interface.
-#include "watchdog.hpp"
+#include "feedback_guard.hpp"
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -25,6 +25,57 @@ struct Trial {
   void drive() {prepare(); advance(40); send(.02); assert(w.output(now).linear==2);}
 };
 int main() {
+  // Approval must be fresh relative to the fourth post-ACK stationary read.
+  StopEvidence stop;
+  stop.zero_ack(1);
+  for (int i=2; i<=5; ++i) stop.wheels(i, i, true, {});
+  assert(stop.ready(5));
+  stop.motion();
+  for (int i=6; i<=10; ++i) stop.wheels(i, i, true, {});
+  assert(!stop.ready(10));
+  stop.zero_ack(12);
+  stop.wheels(11, 13, true, {});  // Captured before zero, processed afterwards.
+  for (int i=14; i<=16; ++i) {stop.zero_ack(i); stop.wheels(i, i, true, {});}
+  assert(!stop.ready(16));
+  stop.wheels(17, 18, true, {});
+  assert(!stop.ready(17) && stop.ready(18));
+  stop.wheels(19, 20, false, {});
+  assert(!stop.ready(21));
+  for (int i=22; i<=40; ++i) {
+    stop.wheels(i, i, true, {i, 0});
+    assert(!stop.ready(i));
+  }
+  stop.wheels(41, 41, true, {INT32_MIN, INT32_MAX});
+  for (int i=42; i<=45; ++i) stop.wheels(i, i, true, {INT32_MAX, INT32_MIN});
+  assert(stop.ready(45));
+  assert(!stop.wheels(46, 46, true, {INT32_MIN, INT32_MAX}));
+  assert(!stop.ready(46));
+
+  Time first{1000000000, 2000000000};
+  const Telemetry::Sources sources{"imu", "joints", "corrector", "driver"};
+  Telemetry sensors(first.mono);
+  assert(!sensors.ready(first, first.mono));
+  assert(sensors.graph(first, sources));
+  assert(!sensors.ready(first, first.mono));
+  sensors.produced(first.wall);
+  assert(sensors.receive(first, Telemetry::odom, first.wall, "driver"));
+  assert(!sensors.ready(first, first.mono));
+  assert(sensors.receive(first, Telemetry::corrected, first.wall, "corrector"));
+  assert(sensors.ready(first, first.mono));
+  assert(!sensors.ready(first, first.mono - 1));
+  assert(!sensors.receive(first, Telemetry::corrected, first.wall, "corrector"));
+  assert(!sensors.graph(first, {"imu", "joints", "switched", "driver"}));
+  assert(!sensors.graph(first, {"imu", "joints", "corrector", ""}));
+  Time next{first.mono + 150000000, first.wall + 150000000};
+  assert(!sensors.receive(next, Telemetry::odom, next.wall, "driver")); // Not a board stamp.
+  sensors.produced(next.wall);
+  assert(!sensors.receive(next, Telemetry::odom, next.wall, "replacement"));
+  assert(sensors.receive(next, Telemetry::corrected, next.wall, "corrector"));
+  assert(sensors.graph(next, sources));
+  Time late{first.mono + 250000000, first.wall + 250000000};
+  assert(sensors.expired(late));  // New IMU alone cannot renew /odom.
+  assert(!sensors.receive(late, Telemetry::odom, next.wall, "driver"));
+  assert(Telemetry(first.mono).expired({first.mono+5000000000, first.wall+5000000000}));
   {Trial t; assert(!t.w.approve(t.now,t.now.mono)); t.send(.02); assert(t.stopped());}
   {Trial t; t.drive(); t.advance(199); assert(!t.stopped()); t.advance(1); assert(t.stopped());
    t.advance(1); t.send(.02); assert(t.stopped()); t.drive();}
@@ -59,5 +110,5 @@ int main() {
    assert(!t.w.approve(t.now,t.now.mono-50000000));}
   {Trial t; t.drive(); assert(t.w.moving()); t.advance(41); t.send(0,0,.08);
    assert(t.stopped()); assert(!t.w.moving());}
-  std::cout << "27 watchdog cases passed\n";
+  std::cout << "Command, post-stop and telemetry watchdog checks passed\n";
 }

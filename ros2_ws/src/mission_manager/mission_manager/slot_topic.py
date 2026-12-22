@@ -1,7 +1,8 @@
 """Opt-in two-beam telemetry. Publisher and subscriber need synchronized clocks."""
+from collections import deque
 from contextlib import ExitStack
 import sqlite3
-from time import time_ns
+from time import monotonic_ns, time_ns
 
 import rclpy
 from rclpy.duration import Duration
@@ -9,20 +10,30 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.qos import QoSProfile
 from std_msgs.msg import Int8MultiArray
 
-from mission_manager.slot_input import BeamPair, SAMPLE_SEC
+from mission_manager.slot_input import BeamPair, SAMPLE_SEC, STABLE_SAMPLES, STALE_SEC
 
-QOS = QoSProfile(depth=1, lifespan=Duration(seconds=1))
+QOS = QoSProfile(depth=1, lifespan=Duration(seconds=STALE_SEC))
 TOPIC = 'bag_slots'
+STALE_NS = int(STALE_SEC * 1e9)
+
+
+def single_source(node, topic):
+    """Track the discovered publisher even when the count stays at one."""
+    endpoints = node.get_publishers_info_by_topic(topic)
+    if len(endpoints) != 1:
+        return None
+    gid = tuple(getattr(endpoints[0], 'endpoint_gid', ()))
+    return gid if any(gid) else None
 
 
 def decode(values, sent_ns):
-    if not _fresh(time_ns() - sent_ns):
+    if type(sent_ns) is not int or sent_ns <= 0 or not _fresh(time_ns() - sent_ns):
         return None, None
     return _pair(values)
 
 
 def _fresh(age_ns):
-    return -100_000_000 <= age_ns < 1_000_000_000
+    return -100_000_000 <= age_ns < STALE_NS
 
 
 def _pair(values):
@@ -32,17 +43,41 @@ def _pair(values):
 
 
 def subscribe(manager, topic):
-    last_stamp = None
+    last_stamp = last_receipt = source = None
+    recovering = False
+    recent = deque(maxlen=STABLE_SAMPLES)
 
     def receive(msg, info):
-        nonlocal last_stamp
-        stamp = info['source_timestamp']
-        age_ns = time_ns() - stamp
+        nonlocal last_stamp, last_receipt, source, recovering
+        stamp = info.get('source_timestamp')
+        now, receipt = time_ns(), monotonic_ns()
+        age_ns = now - stamp if type(stamp) is int and stamp > 0 else STALE_NS
+        publisher = single_source(manager, topic) if sub.get_publisher_count() == 1 else None
         pair = (None, None)
-        if (sub.get_publisher_count() == 1 and _fresh(age_ns)
+        if (publisher is None or (source is not None and publisher != source)
+                or (last_receipt is not None and not 0 <= receipt - last_receipt < STALE_NS)
+                or (last_stamp is not None and now - last_stamp >= STALE_NS)
+                or (last_stamp is not None and type(stamp) is int and stamp - last_stamp >= STALE_NS)):
+            recovering = True
+            recent.clear()
+        if (publisher is not None and _fresh(age_ns)
                 and (last_stamp is None or stamp > last_stamp)):
-            last_stamp = stamp
+            last_stamp, last_receipt, source = stamp, receipt, publisher
             pair = _pair(msg.data)
+            if recovering:
+                if None in pair or (recent and recent[-1][1] != pair):
+                    recent.clear()
+                if None not in pair:
+                    recent.append((stamp, pair))
+                if len(recent) == STABLE_SAMPLES and _fresh(now - recent[0][0]):
+                    recovering = False
+                else:
+                    # Keep an unexpected change visible during travel but never
+                    # allow an isolated sample to clear an alarm or arm a goal.
+                    pair = tuple(None if seen == (job is not None) else seen
+                                 for seen, job in zip(pair, manager.state.slot_jobs))
+        else:
+            recent.clear()
         try:
             manager.observe_slots(*pair, age=max(0, age_ns) / 1e9)
         except sqlite3.Error as error:

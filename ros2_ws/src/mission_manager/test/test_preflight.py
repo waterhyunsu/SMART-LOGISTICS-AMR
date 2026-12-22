@@ -196,7 +196,7 @@ def test_stationary_scan_uses_angles_not_fixed_sample_count():
     from mission_manager.preflight import scan_bins, lost_sectors
     from math import pi
     def scan(n, blocked):
-        return SimpleNamespace(angle_min=-pi, angle_increment=2*pi/n, range_min=.16,
+        return SimpleNamespace(angle_min=-pi, angle_max=pi, angle_increment=2*pi/n, range_min=.16,
                                range_max=8., ranges=[float('inf') if blocked and
                                abs(i*360/n-180) < 4 else 2. for i in range(n)])
     before = [scan_bins(scan(n, False)) for n in (233, 234)*4]
@@ -208,11 +208,70 @@ def test_stationary_scan_uses_angles_not_fixed_sample_count():
 
 def test_invalid_scan_does_not_pass():
     from mission_manager.preflight import scan_bins
-    frame = SimpleNamespace(angle_min=0., angle_increment=.02,
+    frame = SimpleNamespace(angle_min=0., angle_max=6.26, angle_increment=.02,
                             range_min=.16, range_max=8., ranges=[float('nan')]*314)
     assert not scan_bins(frame)
     frame.ranges = [0., .1, 9., 1., float('inf')]
+    frame.angle_max = .08
     assert list(scan_bins(frame).values()) == [1.]
+
+
+def test_zero_minimum_does_not_validate_zero_or_obscure_a_neighbor():
+    from mission_manager.preflight import scan_bins
+    frame = SimpleNamespace(angle_min=0., angle_max=.01, angle_increment=.01,
+                            range_min=0., range_max=8., ranges=[0., 0.])
+    assert scan_bins(frame) == {}
+    frame.ranges[1] = .16
+    assert scan_bins(frame) == {0: .16}
+
+
+@pytest.mark.parametrize('n,last', [(1, 0.), (240, 0.), (240, 361.), (241, 360.),
+                                    (240, float('nan')), (240, float('inf'))])
+def test_bad_scan_geometry_cannot_vote_for_coverage(n, last):
+    from collections import Counter
+    from math import radians
+    from mission_manager.preflight import scan_bins
+    frame = SimpleNamespace(angle_min=0., angle_max=radians(last), angle_increment=radians(1.5),
+                            range_min=0., range_max=8., ranges=[2.] * n)
+    sampled = Counter()
+    assert not scan_bins(frame, sampled=sampled)
+    assert not sampled
+
+
+@pytest.mark.parametrize('last', [358.5, 359.25, 360.])
+def test_stock_scan_accepts_float32_end_and_partial_final_interval(last):
+    from array import array
+    from math import radians
+    from mission_manager.preflight import scan_bins
+    start, end, step = array('f', map(radians, [-180., last - 180., 1.5]))
+    frame = SimpleNamespace(angle_min=start, angle_max=end, angle_increment=step,
+                            range_min=0., range_max=8., ranges=[2.] * 240)
+    assert len(scan_bins(frame)) == 180
+
+
+def test_last_measured_bearing_not_an_extra_beam_limits_the_scan():
+    from math import radians
+    from mission_manager.preflight import scan_bins
+    frame = SimpleNamespace(angle_min=0., angle_max=radians(359.1),
+                            angle_increment=radians(359./238), range_min=0.,
+                            range_max=8., ranges=[2.] * 238 + [.185])
+    assert .185 in scan_bins(frame).values()
+    frame.angle_max = radians(360.2)
+    assert not scan_bins(frame)
+
+
+def test_300mm_is_near_and_unobserved_directions_are_inconclusive():
+    from array import array
+    from mission_manager.preflight import lost_sectors
+    near, far = array('f', [.30, .301])
+    before = [{0: near, 2: far, 4: far, 6: far}] * 5
+    after = [{0: .20, 2: near}] * 5
+    assert lost_sectors(before, after, sampled={0: 5, 2: 5, 4: 5}) == [2, 4]
+
+
+def test_preflight_rejects_broken_stream_even_with_a_fresh_last_stamp():
+    from mission_manager.preflight import live_stream
+    assert not live_stream([1, 2, 3, 4, 1_000_000_004], 1_000_000_005)
 
 
 def test_preflight_no_robot(tmp_path):

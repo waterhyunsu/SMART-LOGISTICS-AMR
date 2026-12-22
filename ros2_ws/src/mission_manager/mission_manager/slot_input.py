@@ -2,11 +2,12 @@
 import argparse
 from contextlib import ExitStack
 import json
-from time import sleep
+from time import monotonic, sleep
 
 PINS = (17, 27)  # BCM, physical 11 and 13
 SAMPLE_SEC = 0.05
 STABLE_SAMPLES = 3
+STALE_SEC = 1.
 
 
 class BeamPair:
@@ -21,8 +22,13 @@ class BeamPair:
             self.inputs.append(device)
         self.previous = [None, None]
         self.counts = [0, 0]
+        self.last_read = None
 
     def read(self):
+        now = monotonic()
+        if self.last_read is not None and not 0 <= now - self.last_read < STALE_SEC:
+            self.counts = [0, 0]
+        self.last_read = now
         result = []
         for i, device in enumerate(self.inputs):
             try:
@@ -35,6 +41,9 @@ class BeamPair:
             self.previous[i] = value
             # A transition is unknown immediately, never reuse an old reading.
             result.append(value if self.counts[i] >= STABLE_SAMPLES else None)
+        if not 0 <= monotonic() - now < STALE_SEC:
+            self.counts = [0, 0]
+            return None, None
         return tuple(result)
 
 

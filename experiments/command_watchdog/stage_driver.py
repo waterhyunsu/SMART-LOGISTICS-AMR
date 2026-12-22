@@ -10,6 +10,8 @@ BASE = {
     'include/turtlebot3_node/turtlebot3.hpp': '8de3d0f0ff11a6e36e713a607846b51b14c9098f7c6a90ffabdf98397892adda',
     'src/dynamixel_sdk_wrapper.cpp': '0082a155ffb6b60f1f8f2f703fc67f2d8ad5f37e0d4e52f66777915577476e1c',
     'src/node_main.cpp': '5104933c393f32e2944e9f361ae8e52e72ed93c970a41e8ba8063cb1776598f2',
+    'src/odometry.cpp': '92648471d089b24f2612141e9bf1c4fd3384bdb713dd43cc815eb3e526814318',
+    'include/turtlebot3_node/odometry.hpp': '7a0aaa01f0d6ec7deeff44ea4d34d93228e74e5d93e6ee0fc821b7b25eb01791',
     'include/turtlebot3_node/control_table.hpp': '582f3fa1888e206a20c28dd5cc255645b566ebe8548057317c598e0eb61e5aee',
     'include/turtlebot3_node/dynamixel_sdk_wrapper.hpp': 'ddf4f7a3185712ec80b3ff066a504a1c918602d8581d115ef13bd66ff8528783',
     'src/devices/motor_power.cpp': 'db5cbc2070cd94727ed41d9bfd7dc11656440378c793732693b4f690c858acc2',
@@ -36,7 +38,7 @@ def stage(src, dest, hardware=False):
     for name in ('package.xml', 'CMakeLists.txt'):
         shutil.copyfile(src/name, dest/name)
     inc = dest/'include/turtlebot3_node'
-    for name in ('watchdog.hpp', 'driver_guard.hpp'):
+    for name in ('watchdog.hpp', 'feedback_guard.hpp', 'driver_guard.hpp'):
         shutil.copyfile(HERE/name, inc/name)
     main = dest/'src/node_main.cpp'
     # Never fall back to a real device if a test argument is missed.
@@ -46,6 +48,24 @@ def stage(src, dest, hardware=False):
             'usb_port.find_first_not_of("0123456789", 9) != std::string::npos')
     replace(main, '  rclcpp::executors::SingleThreadedExecutor executor;',
             '  if (' + port + ') return 42;\n  rclcpp::executors::SingleThreadedExecutor executor;')
+    # Wheel and corrected IMU stamps originate from the same OpenCR read.
+    # Do not let a neighbouring sample (or a raw-IMU remap) satisfy this check.
+    odom = inc/'odometry.hpp'
+    replace(odom, 'approximate_time.h', 'exact_time.h')
+    replace(odom, 'sync_policies::ApproximateTime<', 'sync_policies::ExactTime<')
+    odom = dest/'src/odometry.cpp'
+    replace(odom, '  if (use_imu_) {\n    uint32_t queue_size = 10;', '''
+  const auto topics = nh_->get_node_topics_interface();
+  if (!use_imu_ || topics->resolve_topic_name("imu") !=
+      topics->resolve_topic_name("/moveit/imu_corrected")) {
+    throw std::runtime_error("Trial odometry requires the corrected IMU");
+  }
+  if (use_imu_) {
+    uint32_t queue_size = 10;''')
+    text = odom.read_text()
+    start = text.index('    joint_state_imu_sync_->setInterMessageLowerBound(')
+    end = text.index('    joint_state_imu_sync_->registerCallback(', start)
+    odom.write_text(text[:start] + text[end:])
     # The worker and the ROS driver share the same protected SDK connection.
     sdk = inc/'dynamixel_sdk_wrapper.hpp'
     replace(sdk, '#include <mutex>', '#include <mutex>\n#include <atomic>')
@@ -134,8 +154,11 @@ bool DynamixelSDKWrapper::transmit(
   guard_ = std::make_unique<moveit_guard::DriverGuard>(*this, *dxl_sdk_wrapper_);
 }
 ''')
+    replace(cpp, '      rclcpp::Time now = this->now();', '''      guard_->check_sources(*this);
+      const auto read_started = moveit_guard::sample().mono;
+      rclcpp::Time now = this->now();''')
     replace(cpp, '      for (const auto & sensor : sensors_) {',
-            '''      if (!guard_->feedback()) {
+            '''      if (!guard_->feedback(read_started, now.nanoseconds())) {
         RCLCPP_ERROR(this->get_logger(), "Stale OpenCR feedback; trial locked");
         return;
       }

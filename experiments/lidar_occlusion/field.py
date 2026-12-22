@@ -8,8 +8,9 @@ from collections import deque
 from dataclasses import dataclass
 from math import degrees, isfinite, pi
 
-# LaserScan.ranges is float32. Match an inclusive 300 mm in the same format.
-NEAR_M = array("f", [.30])[0]
+# LaserScan angles and ranges are float32, including inclusive boundaries.
+MIN_M, NEAR_M = array("f", [.16, .30])
+TURN_EPS_DEG = 1e-4
 
 
 def _centres(phase):
@@ -18,21 +19,29 @@ def _centres(phase):
     return range(phase, 360, 2)
 
 
-def profile(scan, *, phase=0):
-    """Return closest positive echo, None for invalid-only, absent for no beam."""
-    _centres(phase)
+def validate_geometry(scan):
+    """Check increasing rays, including the driver's partial final interval."""
     start, step = scan.angle_min, scan.angle_increment
     lo, hi = scan.range_min, scan.range_max
     if (not all(map(isfinite, (start, step, lo, hi)))
             or not 0 <= lo < hi or not 0 < step < pi
             or len(scan.ranges) < 2
-            or degrees(step * (len(scan.ranges) - 1)) >= 360 - 1e-4):
+            or degrees(step * (len(scan.ranges) - 1)) >= 360 - TURN_EPS_DEG):
         raise ValueError("invalid scan geometry")
     # LDS-02's angle_max can include a partial interval after the final ray.
     end = start + (len(scan.ranges) - 1) * step
     limit = getattr(scan, "angle_max", end)
-    if not isfinite(limit) or not -1e-6 <= limit - end <= step + 1e-6:
+    if (not isfinite(limit) or degrees(limit - start) > 360 + TURN_EPS_DEG
+            or not -1e-6 <= limit - end <= step + 1e-6):
         raise ValueError("inconsistent last beam")
+
+
+def profile(scan, *, phase=0):
+    """Return closest positive echo, None for invalid-only, absent for no beam."""
+    _centres(phase)
+    validate_geometry(scan)
+    start, step = scan.angle_min, scan.angle_increment
+    lo, hi = scan.range_min, scan.range_max
     # As in preflight.scan_bins, the first ray and the count may change.
     # A zero minimum in the driver metadata does not make 0 a usable range.
     row = {}

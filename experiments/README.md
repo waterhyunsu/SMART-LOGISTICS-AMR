@@ -6,6 +6,8 @@
 
 ## 어떤 자료를 볼까?
 
+[재조립 전 검증과 다음 실차 확인](FIELD_HANDOFF.md) · [Nav2 연속 명령과 단절 후 잠금 SIM](nav2_guard_sim/README.md)
+
 | 질문 | 먼저 볼 기록 | 해석 범위 |
 |---|---|---|
 | A*와 Dijkstra 중 무엇을 썼나? | [B의 NavFn 보고서](path_planner/REPORT.md) · [후속 비교 원본](https://github.com/waterhyunsu/SMART-LOGISTICS-AMR/blob/f586dabbc66072257d77f4aec8e84ba1aa864e83/experiments/path_planner/REPORT.md) · [강의실 계획 148행](classroom_sim/2026-12-14/planning/results/navfn_paths.csv) | 같은 NavFn의 `use_astar` 비교와 후속 Smac 2D 비교를 구분한다. |

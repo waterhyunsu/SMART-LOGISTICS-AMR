@@ -1,7 +1,10 @@
 """Static, fixed-origin SIM. All angles are degrees, distances are metres."""
+from array import array
 from dataclasses import dataclass
 from itertools import groupby
 from math import asin, degrees, isfinite
+
+from .field import MIN_M, NEAR_M, TURN_EPS_DEG, validate_geometry
 
 EPS = 1e-6  # float32 scan angles in the Gazebo samples
 
@@ -36,25 +39,38 @@ class Scan:
     start: float
     step: float
     ranges: tuple[float, ...]
-    minimum: float = .16
+    minimum: float = MIN_M
     maximum: float = 8.
 
     def __post_init__(self):
         if not (all(map(isfinite, (self.yaw, self.start, self.step, self.maximum)))
-                and 0 < self.minimum < self.maximum and 0 < self.step < 180
-                and len(self.ranges) >= 2 and self.step * len(self.ranges) <= 360 + EPS):
+                and 0 <= self.minimum < self.maximum and 0 < self.step < 180
+                and len(self.ranges) >= 2
+                and self.step * (len(self.ranges) - 1) < 360 - TURN_EPS_DEG):
             raise ValueError("invalid scan geometry; use increasing, non-duplicate rays")
+
+    @classmethod
+    def from_laserscan(cls, msg, *, yaw=0.):
+        """Copy the measured rays and bounds for offline analysis. Yaw is in degrees."""
+        validate_geometry(msg)
+        return cls(yaw, degrees(msg.angle_min), degrees(msg.angle_increment),
+                   tuple(msg.ranges), msg.range_min, msg.range_max)
+
+    @property
+    def full_turn(self):
+        # The last-to-first gap can be shorter than one nominal step.
+        return len(self.ranges) * self.step >= 360 - TURN_EPS_DEG
 
     def angle(self, i):
         return self.start + i * self.step
 
     def valid(self, value):
-        return self.minimum <= value <= self.maximum
+        return value > 0 and self.minimum <= value <= self.maximum
 
     def covers(self, local):
         span = len(self.ranges) * self.step
         mid = self.start + (span - self.step) / 2
-        return span >= 360 - EPS or abs(wrap(local.center - mid)) + local.half <= span / 2 + EPS
+        return self.full_turn or abs(wrap(local.center - mid)) + local.half <= span / 2 + EPS
 
     def has_center(self, local):
         return any(abs(wrap(self.angle(i) - local.center)) <= local.half + EPS
@@ -62,10 +78,15 @@ class Scan:
 
     def suspect_at(self, angle, near_m):
         # Match by bearing, even if a subsequent scan has a different beam count.
-        offset = (angle - self.start + self.step / 2) % 360
-        i = int(offset / self.step)
-        if i >= len(self.ranges):
-            return False
+        offset = (angle - self.start) % 360
+        if self.full_turn:
+            i = min(int(offset / self.step + .5), len(self.ranges) - 1)
+            if 360 - offset <= abs(offset - i * self.step):
+                i = 0
+        else:
+            i = int(((offset + self.step / 2) % 360) / self.step)
+            if i >= len(self.ranges):
+                return False
         r = self.ranges[i]
         return not self.valid(r) or r <= near_m
 
@@ -75,20 +96,21 @@ class Scan:
         for lost, group in groupby(range(len(self.ranges)), key=missing):
             if lost:
                 indices = list(group)
-                runs.append((indices[0], indices[-1]))
-        if (len(runs) > 1 and len(self.ranges) * self.step >= 360 - EPS
-                and runs[0][0] == 0 and runs[-1][1] == len(self.ranges) - 1):
-            runs[0] = (runs.pop()[0] - len(self.ranges), runs[0][1])
-        return tuple(Sector(wrap(self.angle((a + b) / 2)), min(180, (b - a + 1) * self.step / 2))
+                runs.append((self.angle(indices[0]), self.angle(indices[-1])))
+        if (len(runs) > 1 and self.full_turn
+                and runs[0][0] == self.start and runs[-1][1] == self.angle(len(self.ranges) - 1)):
+            runs[0] = (runs.pop()[0] - 360., runs[0][1])
+        return tuple(Sector(wrap((a + b) / 2), min(180, (b - a + self.step) / 2))
                      for a, b in runs)
 
 
-def detect_fixed(frames, near_m=.30):
+def detect_fixed(frames, near_m=NEAR_M):
     """Candidate shadows, not a classification of the cause. No bare scan needed."""
     if len(frames) < 2:
         raise ValueError("repeat observations required")
     if not isfinite(near_m) or near_m < 0:
         raise ValueError("invalid near-return threshold")
+    near_m = max(near_m, array("f", [near_m])[0])
     grid = frames[0]
 
     def persistent(i):
@@ -114,7 +136,7 @@ def observe(scan, target, shadows, limit_m):
     rays = [v for i, v in enumerate(scan.ranges)
             if abs(wrap(scan.angle(i) - local.center)) < local.half + scan.step / 2 - EPS]
     nearest = min((r for r in rays if scan.valid(r)), default=None)
-    if nearest is not None and nearest <= limit_m:
+    if nearest is not None and nearest <= max(limit_m, array("f", [limit_m])[0]):
         return Reading('obstacle', nearest)
     if (not scan.has_center(local) or not scan.covers(local) or not all(map(scan.valid, rays))
             or any(local.overlaps(s) for s in shadows)):

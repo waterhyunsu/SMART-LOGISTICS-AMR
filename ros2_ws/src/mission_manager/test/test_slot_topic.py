@@ -91,6 +91,8 @@ def attach_receiver(node, monkeypatch):
         return SimpleNamespace(get_publisher_count=lambda: 1)
 
     monkeypatch.setattr(node, 'create_subscription', attach)
+    monkeypatch.setattr(node, 'get_publishers_info_by_topic',
+                        lambda _: [SimpleNamespace(endpoint_gid=[1])])
     subscribe(node, 'test_bag_slots')
     receive, = messages
 
@@ -98,6 +100,51 @@ def attach_receiver(node, monkeypatch):
         receive(SimpleNamespace(data=pair), {'source_timestamp': stamp if stamp is not None else time_ns()})
 
     return send
+
+
+@pytest.mark.parametrize('disruption', ['source', 'receipt', 'replacement'])
+def test_reconnect_requires_new_continuous_samples(tmp_path, monkeypatch, disruption):
+    from types import SimpleNamespace
+    from test_bag_slots import monitored
+
+    with monitored(tmp_path / 'db') as node:
+        send = attach_receiver(node, monkeypatch)
+        now = 20_000_000_000
+        received = now
+        monkeypatch.setattr('mission_manager.slot_topic.time_ns', lambda: now)
+        monkeypatch.setattr('mission_manager.slot_topic.monotonic_ns', lambda: received)
+        send([0, 0], now)
+        assert node.payload_ready()
+        if disruption == 'source':
+            now += 1_000_000_000
+        elif disruption == 'receipt':
+            received += 1_000_000_000
+        else:
+            monkeypatch.setattr(node, 'get_publishers_info_by_topic',
+                                lambda _: [SimpleNamespace(endpoint_gid=[2])])
+        for i, data in enumerate(([0, 0], [0, 0], [-1, 0], [0, 0], [0, 0], [0, 0])):
+            now += 50_000_000
+            received += 50_000_000
+            send(data, now)
+            assert node.payload_ready() is (i == 5)
+
+
+def test_stalled_stream_does_not_hide_new_alarm_or_allow_first_recovery(tmp_path, monkeypatch):
+    from test_bag_slots import monitored
+
+    with monitored(tmp_path / 'db') as node:
+        send = attach_receiver(node, monkeypatch)
+        now = 20_000_000_000
+        monkeypatch.setattr('mission_manager.slot_topic.time_ns', lambda: now)
+        send([0, 0], now)
+        assert node.claim_next_goal()
+        now += 2_000_000_000
+        send([1, 0], now)
+        assert node.state.slot_alarm
+        for i in range(3):
+            now += 50_000_000
+            send([0, 0], now)
+            assert node.state.slot_alarm is (i != 2)
 
 
 @pytest.mark.parametrize('offset', [0, -1])

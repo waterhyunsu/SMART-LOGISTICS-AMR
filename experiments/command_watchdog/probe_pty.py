@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
+import threading
 import time
 import uuid
 
@@ -16,6 +18,9 @@ from mock_opencr import MockOpenCR
 ZERO = (0, 0)
 FORWARD = (2, 0)
 TURN = (0, 8)
+NO_START = ("torque_off", "missing_imu", "missing_odom")
+FAULTS = NO_START + ("read_delay", "frozen_clock", "lost_ack", "lost_stop_ack", "imu_hang", "odom_hang",
+                     "invalid_imu", "invalid_odom", "duplicate_odom", "replayed_imu")
 
 
 def require(ok, reason):
@@ -34,7 +39,45 @@ def child_owns_port(child, board):
             "expected a watchdog binary with a SIGUSR1 handler")
 
 
-def probe(node, board, child, ns, fault):
+class MockCorrection:
+    """Use the real pair matcher on private topics. Keep its node alive on hangs."""
+
+    def __init__(self, node, ns, fault):
+        from sensor_msgs.msg import Imu, JointState
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from experiments.imu_drift.ros_node import ExactPairs
+
+        self.mode = fault if fault in NO_START else None
+        self.last = None
+        self.delivered = 0
+        self.bridge = fault in ("missing_odom", "odom_hang", "invalid_odom")
+        self.output = node.create_publisher(Imu, ns + "/moveit/imu_corrected", 5)
+        self.pairs = ExactPairs(self.publish, lambda: node.get_clock().now().nanoseconds)
+        node.create_subscription(Imu, ns + "/imu", self.pairs.on_imu, 5)
+        node.create_subscription(JointState, ns + "/joint_states", self.joints, 5)
+        if self.bridge:
+            self.relay = node.create_publisher(JointState, ns + "/to_odom", 5)
+
+    def joints(self, msg):
+        self.pairs.on_joints(msg)
+        if self.bridge and self.mode not in ("missing_odom", "odom_hang"):
+            if self.mode == "invalid_odom":
+                msg.position[0] = float("inf")
+            self.relay.publish(msg)
+
+    def publish(self, msg):
+        if self.mode in ("missing_imu", "imu_hang"):
+            return
+        if self.mode == "invalid_imu":
+            msg.orientation.w = float("nan")
+        if self.mode == "replayed_imu":
+            msg = self.last
+        self.output.publish(msg)
+        self.last = msg
+        self.delivered += 1
+
+
+def probe(node, board, child, ns, fault, correction):
     from geometry_msgs.msg import TwistStamped
     from rclpy.duration import Duration
 
@@ -44,12 +87,13 @@ def probe(node, board, child, ns, fault):
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         require(child.poll() is None, "driver exited during discovery")
-        ready = len(board.commands) >= 40 if fault == "torque_off" else len(board.heartbeats) >= 3
+        ready = len(board.commands) >= 40 if fault in NO_START else len(board.heartbeats) >= 3
         if ready and pub.get_subscription_count() == 1:
             break
         time.sleep(.05)
     else:
-        raise RuntimeError("mock driver discovery timeout")
+        raise RuntimeError(f"discovery timeout, corrected={correction.delivered}, "
+                           f"heartbeats={len(board.heartbeats)}, writes={len(board.commands)}")
 
     def endpoint():
         child_owns_port(child, board)
@@ -66,11 +110,11 @@ def probe(node, board, child, ns, fault):
 
     expected = endpoint()
 
-    def send(value, count, stale=False):
+    def send(value, count, stale=False, period=.05):
         start = time.monotonic()
         times = []
         for i in range(count):
-            time.sleep(max(0, start + i * .05 - time.monotonic()))
+            time.sleep(max(0, start + i * period - time.monotonic()))
             require(endpoint() == expected, "driver subscription changed")
             m = TwistStamped()
             stamp = node.get_clock().now()
@@ -80,7 +124,7 @@ def probe(node, board, child, ns, fault):
             m.twist.linear.x, m.twist.angular.z = (x / 100.0 for x in value)
             times.append(time.monotonic())
             pub.publish(m)
-        time.sleep(max(0, start + count * .05 - time.monotonic()))
+        time.sleep(max(0, start + count * period - time.monotonic()))
         return times
 
     def approve():
@@ -112,33 +156,75 @@ def probe(node, board, child, ns, fault):
                               zero_writes=len(writes) - last - 1)), flush=True)
         return elapsed, gap, len(writes) - last - 1
 
-    if fault == "torque_off":
+    if fault in NO_START:
         approve()
         send(FORWARD, 6)
-        locked("torque_off_at_start", 0)
-        require(not board.heartbeats, "heartbeat during torque-off fault")
+        locked(fault + "_at_start", 0)
+        require(not board.heartbeats, "heartbeat during startup fault")
+        if fault == "missing_odom":
+            require(correction.delivered > 5, "no healthy IMU stream during missing odometry")
         return
-    if fault in ("read_delay", "frozen_clock"):
+
+    def inject(name):
+        from nav_msgs.msg import Odometry
+
         approve()
-        start = len(board.commands)
-        send(FORWARD, 4)
-        require(any(c[1:] == FORWARD for c in board.commands[start:]), "no pre-fault motion")
-        if fault == "frozen_clock":
+        send(FORWARD, 5)
+        start = len(board.commands) - 1
+        require(board.commands[-1][1:] == FORWARD and board.wheels[-1][1] > 0
+                and board.wheels[-1][2] > 0, "no pre-fault motion with wheel feedback")
+        injected = time.monotonic()
+        delivered = correction.delivered
+        if name == "frozen_clock":
             board.freeze_clock = True
-        else:
+        elif name == "read_delay":
             board.delay_read = .25
-        time.sleep(.60)
-        require(board.delay_read == 0, "no read during fault")
+        elif name == "lost_ack":
+            board.drop_writes = True
+        elif name == "lost_stop_ack":
+            board.drop_next_stop_ack = True
+            send(ZERO, 1)
+        elif name == "duplicate_odom":
+            node.create_publisher(Odometry, ns + "/odom", 1)
+        else:
+            correction.mode = name
+        # Maintain valid, fresh motion requests throughout the fault. Silence
+        # timeout and the absolute one-second cap cannot explain a passing stop.
+        send(FORWARD, 12)
+        wire_fault = name in ("read_delay", "frozen_clock", "lost_ack", "lost_stop_ack")
+        onset = board.first_fault if wire_fault else injected
+        require(onset is not None and onset >= injected, "fault never reached the wire")
+        writes = board.commands[start:]
+        first = next((i for i, row in enumerate(writes)
+                      if row[0] >= onset and row[1:] == ZERO), None)
+        require(first is not None, "no stop after fault")
+        require(all(row[1:] == FORWARD for row in writes[:first]), "stopped before fault")
+        require(len(writes) - first >= 2 and all(row[1:] == ZERO for row in writes[first:]),
+                "missing retries or motion resumed after fault")
+        # For a lost stop ACK the zero itself reached the board. Time the
+        # first retry instead of counting that original write as recovery.
+        retry = name == "lost_stop_ack"
+        delay = writes[first + int(retry)][0] - onset
+        require(delay < (.15 if wire_fault else .35), f"{name} late stop: {delay:.3f}s")
+        if name == "odom_hang":
+            require(correction.delivered > delivered + 2, "IMU not live during odometry loss")
+        metric = "fault_to_retry_ms" if retry else "fault_to_zero_ms"
+        print(json.dumps({"case": name, metric: round(delay*1000, 2),
+                          "zero_writes": len(writes)-first}), flush=True)
+        board.drop_writes = False
         board.freeze_clock = False
+        correction.mode = None
         start = len(board.commands)
         beats = len(board.heartbeats)
         child_owns_port(child, board)
-        require(board.commands[-1][1:] == ZERO, "last command after feedback loss not zero")
         approve()
         send(FORWARD, 6)
         child_owns_port(child, board)
-        locked(fault + "_latched", start)
-        require(len(board.heartbeats) == beats, "heartbeat during read fault")
+        locked(name + "_latched", start)
+        require(len(board.heartbeats) == beats, "heartbeat after fault")
+
+    if fault:
+        inject(fault)
         return
     start = len(board.commands)
     send(FORWARD, 6)
@@ -192,23 +278,24 @@ def probe(node, board, child, ns, fault):
     elapsed, _, _ = stopped("absolute_limit", start, TURN, stamps)
     require(.90 <= elapsed <= 1.10, "unexpected absolute motion limit")
 
-    approve()
-    start = len(board.commands)
-    stamps = send(FORWARD, 4)
-    require(any(c[1:] == FORWARD for c in board.commands[start:]), "ACK case never moved")
-    try:
-        board.drop_writes = True
-        stamps.extend(send(FORWARD, 2))
-        time.sleep(.28)
-        _, gap, zeros = stopped("lost_ack", start, FORWARD, stamps)
-        require(gap < .15 and zeros >= 2, "missing zero retries after write failure")
-    finally:
-        board.drop_writes = False
-    start = len(board.commands)
-    approve()
-    send(TURN, 6)
-    send(ZERO, 4)
-    locked("permanent_fault", start)
+    for rolling in (False, True):
+        approve()
+        send(FORWARD, 5)
+        require(board.commands[-1][1:] == FORWARD, "no motion before restart trial")
+        board.hold_wheels = rolling
+        send(ZERO, 5, period=.02)
+        require(board.commands[-1][1:] == ZERO, "missing stop before restart")
+        start = len(board.commands)
+        if rolling:
+            send(ZERO, 5)
+            require(board.wheels[-1][1] > 0, "no rolling wheel feedback")
+        child.send_signal(signal.SIGUSR1)
+        board.hold_wheels = False
+        send(ZERO, 7)
+        send(FORWARD, 4)
+        locked("rolling_restart" if rolling else "premature_restart", start)
+
+    inject("lost_ack")
     require(endpoint() == expected, "endpoint changed at end")
 
 
@@ -216,15 +303,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("driver_path", type=Path)
     parser.add_argument("params_file", type=Path)
-    parser.add_argument("--fault", choices=("torque_off", "read_delay", "frozen_clock"))
+    parser.add_argument("--fault", choices=FAULTS)
     args = parser.parse_args()
     require(args.driver_path.is_file() and args.params_file.is_file(), "expected regular files")
     for key in ("ROS_STATIC_PEERS", "ROS_DISCOVERY_SERVER", "ROS_LOCALHOST_ONLY",
                 "FASTDDS_DEFAULT_PROFILES_FILE", "FASTRTPS_DEFAULT_PROFILES_FILE"):
         os.environ.pop(key, None)
-    os.environ.update(ROS_DOMAIN_ID="76", ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST",
+    os.environ.update(ROS_DOMAIN_ID="91", ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST",
                       RMW_IMPLEMENTATION="rmw_fastrtps_cpp", SKIP_DEFAULT_XML="1")
     import rclpy
+    from rclpy.executors import SingleThreadedExecutor
 
     ns = "/guard_mock_" + uuid.uuid4().hex
     with MockOpenCR() as board:
@@ -234,15 +322,28 @@ def main():
         command = [str(args.driver_path.resolve()), "-i", board.port, "--ros-args",
                    "--params-file", str(args.params_file.resolve()),
                    "-p", "namespace:=''", "-p", "enable_stamped_cmd_vel:=true",
-                   "-r", "cmd_vel:=" + ns + "/cmd_vel"]
-        rclpy.init(args=[], domain_id=76)
+                   "-r", "diff_drive_controller:imu:=" + ns + "/moveit/imu_corrected"]
+        rclpy.init(args=[], domain_id=91)
         node = rclpy.create_node("probe", namespace=ns, use_global_arguments=False,
                                  enable_rosout=False, start_parameter_services=False)
+        corrector = rclpy.create_node("moveit_imu_corrector", use_global_arguments=False,
+                                      enable_rosout=False, start_parameter_services=False)
+        correction = MockCorrection(corrector, ns, args.fault)
+        if correction.bridge:
+            command += ["-r", "diff_drive_controller:joint_states:=" + ns + "/to_odom"]
+        for topic in ("cmd_vel", "imu", "joint_states", "moveit/imu_corrected", "odom", "tf",
+                      "battery_state", "magnetic_field", "sensor_state", "motor_power",
+                      "sound", "reset_odometry"):
+            command += ["-r", f"/{topic}:={ns}/{topic}"]
+        executor = SingleThreadedExecutor()
+        executor.add_node(corrector)
+        thread = threading.Thread(target=executor.spin, daemon=True)
+        thread.start()
         try:
             require(not node.count_subscribers(ns + "/cmd_vel"), "private topic already occupied")
             child = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
             try:
-                probe(node, board, child, ns, args.fault)
+                probe(node, board, child, ns, args.fault, correction)
             finally:
                 if child.poll() is None:
                     child.send_signal(signal.SIGINT)
@@ -253,6 +354,9 @@ def main():
                         child.wait()
             require(child.returncode == 0, f"unclean driver shutdown: {child.returncode}")
         finally:
+            executor.shutdown()
+            thread.join()
+            corrector.destroy_node()
             node.destroy_node()
             rclpy.try_shutdown()
 

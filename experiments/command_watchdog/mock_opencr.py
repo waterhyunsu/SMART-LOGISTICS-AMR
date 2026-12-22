@@ -1,7 +1,7 @@
 """PTY-only OpenCR stand-in for the Waffle Pi driver's DYNAMIXEL 2.0 reads/writes.
 
 No hardware port or ROS graph is opened. Logs record packets received, not
-physical motion. The registers model a stationary, level robot.
+physical motion. Wheel feedback is synthetic, with no dynamics or braking model.
 """
 import os
 import pty
@@ -38,13 +38,20 @@ class MockOpenCR:
     def __init__(self):
         self.commands = []
         self.heartbeats = []
+        self.wheels = []
+        self.first_fault = None
         self.drop_writes = False
+        self.drop_next_stop_ack = False
         self.delay_read = 0
         self.freeze_clock = False
+        self.hold_wheels = False
+        self._delayed = None
+        self._velocity = (0, 0)
+        self._position = [0., 0.]
         self._stop = threading.Event()
         self._memory = bytearray(256)
         self._memory[7] = _ID
-        self._memory[149] = 1  # Mock torque flag only. Both speed registers stay zero.
+        self._memory[149] = 1  # Mock torque flag only.
         struct.pack_into("<ii", self._memory, 42, 1220, 85)
         struct.pack_into("<f", self._memory, 80, 9.81)
         struct.pack_into("<f", self._memory, 96, 1.0)
@@ -60,6 +67,7 @@ class MockOpenCR:
             tty.setraw(self._slave)
             self.port = os.ttyname(self._slave)
             self._start = time.monotonic_ns()
+            self._updated = self._start / 1e9
             self._thread = threading.Thread(target=self._serve, daemon=True)
             self._thread.start()
             return self
@@ -77,6 +85,10 @@ class MockOpenCR:
     def _serve(self):
         pending = bytearray()
         while not self._stop.is_set():
+            # A slow reply must not block observation of earlier stop packets.
+            if self._delayed and time.monotonic() >= self._delayed[0]:
+                os.write(self._master, self._delayed[1])
+                self._delayed = None
             if not select.select([self._master], [], [], .05)[0]:
                 continue
             pending.extend(os.read(self._master, 4096))
@@ -104,19 +116,33 @@ class MockOpenCR:
                 if reply and select.select([], [self._master], [], .05)[1]:
                     os.write(self._master, reply)
 
+    def _update_wheels(self, now):
+        for index, speed in enumerate(self._velocity):
+            self._position[index] += speed * (now - self._updated) * 8
+        self._updated = now
+        struct.pack_into("<iiii", self._memory, 128, *self._velocity,
+                         *(round(p) for p in self._position))
+
     def _handle(self, instruction, params):
+        now = time.monotonic()
         memory = self._memory
         if instruction == 2 and len(params) == 4:
-            if self.delay_read:
-                delay, self.delay_read = self.delay_read, 0
-                time.sleep(delay)
             address, length = struct.unpack("<HH", params)
             if not length or address + length > len(memory):
                 return _status(error=4)
             us = (time.monotonic_ns() - self._start) // 1000
+            if self.freeze_clock or self.delay_read:
+                self.first_fault = self.first_fault or now
             if not self.freeze_clock:
                 struct.pack_into("<II", memory, 10, (us // 1000) & 0xffffffff, us & 0xffffffff)
-            return _status(memory[address:address + length])
+            self._update_wheels(now)
+            self.wheels.append((now, *self._velocity))
+            reply = _status(memory[address:address + length])
+            if self.delay_read:
+                self._delayed = (now + self.delay_read, reply)
+                self.delay_read = 0
+                return None
+            return reply
         if instruction == 3 and len(params) >= 3:
             address = struct.unpack_from("<H", params)[0]
             data = params[2:]
@@ -126,12 +152,20 @@ class MockOpenCR:
                 if len(data) != 24:
                     return _status(error=5)
                 linear, angular = struct.unpack("<i16xi", data)
-                self.commands.append((time.monotonic(), linear, angular))
+                self.commands.append((now, linear, angular))
+                self._update_wheels(now)
+                if not self.hold_wheels or linear or angular:
+                    self._velocity = (linear * 25 - angular * 3, linear * 25 + angular * 3)
             if address == 19:
                 self.heartbeats.append(time.monotonic())
             memory[address:address + len(data)] = data
             # Lost acknowledgment: the write may already have taken effect.
+            if self.drop_next_stop_ack and address == 150 and not any(data):
+                self.drop_next_stop_ack = False
+                self.first_fault = self.first_fault or now
+                return None
             if self.drop_writes and address == 150:
+                self.first_fault = self.first_fault or now
                 return None
             return _status()
         return _status(error=5 if instruction in (2, 3) else 2)
