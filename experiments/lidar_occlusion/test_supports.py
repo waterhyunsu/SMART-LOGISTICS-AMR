@@ -1,9 +1,11 @@
 """Invented geometry. No hardware interfaces or private scans."""
+from array import array
 from math import cos, inf, isnan, nan, radians, sin
+from types import SimpleNamespace
 
 import pytest
 
-from .occlusion import Scan, Sector
+from .occlusion import Scan, Sector, detect_fixed
 from .supports import Support, review
 
 
@@ -90,6 +92,78 @@ def test_edge_of_partial_scan_and_full_turn_seam():
     rays = (.164,) + (2.,)*239
     assert review(frame(*rays, start=0), (post_at(0),)).self_hits == (0,)
     assert not review(frame(*rays[:-1], .2, start=0), (post_at(0),)).self_hits
+
+
+def laser(values, start=0., step=1.5, minimum=0.):
+    a, b, delta, low = array('f', [radians(start), radians(start+(len(values)-1)*step),
+                                   radians(step), minimum])
+    return SimpleNamespace(angle_min=a, angle_max=b, angle_increment=delta,
+                           range_min=low, range_max=8., ranges=array('f', values))
+
+
+def test_float32_measured_full_turn_and_pair_crossing_scan_boundary():
+    rays = [2.] * 240
+    rays[238], rays[0] = .164, .186
+    for scan in (frame(*rays, start=122.8), Scan.from_laserscan(laser(rays, 122.8))):
+        result = review(scan, (post_at(119.8),))
+        assert result.candidate_pair == (238, 0)
+        assert result.view is scan and not result.self_hits
+        for index in result.candidate_pair:
+            assert result.observe(Sector(scan.angle(index), .01), .30).state == 'obstacle'
+
+
+def test_measured_scan_preserves_float32_endpoints_and_invalid_beams():
+    msg = laser([.16, .30, 0., 2., .159, 2.], minimum=.16)
+    original = msg.ranges.tolist()
+    scan = Scan.from_laserscan(msg, yaw=7)
+    result = review(scan)
+    assert result.observe(Sector(7, .01), .30).state == 'obstacle'
+    assert result.observe(Sector(8.5, .01), .30).state == 'obstacle'
+    assert result.observe(Sector(10, .01), .30).state == 'unknown'
+    assert result.observe(Sector(13, .01), .30).state == 'unknown'
+    assert result.observe(Sector(11.5, .01), .30).state == 'observed'
+    assert detect_fixed([scan]*5)[0].half == pytest.approx(2.25, abs=1e-5)
+    assert original == msg.ranges.tolist()
+
+
+def test_zero_minimum_metadata_does_not_erase_positive_near_hits():
+    scan = Scan.from_laserscan(laser([0., .08, 2.]))
+    assert not scan.valid(0.) and scan.valid(scan.ranges[1])
+    assert review(scan).observe(Sector(1.5, .01), .30).state == 'obstacle'
+
+
+def test_support_review_includes_float32_160mm_but_preserves_300mm_neighbor():
+    support = Support(.163, 0., .006)
+    isolated = Scan.from_laserscan(laser([2., .16, 2.], -1.5, minimum=.16))
+    assert review(isolated, [support]).self_hits == (1,)
+    close = Scan.from_laserscan(laser([2., .16, .30], -1.5, minimum=.16))
+    assert review(close, [support]).view is close
+
+
+def test_measurement_converter_rejects_duplicate_endpoints_and_bad_last_bearing():
+    with pytest.raises(ValueError):
+        Scan.from_laserscan(laser([2.]*241))
+    msg = laser([2.] * 240)
+    msg.angle_max += .2
+    with pytest.raises(ValueError):
+        Scan.from_laserscan(msg)
+
+
+def test_nonuniform_seam_uses_actual_first_and_last_bearings():
+    # 239 beams, 238 intervals. A fictitious 240th ray would exceed 360°.
+    step = 359.0 / 238
+    m = laser([2., .185] + [2.] * 236 + [.163], start=121.5, step=step)
+    scan = Scan.from_laserscan(m)
+    assert scan.full_turn
+    assert scan.suspect_at(scan.angle(238), .30)
+    assert not scan.suspect_at(scan.angle(0), .30)
+    assert review(scan).candidate_pair == (238, 1)
+    seam, = scan.gaps(lambda i: i in (238, 0))
+    assert seam.center == pytest.approx(121., abs=1e-4)
+    assert seam.half == pytest.approx((1. + step) / 2, abs=1e-4)
+    m.angle_max = m.angle_min + radians(360.2)
+    with pytest.raises(ValueError):
+        Scan.from_laserscan(m)
 
 
 @pytest.mark.parametrize('args', [(0, 0, .006), (nan, .16, .006), (.17, .1, 0),

@@ -14,7 +14,7 @@ def series(raw=False, drift=True):
         d = i * .005 if drift else 0.
         rows['imu'][t] = radians(179.8 + d)
         rows['corrected'][t] = radians(179.8)
-        rows['wheel'][t] = (0., 0.)
+        rows['wheel'][t] = (0., 0., 0., 0.)
         rows['odom'][t] = (radians(-90. + (d if raw else 0.)), 1., 2.)
         rows['tf'][t] = rows['odom'][t]
     return rows
@@ -32,6 +32,32 @@ def test_no_drift_is_not_evidence_of_correction():
     assert audit.compare(series(drift=False))['status'] == 'indistinguishable'
 
 
+@pytest.mark.parametrize('raw_factor', [0., .5, -1., 2.])
+def test_offset_must_cancel_drift_not_create_amplify_or_reverse_it(raw_factor):
+    data = series(drift=False)
+    for i, t in enumerate(data['imu']):
+        angle = max(0, i - 39) * .00005
+        data['imu'][t] = raw_factor * angle
+        data['corrected'][t] = angle
+        data['odom'][t] = data['tf'][t] = (angle, 0., 0.)
+    with pytest.raises(ValueError, match='cancel'):
+        audit.compare(data)
+
+
+def test_sub_tolerance_invented_drift_cannot_build_up_to_positive_evidence():
+    data = series(drift=False)
+    for i in range(301):
+        t = 1_000_000_000 + i * 50_000_000
+        angle = i * .9e-6
+        data['wheel'][t] = (0., 0., 0., 0.)
+        data['imu'][t] = 0.
+        data['corrected'][t] = angle
+        data['odom'][t] = data['tf'][t] = (angle, 0., 0.)
+    result = audit.compare(data)
+    assert result['max_raw_corrected_separation_deg'] > .01
+    assert result['status'] == 'indistinguishable'
+
+
 def test_raw_odom_path_is_detected_even_when_tf_matches():
     with pytest.raises(ValueError, match='corrected'):
         audit.compare(series(raw=True))
@@ -42,13 +68,127 @@ def test_no_positive_result_for_suppressed_motion(failure):
     data = series()
     for i, t in enumerate(data['wheel']):
         if failure != 'rapid_yaw':
-            data['wheel'][t] = (-.022*i, .022*i)
+            data['wheel'][t] = (-.022*i, .022*i, 0., 0.)
         if failure == 'rapid_yaw':
             data['imu'][t] = .005*i
         if failure == 'both_frozen':
             data['imu'][t] = data['corrected'][t]
     with pytest.raises(ValueError):
         audit.compare(data)
+
+
+@pytest.mark.parametrize('step', [.003, -.003, .0001])
+def test_same_direction_creep_cannot_validate_a_frozen_heading(step):
+    data = series()
+    for i, t in enumerate(data['wheel']):
+        data['wheel'][t] = (step*i, step*i, 0., 0.)
+    with pytest.raises(ValueError, match='moving'):
+        audit.compare(data)
+
+
+@pytest.mark.parametrize('speed', [.001, -.001])
+def test_speed_alone_blocks_correction_and_restarts_dwell(speed):
+    data = series()
+    data['wheel'][2_000_000_000] = (0., 0., speed, 0.)
+    with pytest.raises(ValueError, match='moving'):
+        audit.compare(data)
+
+
+@pytest.mark.parametrize('wheel', [(0., 0.), (0., 0., 0., float('nan'))])
+def test_cannot_claim_stationarity_without_both_velocities(wheel):
+    data = series()
+    data['wheel'][1_500_000_000] = wheel
+    with pytest.raises(ValueError, match='wheel'):
+        audit.compare(data)
+
+
+def drifting_until(start, stop):
+    data = series(drift=False)
+    for i, t in enumerate(data['imu']):
+        data['imu'][t] += radians(.005 * max(0, min(i, stop) - start + 1))
+    return data
+
+
+def test_already_correcting_at_capture_start_needs_independent_evidence():
+    result = audit.compare(drifting_until(1, 39))
+    assert result['max_raw_corrected_separation_deg'] > .01
+    assert result['status'] == 'indistinguishable'
+    assert result['max_stationary_separation_deg'] == pytest.approx(0.)
+    assert result['stationary_samples'] == 41
+    assert sum(section['samples'] for section in result['intervals']) == 80
+
+
+@pytest.mark.parametrize('first', [50, 51])
+def test_after_velocity_observation_require_full_dwell_from_first_quiet_sample(first):
+    data = drifting_until(first, 80)
+    data['wheel'][1_500_000_000] = (0., 0., 0., -.002)
+    if first == 50:
+        with pytest.raises(ValueError, match='dwell'):
+            audit.compare(data)
+    else:
+        result = audit.compare(data)
+        assert result['status'] == 'correction_observed'
+        assert result['stationary_samples'] == 30
+        assert result['max_stationary_separation_deg'] == pytest.approx(.15)
+
+
+def test_new_extrema_after_ambiguous_creep_restart_dwell():
+    data = drifting_until(70, 80)
+    for i, t in enumerate(data['wheel']):
+        p = min(i, 5) * .001 + (i >= 35) * .001
+        data['wheel'][t] = (p, p, 0., 0.)
+    with pytest.raises(ValueError, match='dwell'):
+        audit.compare(data)
+
+
+def test_bounded_encoder_jitter_can_still_qualify():
+    data = series()
+    for i, t in enumerate(data['wheel']):
+        p = (i % 3) * .001534
+        data['wheel'][t] = (p, -p, 0., 0.)
+    assert audit.compare(data)['status'] == 'correction_observed'
+
+
+def test_late_cumulative_excursion_invalidates_apparent_early_stop():
+    data = drifting_until(40, 72)
+    for i, t in enumerate(data['wheel']):
+        # No two-second window exceeds two ticks. The third tick reveals creep.
+        p = (i // 25) * .001534
+        data['wheel'][t] = (p, p, 0., 0.)
+    result = audit.compare(data)
+    assert result['status'] == 'indistinguishable'
+    assert result['stationary_samples'] == 0
+    assert any(row['phase'] == 'ambiguous' for row in result['intervals'])
+
+
+def test_small_moving_offset_errors_cannot_hide_across_velocity_changes():
+    data = series(drift=False)
+    for i, t in enumerate(data['wheel']):
+        data['imu'][t] += i * .9e-6
+        data['wheel'][t] = (0., 0., (i % 2) * .002, 0.)
+    with pytest.raises(ValueError, match='dwell|moving'):
+        audit.compare(data)
+
+
+def test_corrector_stop_then_restart_matches_audit():
+    from experiments.imu_drift.yaw import StationaryYaw
+
+    data = series(drift=False)
+    state = StationaryYaw()
+    for i, t in enumerate(data['imu']):
+        angle = i * .00003
+        position = min(i, 15) * .01
+        speed = .2 if i <= 15 else 0.
+        positions = (position, position)
+        speeds = (speed, speed)
+        offset = state.update(t, angle, positions, speeds, (0., 0., .001), 9.81)
+        data['wheel'][t] = (*positions, *speeds)
+        data['imu'][t] = angle
+        data['corrected'][t] = angle + offset
+        data['odom'][t] = data['tf'][t] = (angle + offset, 0., 0.)
+    result = audit.compare(data)
+    assert result['status'] == 'correction_observed'
+    assert result['stationary_samples'] == 25
 
 
 @pytest.mark.parametrize('key', ['corrected', 'wheel', 'tf'])

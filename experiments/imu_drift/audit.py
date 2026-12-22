@@ -38,6 +38,95 @@ def yaw(q):
     return heading(q)
 
 
+def _wheel_phases(stamps, wheels):
+    """Independently check wheel evidence over each entire candidate stop."""
+    phases = []
+    bounds = previous = None
+    initial = True
+    settling = False
+    for i, t in enumerate(stamps):
+        pair = wheels[t]
+        if len(pair) != 4 or not all(map(isfinite, pair)):
+            raise ValueError('expected finite wheel positions and velocities')
+        positions = pair[:2]
+        step = max(abs(p-q) for p, q in zip(positions, previous)) if previous else 0.
+        previous = positions
+        if max(map(abs, pair[2:])) >= .001 or step > .0032:
+            bounds = None
+            initial = settling = False
+            phases.append('moving')
+            continue
+        if bounds is None:
+            bounds = [(p, p) for p in positions]
+            candidate, since = i, t
+        updated = [(min(lo, p), max(hi, p)) for (lo, hi), p in zip(bounds, positions)]
+        if any(hi - lo > .0032 for lo, hi in updated):
+            # The first few ticks may have already appeared stationary. Remove
+            # that evidence even if correction stopped just before this tick.
+            for j in range(candidate, i):
+                if phases[j] == 'stationary':
+                    phases[j] = 'ambiguous'
+            phases.append('moving')
+            bounds = [(p, p) for p in positions]
+            initial, settling = False, True
+            candidate, since = i + 1, None
+            continue
+        if settling and updated != bounds:
+            since = None
+        elif since is None:
+            since = t
+        bounds = updated
+        if since is not None and t-since >= 2_000_000_000:
+            phases.append('stationary')
+            settling = False
+        else:
+            # On a running system the filter may have settled before capture.
+            phases.append('initial' if initial else 'dwell')
+    return phases
+
+
+def _intervals(stamps, phases, offsets, errors, corrected):
+    """Each increment belongs to the wheel phase at its ending timestamp."""
+    result = []
+    held_offset = offsets[0]
+    stationary_separation = 0.
+    for i in range(1, len(stamps)):
+        t, prev_t = stamps[i], stamps[i-1]
+        phase = phases[i]
+        if not result or result[-1]['phase'] != phase:
+            origin = offsets[i-1]
+            hold_start = i-1
+            result.append(dict(phase=phase, start_s=(prev_t-stamps[0])*1e-9, samples=0,
+                               max_offset_change_deg=0., max_tracking_error_deg=0.))
+        interval = result[-1]
+        interval['samples'] += 1
+        interval['end_s'] = (t-stamps[0])*1e-9
+        step = abs(remainder(offsets[i]-offsets[i-1], 2*pi))
+        # Alternating moving and dwell samples must preserve the same offset.
+        blocked = phase in ('moving', 'dwell')
+        if not blocked:
+            held_offset = offsets[i]
+        held_error = abs(remainder(offsets[i]-held_offset, 2*pi))
+        limit = 0. if blocked else .010 * (t-prev_t) * 1e-9
+        if step > limit + 1e-6 or held_error > 1e-6:
+            raise ValueError(f'unexpected correction during {phase} at {(t-stamps[0])*1e-9:.6f}s')
+        # StationaryYaw either preserves its offset or cancels the raw yaw
+        # increment. Tracking an invented corrected drift is not a valid hold.
+        if step > 1e-6 and abs(remainder(corrected[t]-corrected[prev_t], 2*pi)) > 1e-6:
+            raise ValueError(f'offset did not cancel raw yaw at {(t-stamps[0])*1e-9:.6f}s')
+        if phase == 'stationary':
+            # Compare with the whole hold so sub-tolerance steps cannot
+            # accumulate evidence as the corrected heading drifts.
+            if abs(remainder(corrected[t]-corrected[stamps[hold_start]], 2*pi)) > 1e-6:
+                hold_start = i
+            held_change = abs(degrees(remainder(offsets[i]-offsets[hold_start], 2*pi)))
+            stationary_separation = max(stationary_separation, held_change)
+        change = abs(degrees(remainder(offsets[i]-origin, 2*pi)))
+        interval['max_offset_change_deg'] = max(interval['max_offset_change_deg'], change)
+        interval['max_tracking_error_deg'] = max(interval['max_tracking_error_deg'], errors[i])
+    return result, stationary_separation
+
+
 def compare(rows):
     """Check a shared interval, allowing only partial packets at the two edges."""
     if any(not rows.get(key) for key in TOPICS):
@@ -52,41 +141,44 @@ def compare(rows):
     stamps = sorted({t for k in TOPICS for t in rows[k] if start <= t <= end})
     if any(b-a > MAX_NS for a, b in zip(stamps, stamps[1:])):
         raise ValueError('sampling gap')
-    origin = previous = wheel_anchor = None
-    max_error = separation = 0.
+    if any(t not in rows[k] for t in stamps for k in TOPICS):
+        raise ValueError('missing matched timestamp')
+    phases = _wheel_phases(stamps, rows['wheel'])
+    origin = wheel_anchor = None
+    offsets, errors = [], []
+    separation = 0.
     for t in stamps:
-        if not all(t in rows[key] for key in TOPICS):
-            raise ValueError('missing matched timestamp')
         pose, tf = rows['odom'][t], rows['tf'][t]
         raw, corrected = rows['imu'][t], rows['corrected'][t]
-        left, right = rows['wheel'][t]
+        left, right = rows['wheel'][t][:2]
         if not all(map(isfinite, (*pose, *tf, raw, corrected, left, right))):
             raise ValueError('nonfinite pose')
         if (abs(remainder(tf[0]-pose[0], 2*pi)) > 1e-6
                 or hypot(tf[1]-pose[1], tf[2]-pose[2]) > 1e-6):
             raise ValueError('TF and odometry disagree')
-        if previous is not None:
-            prev_t, prev_raw, prev_corrected, prev_l, prev_r = previous
-            offset_step = remainder((corrected-prev_corrected) - (raw-prev_raw), 2*pi)
-            rolling = max(abs(left-prev_l), abs(right-prev_r)) > .0032
-            limit = 0. if rolling else .010 * (t-prev_t) * 1e-9
-            if abs(offset_step) > limit + 1e-6:
-                raise ValueError('unexpected correction while moving')
+        offsets.append(corrected - raw)
         if wheel_anchor is None or abs(remainder(corrected-wheel_anchor[0], 2*pi)) > 1e-6:
             wheel_anchor = (corrected, right-left)
         elif abs(right-left-wheel_anchor[1]) > .05:
             raise ValueError('frozen heading during differential wheel motion')
-        previous = t, raw, corrected, left, right
         # The driver starts at an independent yaw zero. Compare relative rotation.
         angles = raw, corrected, pose[0]
         if origin is None:
             origin = angles
         changes = [degrees(remainder(a - ref, 2*pi)) for a, ref in zip(angles, origin)]
-        max_error = max(max_error, abs(remainder(changes[2]-changes[1], 360)))
+        errors.append(abs(remainder(changes[2]-changes[1], 360)))
         separation = max(separation, abs(remainder(changes[0]-changes[1], 360)))
+    intervals, stationary_separation = _intervals(
+        stamps, phases, offsets, errors, rows['corrected'])
+    max_error = max(errors)
     if max_error > .001:
-        raise ValueError('odometry does not follow corrected IMU')
-    return dict(status='correction_observed' if separation > .01 else 'indistinguishable',
+        when = (stamps[errors.index(max_error)]-start)*1e-9
+        raise ValueError(f'odometry does not follow corrected IMU at {when:.6f}s')
+    stationary = [row for row in intervals if row['phase'] == 'stationary']
+    status = 'correction_observed' if stationary_separation > .01 else 'indistinguishable'
+    return dict(status=status, intervals=intervals,
+                stationary_samples=sum(row['samples'] for row in stationary),
+                max_stationary_separation_deg=stationary_separation,
                 samples=len(stamps), seconds=(end-start)*1e-9,
                 raw_delta_deg=changes[0], corrected_delta_deg=changes[1],
                 odom_delta_deg=changes[2], max_tracking_error_deg=max_error,
@@ -134,9 +226,11 @@ def observe(node, seconds=10.):
                 value = yaw(msg.orientation)
             elif key == 'wheel':
                 if (msg.header.frame_id != 'base_link' or tuple(msg.name) != WHEELS
-                        or len(msg.position) != 2 or not all(map(isfinite, msg.position))):
+                        or len(msg.position) != 2 or len(msg.velocity) != 2):
                     raise ValueError('unexpected stock driver wheel layout')
-                value = tuple(msg.position)
+                value = (*msg.position, *msg.velocity)
+                if not all(map(isfinite, value)):
+                    raise ValueError('invalid wheel sample')
             else:
                 if msg.header.frame_id != 'odom' or msg.child_frame_id != 'base_footprint':
                     raise ValueError('wrong odometry frames')

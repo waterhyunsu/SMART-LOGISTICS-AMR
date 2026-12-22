@@ -1,0 +1,91 @@
+"""Private simulation chain. The only wheel input is the Gazebo-only relay."""
+from pathlib import Path
+from runpy import run_path
+from tempfile import TemporaryDirectory
+from xml.etree import ElementTree as ET
+
+import xacro
+import yaml
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import (ExecuteProcess, GroupAction, IncludeLaunchDescription,
+                            OpaqueFunction, RegisterEventHandler, TimerAction)
+from launch.event_handlers import OnShutdown
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch_ros.actions import Node, SetRemap
+
+HERE = Path(__file__).resolve().parent
+AIRPORT = HERE.parent / 'airport_sim'
+
+
+def parameters(params, directory):
+    for name in ('controller_server', 'behavior_server', 'velocity_smoother',
+                 'collision_monitor', 'docking_server'):
+        params[name]['ros__parameters']['enable_stamped_cmd_vel'] = True
+    params['amcl']['ros__parameters'].update(
+        set_initial_pose=True, initial_pose={'x': 0., 'y': 0., 'yaw': 0., 'z': 0.},
+        laser_max_range=20., alpha1=.008, alpha2=.008, alpha3=.008, alpha4=.008,
+        update_min_d=.12, update_min_a=.12)
+    params['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml'] = (
+        run_path(str(AIRPORT / 'airport.launch.py'))['airport_pose_tree'](directory))
+    # A 20 Hz controller can take longer than Jazzy's 20 ms halt-result
+    # wait. This only affects the BT result wait, never the command lease.
+    params['bt_navigator']['ros__parameters']['default_cancel_timeout'] = 500
+    controller = params['controller_server']['ros__parameters']
+    controller['general_goal_checker']['xy_goal_tolerance'] = .10
+    controller['FollowPath'] = {
+        'plugin': 'nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController',
+        'desired_linear_vel': .16, 'rotate_to_heading_angular_vel': .5,
+        'use_collision_detection': True, 'allow_reversing': False,
+        'regulated_linear_scaling_min_speed': .08, 'min_approach_linear_velocity': .05,
+    }
+    params['velocity_smoother']['ros__parameters'].update(
+        max_velocity=[.16, 0., .60], min_velocity=[0., 0., -.60],
+        max_accel=[.5, 0., 1.], max_decel=[-.5, 0., -1.],
+        velocity_timeout=.2, stamp_smoothed_velocity_with_smoothing_time=False)
+    params['collision_monitor']['ros__parameters'].update(
+        cmd_vel_in_topic='cmd_vel_smoothed', cmd_vel_out_topic='/guard_sim/checked')
+    return params
+
+
+def generate_launch_description():
+    run_path(str(HERE / 'isolation.py'))['require_isolation']()
+    tb = Path(get_package_share_directory('nav2_minimal_tb3_sim'))
+    nav = Path(get_package_share_directory('nav2_bringup'))
+    temp = TemporaryDirectory(prefix='guard-gazebo-')
+    folder = Path(temp.name)
+    sdf = ET.fromstring(xacro.process_file(str(AIRPORT / 'assets/airport.sdf.xacro')).toxml())
+    sdf.find('world/physics/real_time_factor').text = '0.8'
+    model = ET.fromstring(xacro.process_file(str(tb / 'urdf/gz_waffle.sdf.xacro')).toxml()).find('model')
+    model.find("plugin[@name='gz::sim::systems::DiffDrive']/topic").text = '/guard_sim/wheels'
+    observer = ET.SubElement(model, 'plugin', filename='gz-sim-odometry-publisher-system',
+                             name='gz::sim::systems::OdometryPublisher')
+    ET.SubElement(observer, 'odom_topic').text = '/guard_sim/world'
+    sdf.find('world').append(model)
+    ET.ElementTree(sdf).write(folder / 'trial.sdf', encoding='utf-8')
+
+    bridge = yaml.safe_load((tb / 'configs/turtlebot3_waffle_bridge.yaml').read_text())
+    inputs = [row for row in bridge if row['direction'] != 'GZ_TO_ROS']
+    if len(inputs) != 1 or inputs[0]['topic_name'] != 'cmd_vel':
+        raise ValueError('Unexpected simulator bridge configuration')
+    inputs[0]['topic_name'] = '/guard_sim/wheels'
+    bridge.append(dict(topic_name='/guard_sim/world', ros_type_name='nav_msgs/msg/Odometry',
+                       gz_type_name='gz.msgs.Odometry', direction='GZ_TO_ROS'))
+    (folder / 'bridge.yaml').write_text(yaml.safe_dump(bridge))
+    params = yaml.safe_load((nav / 'params/nav2_params.yaml').read_text())
+    (folder / 'trial.yaml').write_text(yaml.safe_dump(parameters(params, folder)))
+    bringup = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(str(nav / 'launch/bringup_launch.py')),
+        launch_arguments={'map': str(AIRPORT / 'assets/airport.yaml'), 'use_sim_time': 'true',
+                          'use_composition': 'False', 'params_file': str(folder / 'trial.yaml')}.items())
+    return LaunchDescription([
+        RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=lambda _: temp.cleanup())])),
+        ExecuteProcess(cmd=['gz', 'sim', '-s', '-r', '--headless-rendering', str(folder / 'trial.sdf')]),
+        Node(package='ros_gz_bridge', executable='parameter_bridge', name='guard_bridge',
+             parameters=[{'config_file': str(folder / 'bridge.yaml')}]),
+        Node(package='robot_state_publisher', executable='robot_state_publisher',
+             parameters=[{'use_sim_time': True,
+                          'robot_description': (tb / 'urdf/turtlebot3_waffle.urdf').read_text()}]),
+        TimerAction(period=5., actions=[GroupAction(actions=[
+            SetRemap(src='docking_server:cmd_vel', dst='cmd_vel_nav'), bringup])]),
+    ])

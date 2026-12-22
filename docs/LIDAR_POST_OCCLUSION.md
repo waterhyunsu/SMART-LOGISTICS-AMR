@@ -37,14 +37,19 @@ TurtleBot3 Waffle Pi의 LDS-02는 기존 위치에 두고, 그 위에 추가 상
 4. **최종 장착 상태를 확인한다.** 기둥 4개, 상판, 볼트, 케이블, 휴대폰과 시연 가방을 최종 상태로 장착한다. 기준 스캔과 대조하고 기둥별 사각이 겹치는 구간 또는 상판·케이블 때문에 새로 가려지는 구간도 표시한다. 정면과 회전 시 차체가 지나갈 방향의 가림은 D 담당이 검토한다.
 5. **판정 근거를 남긴다.** 스캔 프레임, 센서 최소·최대 거리, 각도 간격, 기둥 배치 사진, 무효값 또는 근거리 반사 여부와 원본 스캔을 함께 저장한다. 장착 위치를 바꾸면 기준 자세에서 같은 비교를 다시 한다.
 
-현장 센서가 이미 동작 중일 때 공용 PC의 해당 ROS 환경에서 다음을 사용한다. 기록은 수 초 유지한 뒤 Ctrl+C로 종료하고, 두 번째 측정부터는 폴더 이름을 `post-01`~`post-04`, `assembled`로 바꾼다.
+현장 센서가 이미 동작 중일 때 공용 PC의 해당 ROS 환경에서 다음을 사용한다. 장착 전과 장착 후에 각각 [정지 점검](../ros2_ws/src/mission_manager/REAL_PREFLIGHT.md)을 병행한다. 원본은 저장소 밖에 보관하고 두 번째 측정부터는 폴더 이름을 `post-01`~`post-04`, `assembled`로 바꾼다.
 
 ```bash
 ros2 topic info /scan -v
+ros2 topic info /odom -v
 ros2 topic echo /scan --once --qos-reliability best_effort
-evidence=$(mktemp -d)
-ros2 bag record -o "$evidence/baseline" /scan
+evidence=$(mktemp -d "$HOME/moveit-lidar.XXXXXX")
+ros2 bag record -o "$evidence/baseline" /scan /odom
+# 충분히 기록한 뒤 Ctrl+C로 종료한다.
+ros2 bag info "$evidence/baseline"
 ```
+
+각 조건에서 같은 정지 구간의 `/scan`, `/odom`을 각각 **연속 120개 이상** 확보한다. 메시지 수와 함께 장치·발행자·좌표계가 유지되고 각 토픽 시각이 증가하는지, 동시각 오도메트리가 정지 상태인지 확인한다. 발행자 변경·이동·중복 또는 역순 시각·1초 이상 단절이 있으면 그 구간은 제외하고 새로 수집한다. [40프레임씩 세 구간을 비교하는 방법](../experiments/lidar_occlusion/FIELD.md)에 따라 장착 전후를 따로 분석한다. 요약 JSON만으로 원본 빔을 재생할 수 없다.
 
 `ranges[i]`가 가리키는 각도는 `angle_min + i × angle_increment` 라디안이다. 도 단위로 바꿀 때는 `180 / π`를 곱한다. 실제 정면 방향과 번호 순서를 프레임에 맞춰 확인하고, 스캔 시작·끝에 걸치는 사각은 한 구간으로 기록한다.
 

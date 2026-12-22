@@ -47,6 +47,16 @@ def test_partial_open_closes_first_pin():
     assert opened.closed
 
 
+def test_stalled_polling_forgets_both_debounce_histories(monkeypatch):
+    now = 5.
+    monkeypatch.setattr('mission_manager.slot_input.monotonic', lambda: now)
+    with ExitStack() as stack:
+        pair = BeamPair(stack, lambda pin, **kw: Pin())
+        assert [pair.read() for _ in range(3)][-1] == (False, False)
+        now += 1.
+        assert [pair.read() for _ in range(3)] == [(None, None), (None, None), (False, False)]
+
+
 def test_read_failure_never_becomes_empty():
     class Failure(Pin):
         @property

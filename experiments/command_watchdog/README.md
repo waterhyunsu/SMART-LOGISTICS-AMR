@@ -23,8 +23,13 @@ sha256sum "$entry"
 
 ## 동작
 
+아래는 **저장소의 새 시험 빌드** 기준이다. 2026-12-21 기체에 설치했던 v5에 이 변경이 적용된 것은 아니다. 기체 구성 변경과 실물 재시험은 C·D와 별도로 조율한다.
+
 - Jazzy용 `turtlebot3_node` 2.3.7의 대상 파일을 SHA-256으로 대조한 뒤 새 디렉터리에만 복사한다. 기본 빌드는 새 가상 직렬 포트만 허용한다. 포트를 생략하면 종료한다.
 - 시작 시 명령을 0으로 쓰고 응답을 확인한다. OpenCR 시동 시 수행한 자이로 보정을 사용하며 보정 진행 중에는 시작하지 않는다. `TwistStamped`만 받는다. 최초 실제 속도를 내보내려면 단일 발행자, 같은 발행자의 연속 정지 명령 3개 이상, 정지 속도 피드백 4개 이상, 기체 내 해당 프로세스의 일회성 승인, 승인 후 새로운 정지 명령이 필요하다. 시동과 재접속으로 승인이 생기지 않는다.
+- 주행을 시작하면 이전 정지 근거를 지운다. 정지 출력의 쓰기 응답을 받은 뒤 읽기 시작한 양륜 속도가 연속 4회 모두 0이어야 한다. 정지 후보 구간 전체에서 각 엔코더의 최댓값과 최솟값 차이도 2틱 이하여야 한다. 이 조건이 갖춰지기 전의 승인은 폐기한다. 승인 후 출발 전에 바퀴가 움직여도 승인을 잃는다.
+- 드라이버는 `/moveit/imu_corrected`와 `/odom`을 직접 구독한다. 보드 측정과 같은 시각의 두 메시지가 도착하고 원본 IMU·양륜·보정 IMU·오도메트리 발행자가 각각 하나로 확인되기 전까지 승인을 받지 않는다. 오도메트리 입력도 같은 시각의 보정 IMU와 양륜만 짝짓는다. 5초 안에 준비되지 않거나 발행자 중복·교체, 잘못된 프레임·수치·시각을 발견하면 잠근다.
+- 독립 스레드는 ROS 콜백 실행 여부와 무관하게 마지막 짝과 발행자 확인 결과를 검사한다. 최초 수신 이후 250 ms 이상 새 짝이 없거나 발행자 확인이 지연되면 정지하고 잠근다. 전송 지연은 유효 시간에서 뺀다. 보정 프로세스가 살아 있어도 출력이 멈추면 같은 제한이 적용된다.
 - 독립 스레드는 약 10 ms마다 직렬 포트를 확보한 **후** 만료 여부를 확인한다. 150 ms 이상 지연된 입력, 미래 또는 역순 시각, 발행자 변경, 허용하지 않는 속도는 거부한다. 명령 유효 시간 200 ms에서 전송 지연을 차감한다. 최대 1초 동안만 같은 속도를 유지할 수 있다. 0을 받거나 만료되면 새 승인이 필요하다. 이 시간은 실제 제동 시간의 상한을 보증하지 않는다.
 - 토크 꺼짐, 버튼 입력, 보드 상태 이상, 전압 11.20 V 미만, 센서 시각 정지·역행, 180 ms 이상 피드백 공백, 읽기·쓰기 오류가 발생하면 시험을 잠근다. 이 값들은 시험 설계값이다. 드라이버는 토크를 켜지 않는다. 읽기 실패로 남은 이전 샘플을 새 측정으로 내보내지 않는다.
 - 정지 명령의 쓰기 응답이 없으면 0을 다시 보내고 정상 연결 신호를 보류한다. 직렬선 단절, 기체 프로세스 전체 정지, 별도의 물리 버튼·조종기 입력까지 제어할 수는 없다. [ROBOTIS OpenCR 제어 코드](https://github.com/ROBOTIS-GIT/OpenCR/blob/master/arduino/opencr_arduino/opencr/libraries/turtlebot3_ros2/src/turtlebot3/turtlebot3.cpp)를 참고한다. 설치된 펌웨어의 실제 동작은 개별 시험으로 확인한다.
@@ -43,13 +48,16 @@ python3 -B stage_driver.py "${TB3_NODE_SRC:?}" "$work/src/turtlebot3_node"
 driver="$work/install/turtlebot3_node/lib/turtlebot3_node/turtlebot3_ros"
 params="$work/src/turtlebot3_node/param/waffle_pi.yaml"
 python3 -B probe_pty.py "$driver" "$params"
-for fault in torque_off read_delay frozen_clock
+for fault in torque_off missing_imu missing_odom read_delay frozen_clock lost_ack lost_stop_ack \
+  imu_hang odom_hang invalid_imu invalid_odom duplicate_odom replayed_imu
 do
   python3 -B probe_pty.py "$driver" "$params" --fault "$fault"
 done
 ```
 
-`mock_opencr.py`는 가상 직렬 포트로 DYNAMIXEL 2.0 패킷을 읽는다. 시뮬레이션한 레지스터의 바퀴 속도는 항상 0이다. 출력 중 `request_to_zero_ms`는 정지 요청에서 가상 보드가 0을 받은 시점까지, `sent_to_zero_ms`는 마지막 유효 구동 입력에서 0 수신까지다. 발행 유지 중 입력 중단과 발행자 제거를 구분한다.
+`probe_pty.py`는 도메인 91, LOCALHOST, 임의의 토픽 접두사로 실행한다. 보정기는 저장소의 `ExactPairs`를 사용한다. 드라이버의 오도메트리 발행을 직접 검사하며, 오도메트리 중단 시험에서는 보정 IMU는 계속 발행한다. `mock_opencr.py`는 가상 직렬 포트로 DYNAMIXEL 2.0 패킷을 읽고 양륜 속도·엔코더 레지스터를 모의 갱신한다. 구동 후 양륜이 계속 도는 경우와 정지 측정이 충분히 쌓이기 전에 재승인을 시도하는 경우도 검사한다.
+
+출력 중 `request_to_zero_ms`는 정지 요청부터, `sent_to_zero_ms`는 마지막 유효 구동 입력부터, `fault_to_zero_ms`는 장애 발생부터 가상 보드가 첫 0을 받은 시점까지다. 정지 명령 자체의 응답만 유실한 경우에는 첫 0 수신부터 첫 재전송까지를 `fault_to_retry_ms`로 기록한다. 쓰기 응답 유실·읽기 지연·보드 시각 정지는 첫 영향 패킷을 기준으로 하고 ROS 장애는 주입 시점을 기준으로 한다. 장애 후에도 정상 명령을 계속 보내며 정지 지연, 0 재전송과 재승인 거부를 확인한다. 이 수치는 가상 포트에서 측정한 패킷 전달 지연이며 실물 제동 성능은 미확인이다.
 
 ## 실물 판정 범위
 

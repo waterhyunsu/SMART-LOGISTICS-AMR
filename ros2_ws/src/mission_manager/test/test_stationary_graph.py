@@ -31,7 +31,9 @@ def test_rejects_shared_domain_or_external_peers_before_ros_init(
 
 @pytest.mark.parametrize('count,transient', [
     (0, None), (1, None), (2, None), (0, '/clock'), (0, 'cmd_vel'),
-    (0, 'scan'), (0, 'odom'), (0, 'bag_slots'), (0, 'stale_scan'), (0, 'stale_odom')])
+    (0, 'scan'), (0, 'odom'), (0, 'bag_slots'), (0, 'stale_scan'), (0, 'stale_odom'),
+    (0, 'slot_gap'), (0, 'slot_stale'), (0, 'slot_changed'), (0, 'slot_duplicate'),
+    (0, 'slot_swapped'), (0, 'slot_unknown')])
 def test_conflicting_publishers_during_stationary_capture(monkeypatch, tmp_path, count, transient):
     # Supply stationary measurements, including one reader, without publishing commands.
     cmd = SimpleNamespace(topic_type='geometry_msgs/msg/TwistStamped')
@@ -45,7 +47,10 @@ def test_conflicting_publishers_during_stationary_capture(monkeypatch, tmp_path,
     graph = SimpleNamespace(
         context=None, count_publishers=publishers,
         get_subscriptions_info_by_topic=lambda name: [cmd],
-        get_publishers_info_by_topic=lambda name: [cmd] * (2 if name == active else count),
+        get_publishers_info_by_topic=lambda name: (
+            [cmd] * (2 if name == active else count) if name == 'cmd_vel'
+            else [SimpleNamespace(endpoint_gid=[2 if active == 'slot_swapped'
+                                               and name == 'bag_slots' else 1])]),
         destroy_node=lambda: None,
     )
     callbacks = {}
@@ -73,7 +78,8 @@ def test_conflicting_publishers_during_stationary_capture(monkeypatch, tmp_path,
                 return
             scan, odom = preflight.LaserScan(), preflight.Odometry()
             scan.header.frame_id = 'laser'
-            scan.range_max, scan.angle_increment, scan.ranges = 5., .1, [1.]
+            scan.range_max, scan.angle_increment, scan.angle_max = 5., .1, .1
+            scan.ranges = [1., 1.]
             for i in range(5):
                 for msg in (scan, odom):
                     msg.header.stamp.sec = 9
@@ -84,7 +90,20 @@ def test_conflicting_publishers_during_stationary_capture(monkeypatch, tmp_path,
                 callbacks['scan'](scan)
                 callbacks['odom'](odom)
                 slot = preflight.Int8MultiArray(data=[0, 0])
-                callbacks['bag_slots'](slot, {'source_timestamp': now - (5 - i) * 100_000_000})
+                stamp = now - (5 - i) * 100_000_000
+                if transient == 'slot_gap' and i < 4:
+                    stamp -= 2_000_000_000
+                if transient == 'slot_stale' and i == 0:
+                    stamp = now - 1_000_000_000
+                if transient == 'slot_duplicate' and i == 3:
+                    stamp -= 100_000_000
+                if transient == 'slot_changed' and i == 3:
+                    slot.data[1] = 1
+                if transient == 'slot_unknown' and i == 3:
+                    slot.data[0] = -1
+                # Earlier samples were fresh when delivered, then the source stalled.
+                monkeypatch.setattr('mission_manager.slot_topic.time_ns', lambda: stamp)
+                callbacks['bag_slots'](slot, {'source_timestamp': stamp})
 
     out = tmp_path / 'stationary.json'
     monkeypatch.setenv('ROS_DOMAIN_ID', '96')
@@ -114,8 +133,11 @@ def test_conflicting_publishers_during_stationary_capture(monkeypatch, tmp_path,
     observation = json.loads(out.read_text())
     assert observation['stationary']
     assert observation['signals_present'] is (transient not in ('scan', 'odom', 'stale_scan', 'stale_odom'))
-    assert observation['slots'] == ([None, None] if transient == 'bag_slots' else [False, False])
-    conflicts = [transient] if transient and not transient.startswith('stale_') else []
+    bad_slots = transient == 'bag_slots' or (transient or '').startswith('slot_')
+    assert observation['slots'] == ([None, None] if bad_slots else [False, False])
+    conflicts = [transient] if transient and not transient.startswith(('stale_', 'slot_')) else []
+    if transient == 'slot_swapped':
+        conflicts.append('bag_slots')
     if count > 1:
         conflicts.append('cmd_vel')
     assert observation['publisher_conflicts'] == conflicts
@@ -163,19 +185,43 @@ def test_valid_baseline_permits_only_a_stationary_comparison(compare_baseline):
     assert result['mode'] == 'MOCK' and result['motion_authorized'] is False
 
 
+def test_baseline_accepts_one_far_angle_at_coverage_boundary(compare_baseline):
+    result = compare_baseline(scans=[{0: 1.}] * 4 + [{0: .30}])
+    assert result['review_angles_deg'] == result['insufficient_angles_deg'] == []
+
+
+@pytest.mark.parametrize('samples,lost,insufficient', [(5, [2], []), (3, [], [2])])
+def test_baseline_requires_coverage_before_reporting_new_shadow(
+        compare_baseline, monkeypatch, tmp_path, samples, lost, insufficient):
+    after = mock_observation()
+    after['sampled_frames_by_angle'] = {0: 5, 2: samples}
+    monkeypatch.setattr(preflight, 'capture', lambda node, seconds: after)
+    with pytest.raises(SystemExit) as err:
+        compare_baseline(scans=[{0: 1., 2: 1.}] * 5)
+    assert err.value.code == 1
+    result = json.loads((tmp_path / 'after.json').read_text())
+    assert result['review_angles_deg'] == lost
+    assert result['insufficient_angles_deg'] == insufficient
+    assert not result['motion_authorized']
+
+
 @pytest.mark.parametrize('changes', [
     {'extra_json': '"mode": "REAL"'}, {'extra_json': 'broken'},
     {'mode': 'REAL'}, {'laser_frames': ['other']}, {'signals_present': 'false'},
     {'stationary': 'false'}, {'motion_authorized': True},
     {'scans': []}, {'scans': [{}] * 5}, {'scans': [{0: 1.}] * 4},
     {'scans': [{0: float('nan')}] * 5}, {'scans': [{1: 2.}] * 5},
+    {'scans': [{0: 0., 2: 1.}] * 5},
+    {'scans': [{0: .20, 2: .30}] * 5},
+    {'scans': [{0: 1.}] * 3 + [{0: .30}] * 2},
     {'scan_frames': 8}, {'odom_frames': 0},
     {'publisher_conflicts': ['cmd_vel']}, {'cmd_vel_publisher_count': 2},
-    {'cmd_vel_type_mismatch': True}, {'review_angles_deg': [20]},
+    {'cmd_vel_type_mismatch': True}, {'review_angles_deg': [20]}, {'insufficient_angles_deg': [20]},
     {'cmd_vel_publisher_count': False}, {'cmd_vel_publisher_count': 1,
      'cmd_vel_publishers': ['Twist'], 'cmd_vel_subscribers': ['TwistStamped']},
     {'expected': [False, False], 'slots': [0, 0]},
     {'expected': [False, False], 'slots': [None, None]},
+    {'expected': [False, False], 'slots': [False, False], 'publisher_conflicts': ['bag_slots']},
 ])
 def test_bad_or_failed_baseline_cannot_certify_comparison(compare_baseline, tmp_path, changes):
     with pytest.raises(SystemExit) as error:

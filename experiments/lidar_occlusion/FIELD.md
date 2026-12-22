@@ -7,6 +7,7 @@ A 담당 분석 모듈 [field.py](field.py)는 제어 명령을 발행하지 않
 - 실시간 수신은 [정지 점검 절차](../classroom_prep/stationary.md)를 따른다. 기록은 [현장 점검 문서](../../docs/LIDAR_POST_OCCLUSION.md)와 함께 관리한다. 센서 원본, 지도, 기체 식별자, 개인 경로는 저장소에 넣지 않는다.
 - 호출자가 같은 장치에서 보낸 신선한 단일 센서 입력과 동시각의 정지 오도메트리를 확인한다. 발행자 전환·중복, 이동, 시각 이상, 입력 만료가 있으면 출력을 폐기하고 두 검출기 모두 `reset()`한다. 입력이 오지 않으면 이 모듈 자체는 실행되지 않으므로 마지막 결과를 유효하다고 유지하면 안 된다.
 - 센서 기준 0°가 차체의 어느 쪽인지는 TF로 확인한다. 프레임마다 시작각과 빔 수가 달라도 원본의 `angle_min + i * angle_increment`를 사용한다. 마지막 빔과 `angle_max` 사이의 한 간격 미만 잔여분은 채우지 않는다.
+- 빔이 N개이면 실제 마지막 중심은 (N−1)번째 간격에 있다. 그 중심과 `angle_max`로 범위를 검사한다. 실제 마지막 중심이 첫 중심과 중복되거나 헤더가 한 바퀴를 넘으면 거부한다. 마지막 중심과 첫 중심 사이가 한 간격 이하면 양 끝을 이웃으로 보고, 그 간격이 짧은 경우에도 실제 각도로 음영 폭을 구한다.
 - SIM의 [재관측 실험](README.md)과 분리했다. 장착 전 스캔이 있으면 별도 [정지 비교](../../ros2_ws/src/mission_manager/REAL_PREFLIGHT.md)를 수행한다. 현재 자세의 반복만으로 기둥과 주변 구조물을 구별할 수 없다.
 
 ## 실측 기둥을 반영한 재생
@@ -14,15 +15,18 @@ A 담당 분석 모듈 [field.py](field.py)는 제어 명령을 발행하지 않
 [supports.review](supports.py)는 장애물 분석용 사본에서만 실측한 기둥의 반사점을 분리한다. 입력은 [Scan](occlusion.py)과 레이저가 지나는 높이에서 잰 기둥 목록이다. 스캔마다 시작 각도와 빔 간격을 사용한다. 센서 회전축이 원점이며 앞쪽과 왼쪽이 양수다. 좌후방 기둥의 경우 뒤로 잰 거리의 부호를 바꿔 입력한다. 단위는 m다. 육각 기둥은 마주 보는 평면 사이의 폭을 내접원의 지름으로 사용한다. 벽까지의 거리, 기둥 길이, 나사 호칭을 입력하지 않는다.
 
 ```python
+from experiments.lidar_occlusion.occlusion import Scan
 from experiments.lidar_occlusion.supports import Support, review as review_supports
 
 
-def inspect_left_rear(scan, target, limit_m, back_cm, left_cm, width_mm):
+def inspect_left_rear(msg, target, limit_m, back_cm, left_cm, width_mm):
+    scan = Scan.from_laserscan(msg, yaw=0.)
     surveyed = Support(-back_cm / 100, left_cm / 100, width_mm / 1000)
     result = review_supports(scan, [surveyed])
     return result.observe(target, limit_m), result.self_hits
 ```
 
+- `Scan.from_laserscan`은 각도를 라디안에서 도로 변환하고 원본 빔과 유효 거리 범위를 복사한다. `yaw`는 도 단위다. 최소 거리 0인 센서에서도 0 자체는 무효로 두고 양수 근접 반사는 보존한다. 160mm와 300mm 경계 및 한 바퀴 판정은 float32 반올림을 고려한다. 한 바퀴인 경우에만 배열 양 끝을 이웃으로 보아 두 점 패턴을 보호한다.
 - `review(scan)`은 측정 정보가 없으므로 원본의 모든 거리를 유지한다. `candidate_pair`는 좌후방에서 반복된 두 근접 반사의 빔 번호다. 해당 패턴만으로 부품을 식별할 수 없다.
 - 측정한 기둥 원과 광선의 교차 구간 안에서 앞면부터 최대 10mm까지만 검사한다. 앞쪽으로 오차 범위를 늘리지 않는다. 둘 이상의 기둥에 해당하거나 인접 빔이 누락·무효·근접이거나 두 점 패턴에 해당하면 보존한다. 지름 20mm, 중심 거리 300mm 상한은 이 실험용 입력 범위다.
 - 한 기둥에만 일치한 고립 반사는 사본에서 미관측으로 둔다. 다른 장애물 관측이 우선한다. 기둥 뒤의 빈 공간을 추정하지 않는다. 실측 오차와 같은 위치의 외부 물체는 단일 스캔만으로 구분할 수 없다.
