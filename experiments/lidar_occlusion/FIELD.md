@@ -12,25 +12,28 @@ A 담당 분석 모듈 [field.py](field.py)는 제어 명령을 발행하지 않
 
 ## 실측 기둥을 반영한 재생
 
-[supports.review](supports.py)는 장애물 분석용 사본에서만 실측한 기둥의 반사점을 분리한다. 입력은 [Scan](occlusion.py)과 레이저가 지나는 높이에서 잰 기둥 목록이다. 스캔마다 시작 각도와 빔 간격을 사용한다. 센서 회전축이 원점이며 앞쪽과 왼쪽이 양수다. 좌후방 기둥의 경우 뒤로 잰 거리의 부호를 바꿔 입력한다. 단위는 m다. 육각 기둥은 마주 보는 평면 사이의 폭을 내접원의 지름으로 사용한다. 벽까지의 거리, 기둥 길이, 나사 호칭을 입력하지 않는다.
+[supports.review](supports.py)는 장애물 분석용 사본에서만 기둥과 일치하는 고립 반사를 분리한다. 입력은 [Scan](occlusion.py)과 레이저가 지나는 높이에서 독립적으로 측정한 기둥 목록이다. 센서 회전축이 원점이며 스캔 각도 0°가 +X, +90°가 +Y다. TF에서 차체와 축이 일치하는지 먼저 확인한다. 일치하면 전방·좌측이 양수이고 좌후방의 X 좌표는 음수다. 단위는 m다. 육각 기둥은 마주 보는 평면 사이의 폭을 내접원의 지름으로 사용하고 모서리 돌출량도 오차에 포함한다.
+
+재조립 전 치수, 기둥 길이, 나사 호칭, 스캔에서 역산한 좌표는 실측으로 입력하지 않는다. 외측 배선과 주변 물체도 같은 방향의 근거리 반사를 만들 수 있다. **위치·폭·오차를 모르면 `review_supports(scan)`으로 원본만 확인한다.** 반복성은 아래의 두 `FieldDetector`로 별도 확인한다. 추정 음영을 검토할 때는 `shadows`에 센서 기준 `Sector`를 전달할 수 있다. 이 인수는 해당 방향을 미관측으로 남길 뿐 반사점을 분리하지 않는다.
 
 ```python
 from experiments.lidar_occlusion.occlusion import Scan
 from experiments.lidar_occlusion.supports import Support, review as review_supports
 
 
-def inspect_left_rear(msg, target, limit_m, back_cm, left_cm, width_mm):
+def inspect_left_rear(msg, back_cm, left_cm, width_mm, uncertainty_mm):
     scan = Scan.from_laserscan(msg, yaw=0.)
-    surveyed = Support(-back_cm / 100, left_cm / 100, width_mm / 1000)
-    result = review_supports(scan, [surveyed])
-    return result.observe(target, limit_m), result.self_hits
+    surveyed = Support(-back_cm / 100, left_cm / 100, width_mm / 1000,
+                       uncertainty_m=uncertainty_mm / 1000)
+    return review_supports(scan, [surveyed])
 ```
 
-- `Scan.from_laserscan`은 각도를 라디안에서 도로 변환하고 원본 빔과 유효 거리 범위를 복사한다. `yaw`는 도 단위다. 최소 거리 0인 센서에서도 0 자체는 무효로 두고 양수 근접 반사는 보존한다. 160mm와 300mm 경계 및 한 바퀴 판정은 float32 반올림을 고려한다. 한 바퀴인 경우에만 배열 양 끝을 이웃으로 보아 두 점 패턴을 보호한다.
-- `review(scan)`은 측정 정보가 없으므로 원본의 모든 거리를 유지한다. `candidate_pair`는 좌후방에서 반복된 두 근접 반사의 빔 번호다. 해당 패턴만으로 부품을 식별할 수 없다.
-- 측정한 기둥 원과 광선의 교차 구간 안에서 앞면부터 최대 10mm까지만 검사한다. 앞쪽으로 오차 범위를 늘리지 않는다. 둘 이상의 기둥에 해당하거나 인접 빔이 누락·무효·근접이거나 두 점 패턴에 해당하면 보존한다. 지름 20mm, 중심 거리 300mm 상한은 이 실험용 입력 범위다.
-- 한 기둥에만 일치한 고립 반사는 사본에서 미관측으로 둔다. 다른 장애물 관측이 우선한다. 기둥 뒤의 빈 공간을 추정하지 않는다. 실측 오차와 같은 위치의 외부 물체는 단일 스캔만으로 구분할 수 없다.
-- 원본 `/scan`, 현장 정지 감시 및 Nav2에는 연결하지 않는다. 실제 구동 경로에 적용하기 전 C의 위치·폭 실측과 D의 인접 장애물 및 회전 시험을 구분해 기록한다.
+- `Scan.from_laserscan`은 각도를 라디안에서 도로 변환하고 원본 빔과 유효 거리 범위를 복사한다. `yaw`는 도 단위다. 한 바퀴인 경우에만 배열 양 끝을 이웃으로 본다. 한 바퀴와 160mm·300mm 경계에서는 float32 반올림을 고려한다.
+- `raw`는 변경하지 않은 거리 배열을 담은 스캔이다. `near_hits`는 원본 중 센서 유효 범위에 있는 0 초과 300mm 이하 빔의 인덱스다. 센서 최소 거리가 0이면 160mm 미만의 양수도 남긴다. `candidate_pair`는 이전 좌후방 두 점 패턴과 일치한 빔 번호다. 두 목록 모두 원인 판정에 사용하지 않는다.
+- `uncertainty_m`에는 기둥 중심 위치 오차와 반경 오차의 상한을 더해서 넣는다. 예를 들어 두 축의 오차 한도가 각각 `dx`, `dy`이고 지름 오차 한도가 `dw`이면 `hypot(dx, dy) + dw / 2`다. 기본값 0은 오차가 없는 모델에 해당한다. 지름 20mm, 중심 거리 300mm 상한은 이 실험의 입력 범위다.
+- 기둥 반경에 오차를 더한 원 전체를 음영으로 두고, 반경에서 오차를 뺀 원 내부에서만 반사를 분리한다. 오차가 반경 이상이면 아무 점도 분리하지 않는다. 빔이 작은 원에 진입한 거리부터 큰 원에 진입한 거리 + 10mm까지 검사하며 작은 원의 출구를 넘지 않는다.
+- `self_hits`는 실측 기둥 하나에만 일치한 고립 반사다. 분석 사본 `view`에서만 해당 거리를 NaN으로 남긴다. 큰 원에 들어와도 오차 경계, 중복 일치, 160mm 미만, 인접 빔 누락·무효·근접, 기존 두 점 패턴이면 `ambiguous_hits`에 기록하고 거리를 유지한다.
+- `result.observe(target, limit_m)`은 남아 있는 장애물을 우선하고 기둥 뒤를 미관측으로 둔다. 같은 위치의 외부 물체는 단일 스캔만으로 구분할 수 없다. 원본 `/scan`, 현장 정지 감시 및 Nav2에는 연결하지 않는다. 구동 경로에 적용하기 전 C의 좌표·폭 실측과 D의 인접 장애물 및 회전 시험을 구분해 기록한다.
 
 ## 재생 예시
 
@@ -70,3 +73,34 @@ def review(scans):
 - `changed_cells(before, during, after)`는 **같은 자세**의 세 관측 구간에서 0.8 m 이내 반사점을 5 cm 셀로 집계한다. 이전 구간에 없던 셀 중 두 프레임 이상 반사가 있고, 이전과 이후에 같은 1° 각도에서 0.9~6 m 반사가 각 구간 절반 이상이며 이후 인접 셀에도 가까운 점이 없으면 일시 변화 후보로 구분한다. 이전부터 인접 셀에 있던 점은 새 셀로 세지 않는다. 이후 같은 셀에서 80% 이상 지속된 경우와 근거가 부족한 경우를 분리한다. 기존 음영 후보와 따로 해석하며 물체 종류나 개수를 추정하지 않는다.
 - `reobserved(scans, yaw_deg, bearing_deg, laser_x_m=-.064)`는 **같은 위치에서 회전**한 뒤의 반사점을 첫 자세의 센서 좌표로 변환한다. 회전각은 두 자세 사이의 독립적인 추정값을 넣고 장착 오프셋은 현재 TF와 대조한다. 좌회전이 양수다. 지정한 방위 ±1° 안에서 원본 거리 0.30 m 초과 6 m 이하인 점을 프레임별 한 번만 집계한다. 공간상의 반사점이 같은 방위에 들어왔다는 사실만 나타낸다. 병진 이동, 높이 변화, 투과나 가림에 의한 시선 변화는 보정하지 않는다.
 - 임계값은 정지 관측 분석용이다. 내비게이션, 안전 정지 및 구동 승인에 사용하지 않는다. 두 함수 모두 결측값을 보간하지 않는다.
+
+## 서로 다른 장소에서 반복되는 근접 반사 두 점
+
+[recurring.py](recurring.py)는 정지 상태에서 기체와 함께 위치가 바뀌는 반사 후보를 표시한다. 기둥의 물리적 경계나 통과 가능 여부는 판정하지 않는다. 같은 장치를 서로 다른 주변 환경에서 관측한 자료를 사용한다. 수집 측에서 중복 시각과 발행자 변경을 확인하고, 같은 기록을 여러 장소로 등록하지 않는다. 보정에 쓰지 않은 별도 구간으로 비교한다.
+
+```python
+from experiments.lidar_occlusion.recurring import fit, evidence
+
+templates = fit({"desk": desk_scans, "floor": floor_scans})
+result = evidence(scan, templates)  # Scan 객체
+```
+
+- 각 구간에서 적어도 5장에 같은 쌍이 나타나야 한다. 방위각 ±2°, 거리 ±8mm는 반복성 분석용 허용치다. 두 빔의 거리 차는 12mm 이하이며 양쪽 이웃에서 30cm를 초과하는 유효한 거리가 관측돼야 한다. 355° 미만의 불완전한 스캔은 후보 학습과 매칭에서 제외한다. 처음과 마지막 빔을 이어 붙이지 않는다.
+- `near`에는 모든 유효 근접점이 남는다. `candidates`는 이 중 반복되는 두 점의 인덱스다. 미분류점은 따로 관측된 한 점(`single`), 이웃 거리값이 없는 두 점(`unknown_neighbor`), 나머지(`other`)로 나눈다. 한 스캔에서 후보와 다른 반사가 공존할 수 있다.
+- 기둥, 배선 및 같은 곳에 놓인 외부 물체가 유사한 패턴을 낼 수 있다. 정지 감시와 비용지도에는 이 후보를 제거한 스캔을 공급하지 않는다. 독립 위치·폭 측정과 외부 표적 비교는 별도 근거로 남긴다.
+
+## 외부 표적을 두기 전·중·후 비교
+
+[target_compare.py](target_compare.py)는 고정된 기체에서 표적을 놓기 전, 놓은 동안, 치운 후의 LaserScan 원본 세 구간을 비교한다. 같은 발행자와 정지 자세를 먼저 확인한다. 각 구간은 5장 이상, base_scan 기준 시각 증가, 구간 안에서 1초 미만 간격이어야 한다. 방위는 도, 표적 표면까지의 거리와 그 허용 오차는 m 단위로 독립 측정한다. 기둥 실측값이 없으면 supports 인수를 생략한다.
+
+```python
+from experiments.lidar_occlusion.target_compare import target_contrast
+
+result = target_contrast(before, during, after, bearing_deg=bearing,
+                         distance_m=distance, tolerance_m=error, supports=surveyed)
+print(result.status, result.before, result.during, result.after)
+```
+
+- 중심 방위 ±1°와 양옆 방위를 각각 호출한다. 표적 거리 구간을 관측한 프레임 수(matched), 분석 사본에서 이 점이 제외된 프레임 수(masked), 원본 30cm 이하 양수 반사가 있는 프레임 수(near)를 독립적으로 집계한다. near는 센서 최소 거리 미만도 포함한다.
+- 표적을 놓은 구간에서 한 번이라도 해당 거리의 반사가 분석 사본에서 사라지면 mask_conflict다. 전후 어느 쪽에든 해당 거리의 반사가 있으면 baseline_overlap이다. 전후 모든 프레임에서 표적 거리보다 허용 오차의 두 배를 초과해 먼 배경만 관측하고 표적 구간에 결측 없이 80% 이상 일치하면 observed_change다. 그 외에는 inconclusive다.
+- 표적이 없는 기록을 세 구간으로 나누면 반복 반사가 변화로 오인되는지 확인하는 음성 대조만 가능하다. 분석 결과는 기둥 확정이나 정지 해제에 사용할 수 없다. 실제 표적 전후 비교는 별도로 수행한다.

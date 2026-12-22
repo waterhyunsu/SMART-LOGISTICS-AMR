@@ -171,3 +171,81 @@ def test_nonuniform_seam_uses_actual_first_and_last_bearings():
 def test_bad_dimensions(args):
     with pytest.raises(ValueError):
         Support(*args)
+
+
+def test_unverified_returns_and_sensor_limits_keep_the_raw_evidence():
+    values = [2., .154, .164, 2., .30, 0., nan, inf, .31]
+    result = review(Scan(0., 53., 1.5, values, minimum=0.))
+    values[1] = 2.
+    assert result.raw is result.view
+    assert result.raw.ranges[1] == .154
+    assert result.near_hits == (1, 2, 4)
+    assert not result.self_hits and not result.ambiguous_hits
+    assert result.observe(Sector(54.5, 0), .30).nearest_m == .154
+
+
+def test_estimated_shadow_does_not_identify_an_object():
+    shadow = Sector(-54, 2)
+    scan = frame(2., .16, 2., start=304.5)
+    result = review(scan, shadows=[shadow])
+    assert result.near_hits == (1,) and not result.self_hits
+    assert result.observe(Sector(-54, 0.), .30).state == 'obstacle'
+    assert result.observe(Sector(-52.5, 0.), .30).state == 'unknown'
+
+
+def test_reported_short_range_below_model_floor_is_retained():
+    scan = Scan(0., -1.5, 1.5, (2., .157, 2.), minimum=0.)
+    result = review(scan, [Support(.158, 0., .006, uncertainty_m=.001)])
+    assert result.ambiguous_hits == result.near_hits == (1,)
+    assert result.view is result.raw is scan
+    assert result.observe(Sector(0., 0.), .30).nearest_m == .157
+
+
+def test_depth_cap_starts_at_the_earliest_possible_face():
+    surveyed = Support(.20, 0., .020, uncertainty_m=.002)
+    assert surveyed.contains_return(0., .198)
+    assert not surveyed.contains_return(0., .199)
+
+
+def test_position_uncertainty_shrinks_matches_and_expands_shadow():
+    exact = Support(.17, 0., .008)
+    measured = Support(.17, 0., .008, uncertainty_m=.001)
+    # Nominal face at 166 mm. A return there might precede the actual face.
+    front = frame(2., .166, 2., start=-1.5)
+    assert review(front, [exact]).self_hits == (1,)
+    result = review(front, [measured])
+    assert result.ambiguous_hits == (1,)
+    assert result.raw is result.view is front
+    assert result.observe(Sector(0., 0.), .30).nearest_m == .166
+    inside = frame(2., .168, 2., start=-1.5)
+    result = review(inside, [measured])
+    assert result.raw is inside and result.near_hits == (1,)
+    assert result.self_hits == (1,) and not result.ambiguous_hits
+    assert result.observe(Sector(0., 0.), .30).state == 'unknown'
+    assert result.observe(Sector(1.5, 0.), .30).state == 'unknown'
+    assert review(inside, [exact]).observe(Sector(1.5, 0.), .30).state == 'observed'
+
+
+def test_grazing_ray_and_conflicting_survey_keep_obstacles():
+    measured = Support(.17, 0., .008, uncertainty_m=.001)
+    grazing = frame(2., .17, 2., start=-.3)  # +1.2°, outside the inner disc.
+    assert review(grazing, [measured]).ambiguous_hits == (1,)
+    scan = frame(2., .168, 2., start=-1.5)
+    possible = Support(.173, 0., .008, uncertainty_m=.002)
+    result = review(scan, [measured, possible])
+    assert result.ambiguous_hits == (1,)
+    assert not result.self_hits and result.view is scan
+
+
+def test_large_uncertainty_cannot_remove_a_return_or_authorize_a_clear_ray():
+    measured = Support(.17, 0., .006, uncertainty_m=.004)
+    result = review(frame(2., .17, 2., start=-1.5), [measured])
+    assert result.ambiguous_hits == (1,)
+    assert not result.self_hits and result.view is result.raw
+    assert result.observe(Sector(1.5, 0.), .30).state == 'unknown'
+
+
+@pytest.mark.parametrize('error', [-.001, nan, inf, .17])
+def test_bad_survey_uncertainty(error):
+    with pytest.raises(ValueError):
+        Support(.17, 0., .006, uncertainty_m=error)

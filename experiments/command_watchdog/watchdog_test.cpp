@@ -25,6 +25,32 @@ struct Trial {
   void drive() {prepare(); advance(40); send(.02); assert(w.output(now).linear==2);}
 };
 int main() {
+  // Same strict thresholds as the original gate, including a rejected board wrap.
+  assert(!classify_feedback(0, 0, 0, 200000000).reason);
+  constexpr int64_t start = 1000000000;
+  assert(!classify_feedback(100, 279, start, start+179999999).reason);
+  const auto timing = [](uint32_t tick, int64_t elapsed) {
+    return classify_feedback(100, tick, start, start+elapsed);
+  };
+  const auto duplicate = timing(100, 106000000);
+  assert(duplicate.reason == std::string("board_duplicate"));
+  assert(duplicate.board_delta_ms == 0 && duplicate.host_delta_ns == 106000000);
+  const auto backward = timing(99, 50000000);
+  assert(backward.reason == std::string("board_backward") && backward.board_delta_ms == -1);
+  const auto wrap = classify_feedback(UINT32_MAX, 0, start, start+1);
+  assert(wrap.reason == std::string("board_backward") && wrap.board_delta_ms == -4294967295LL);
+  assert(timing(280, 179999999).reason == std::string("board_gap"));
+  assert(timing(279, 180000000).reason == std::string("host_gap"));
+  assert(timing(280, 180000000).reason == std::string("board_and_host_gap"));
+  // Advancing board time alone cannot prove a new host observation.
+  const auto host_duplicate = timing(150, 0);
+  assert(host_duplicate.reason && host_duplicate.reason == std::string("host_duplicate"));
+  assert(host_duplicate.host_delta_ns == 0);
+  const auto host_backward = timing(150, -1);
+  assert(host_backward.reason && host_backward.reason == std::string("host_backward"));
+  assert(host_backward.host_delta_ns == -1);
+  assert(!timing(150, 1).reason);
+
   // Approval must be fresh relative to the fourth post-ACK stationary read.
   StopEvidence stop;
   stop.zero_ack(1);

@@ -1,0 +1,312 @@
+"""Opt-in local Nav2 transport bench. No controller, ROS speed output or robot.
+
+Stock Jazzy bt_navigator runs a planning-only tree. A private fake planner
+captures the requested poses and immediately returns a synthetic path. Even
+success here only proves goal delivery, never movement or arrival.
+"""
+from contextlib import contextmanager
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import secrets
+import signal
+import subprocess
+import tempfile
+import threading
+
+
+_TREE = """<root BTCPP_format="4" main_tree_to_execute="Probe">
+  <BehaviorTree ID="Probe">
+    <ComputePathToPose goal="{goal}" path="{path}" planner_id="CaptureOnly"/>
+  </BehaviorTree>
+</root>"""
+
+
+@dataclass(frozen=True)
+class Bench:
+    node: object
+    action_name: str
+    received: list
+
+    def check(self):
+        expected = {'bench_client', 'bench_planner', 'bt_navigator',
+                    'bt_navigator_navigate_to_pose_rclcpp_node'}
+        nodes = self.node.get_node_names_and_namespaces()
+        if (len(nodes) != len(set(nodes)) or
+                any(namespace != self.node.get_namespace() or name not in expected
+                    for name, namespace in nodes)):
+            raise RuntimeError('unexpected node on transport-only bench')
+        topics = self.node.get_topic_names_and_types()
+        bad = [t for t, types in topics if self.node.count_publishers(t)
+               and (t == '/clock' or 'cmd_vel' in t or
+                    any(name in types for name in ('geometry_msgs/msg/Twist',
+                                                   'geometry_msgs/msg/TwistStamped')))]
+        if bad:
+            raise RuntimeError('clock or velocity publisher on transport-only bench')
+
+
+@contextmanager
+def _isolate(directory):
+    if os.getenv('ROS_DISTRO') != 'jazzy':
+        raise RuntimeError('source ROS 2 Jazzy in a fresh process')
+    settings = dict(ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST',
+                    RMW_IMPLEMENTATION='rmw_fastrtps_cpp', SKIP_DEFAULT_XML='1',
+                    ROS_DOMAIN_ID=str(secrets.choice([i for i in range(39, 95) if i != 79])),
+                    ROS_HOME=directory, ROS_LOG_DIR=directory)
+    forbidden = ('ROS_STATIC_PEERS', 'ROS_DISCOVERY_SERVER', 'ROS_LOCALHOST_ONLY',
+                 'FASTRTPS_DEFAULT_PROFILES_FILE', 'FASTDDS_DEFAULT_PROFILES_FILE',
+                 'FASTDDS_ENVIRONMENT_FILE', 'ROS_REMAP_ARGS', 'CYCLONEDDS_URI',
+                 'ROS_NAMESPACE', 'ROS_SUPER_CLIENT', 'ROS_DISCOVERY_SERVER_LIST')
+    original = {k: os.getenv(k) for k in (*forbidden, *settings)}
+    try:
+        for key in forbidden:
+            os.environ.pop(key, None)
+        os.environ.update(settings)
+        yield
+    finally:
+        for key, value in original.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _transition(node, client, transition_id):
+    import rclpy
+    from lifecycle_msgs.srv import ChangeState
+    if not client.wait_for_service(timeout_sec=5.):
+        raise RuntimeError('navigator lifecycle unavailable')
+    request = ChangeState.Request()
+    request.transition.id = transition_id
+    future = client.call_async(request)
+    rclpy.spin_until_future_complete(node, future, timeout_sec=6.)
+    if not future.done() or not future.result().success:
+        raise RuntimeError(f'navigator transition {transition_id} failed')
+
+
+@contextmanager
+def bench():
+    """Enter before rclpy.init. Spin only the exposed client node in the caller."""
+    with tempfile.TemporaryDirectory(prefix='moveit_nav_probe_') as home, _isolate(home):
+        import rclpy
+        from rclpy.action import ActionClient, ActionServer
+        from rclpy.executors import SingleThreadedExecutor
+        from lifecycle_msgs.msg import Transition
+        from lifecycle_msgs.srv import ChangeState
+        from nav2_msgs.action import ComputePathToPose, NavigateToPose
+        from geometry_msgs.msg import TransformStamped
+        from tf2_msgs.msg import TFMessage
+        from rclpy.qos import DurabilityPolicy, QoSProfile
+        if rclpy.ok():
+            raise RuntimeError('use a fresh local process before ROS initialization')
+        namespace = '/probe_' + secrets.token_hex(10)
+        path = Path(home) / 'capture.xml'
+        path.write_text(_TREE)
+        proc = planner = client = executor = thread = server = None
+        received = []
+        rclpy.init(args=[])
+        try:
+            client = rclpy.create_node('bench_client', namespace=namespace, cli_args=[
+                '--ros-args', '-r', '/navigate_to_pose:=navigate_to_pose'])
+            for _ in range(12):
+                rclpy.spin_once(client, timeout_sec=.05)
+            if set(client.get_node_names_and_namespaces()) != {('bench_client', namespace)}:
+                raise RuntimeError('bench domain already occupied')
+            planner = rclpy.create_node('bench_planner', namespace=namespace)
+
+            def capture(handle):
+                pose = handle.request.goal
+                result = ComputePathToPose.Result()
+                if handle.request.planner_id != 'CaptureOnly' or pose.header.frame_id != 'map':
+                    handle.abort()
+                    return result
+                received.append(pose)
+                result.path.header = pose.header
+                result.path.poses = [pose]
+                handle.succeed()
+                return result
+
+            server = ActionServer(planner, ComputePathToPose, 'compute_path_to_pose', capture)
+            publisher = planner.create_publisher(
+                TFMessage, 'tf_static', QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            transform = TransformStamped()
+            transform.header.frame_id = 'map'
+            transform.child_frame_id = 'base_link'
+            transform.header.stamp = planner.get_clock().now().to_msg()
+            transform.transform.rotation.w = 1.
+            publisher.publish(TFMessage(transforms=[transform]))
+            executor = SingleThreadedExecutor()
+            executor.add_node(planner)
+            thread = threading.Thread(target=executor.spin, daemon=True)
+            thread.start()
+            proc = subprocess.Popen([
+                '/opt/ros/jazzy/lib/nav2_bt_navigator/bt_navigator', '--ros-args',
+                '-r', f'__ns:={namespace}', '-r', '/tf_static:=tf_static', '-r', '/tf:=tf',
+                '-r', '/goal_pose:=goal_pose', '-r', '/odom:=odom',
+                '-p', 'use_sim_time:=false', '-p', 'robot_base_frame:=base_link',
+                '-p', 'navigators:=[navigate_to_pose]',
+                '-p', 'navigate_to_pose.plugin:=nav2_bt_navigator::NavigateToPoseNavigator',
+                '-p', 'error_code_names:=[compute_path_error_code]',
+                '-p', f'default_nav_to_pose_bt_xml:={path}',
+                '-p', 'wait_for_service_timeout:=2500', '--log-level', 'warn'],
+                cwd=home, stdin=subprocess.DEVNULL, start_new_session=True)
+            life = client.create_client(ChangeState, 'bt_navigator/change_state')
+            _transition(client, life, Transition.TRANSITION_CONFIGURE)
+            _transition(client, life, Transition.TRANSITION_ACTIVATE)
+            probe = ActionClient(client, NavigateToPose, 'navigate_to_pose')
+            try:
+                if not probe.wait_for_server(timeout_sec=3.):
+                    raise RuntimeError('navigator action unavailable')
+            finally:
+                probe.destroy()
+            item = Bench(client, 'navigate_to_pose', received)
+            item.check()
+            yield item
+            item.check()
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            if executor is not None:
+                executor.shutdown(timeout_sec=2)
+            if thread is not None:
+                thread.join(timeout=2)
+            if planner is not None:
+                if server is not None:
+                    server.destroy()
+                planner.destroy_node()
+            if client is not None:
+                client.destroy_node()
+            rclpy.try_shutdown()
+
+
+def _verify():
+    """No arguments, external target data, motor services or ROS speed publishers."""
+    from http.client import HTTPConnection
+    import json
+    import time
+    from .navigation import FieldNavigation, Observation
+    from .nav2_transport import Nav2Transport
+    from .server import FieldSession, serve
+
+    revision = 'synthetic-bench-only'
+    points = {'S1': (.85, 0., 0.), 'HOME': (0., 0., 0.)}
+
+    class SyntheticDriver:
+        goal = None
+        revoked = False
+
+        def bind(self, goal_id, status_gid):
+            if self.goal is not None or status_gid != transport.status_gid:
+                return False
+            self.goal = goal_id
+            self.revoked = False
+            return True
+
+        def revoke(self, goal_id):
+            if goal_id == self.goal:
+                self.revoked = True
+
+        def release(self, goal_id):
+            if goal_id != self.goal or not self.revoked:
+                return False
+            self.goal = None
+            self.revoked = False
+            return True
+
+    with bench() as b, tempfile.TemporaryDirectory() as scratch:
+        import rclpy
+        transport = Nav2Transport(b.node, lambda x, y: y == 0. and x in (0., .85))
+        driver = SyntheticDriver()
+        navigation = FieldNavigation(Path(scratch) / 'trial.db', revision, points,
+                                     transport, driver, bench=True)
+        current = points['HOME']
+
+        def tick():
+            b.check()
+            idle = driver.goal is None or driver.revoked
+            navigation.step(Observation(
+                stamp=time.monotonic(), revision=revision, pose=current, voltage=12.,
+                raw_near_hits=0, hw_ready=True, clearance=True, localized=True,
+                navigation_ready=transport.available(), continuous_ready=True,
+                brake_verified=True, comm_loss_verified=True, supervised=True,
+                logistics_idle=True, stopped=idle, no_active_goal=idle,
+                no_pending_dispatch=idle, goal_id=driver.goal, clock_ok=True))
+
+        def http(method, path, body=None, *, expected=200, authenticated=True):
+            conn = HTTPConnection('127.0.0.1', port, timeout=2.)
+            try:
+                headers = {'Authorization': 'Bearer ' + token} if authenticated else {}
+                if body is not None:
+                    headers['Content-Type'] = 'application/json'
+                conn.request(method, '/v1/navigation/' + path,
+                             None if body is None else json.dumps(body), headers)
+                response = conn.getresponse()
+                payload = json.loads(response.read())
+                if response.status != expected:
+                    raise RuntimeError(f'bench {path}: {response.status}, {payload}')
+                return payload
+            finally:
+                conn.close()
+
+        try:
+            with serve(FieldSession(), navigation=navigation) as (port, token):
+                limit = time.monotonic() + 5
+                while not transport.available():
+                    if time.monotonic() >= limit:
+                        raise RuntimeError('bench action endpoint unavailable')
+                    rclpy.spin_once(b.node, timeout_sec=.02)
+                http('GET', 'context', expected=401, authenticated=False)
+                goals = set()
+                for count, name in enumerate(('S1', 'HOME'), 1):
+                    command = 'bench-' + name
+                    body = dict(command_id=command, waypoint_id=name, map_revision=revision)
+                    tick()
+                    if http('GET', 'context')['mode'] != 'BENCH':
+                        raise RuntimeError('unexpected mode')
+                    http('POST', 'commands', body, expected=409)
+                    tick()
+                    navigation.grant(command, name)
+                    receipt = http('POST', 'commands', body)
+                    if (receipt['state'] != 'ACCEPTED' or receipt['goal_uuid'] in goals or
+                            http('POST', 'commands', body) != receipt):
+                        raise RuntimeError('invalid bench reservation')
+                    goals.add(receipt['goal_uuid'])
+                    limit = time.monotonic() + 5
+                    while time.monotonic() < limit:
+                        rclpy.spin_once(b.node, timeout_sec=.01)
+                        if driver.revoked:
+                            if len(b.received) != count:
+                                raise RuntimeError('no matching planner request after stop')
+                            pose = b.received[-1].pose
+                            if ((pose.position.x, pose.position.y) != points[name][:2] or
+                                    pose.orientation.w != 1. or pose.orientation.z != 0.):
+                                raise RuntimeError('received pose mismatch')
+                            # Fresh synthetic stop sample only after the captured request
+                            # and revocation. No position or actuation data leaves the bench.
+                            current = points[name]
+                        tick()
+                        state = http('GET', 'commands/' + command)['state']
+                        if state == 'ARRIVED':
+                            break
+                        if state not in ('ACCEPTED', 'NAVIGATING'):
+                            raise RuntimeError(f'unexpected state {state} {transport.reason}')
+                    else:
+                        raise RuntimeError('receipt timeout')
+                    if (driver.goal is not None or transport.goal_id != receipt['goal_uuid'] or
+                            len(b.received) != count):
+                        raise RuntimeError('goal binding or stop proof missing')
+                    print(f'BENCH {name}: HTTP reservation, real Jazzy NavigateToPose, '
+                          'planner pose captured, synthetic stop and ARRIVED')
+                b.check()
+                print('Two distinct BENCH goals, no velocity publisher or physical movement')
+        finally:
+            navigation.close()
+
+
+if __name__ == '__main__':
+    _verify()

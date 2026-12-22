@@ -67,6 +67,7 @@ C가 담당하는 하드웨어·Bringup과 물류 최적화는 별도 소프트�
 
 1. `AGENTS.md` — 프로젝트 공통 규칙
 2. `docs/PRD.md` — 기능 요구사항 및 우선순위 요약
+   - 실차·센서·관제·목적지·미션 통합 업무는 지시를 받으면 [실차 개발 현황과 다음 작업](docs/FIELD_STATUS.md)을 먼저 읽는다. 해당 이슈의 최근 근거, 미배포 변경, 선행 조건을 확인하고 작업 후 해결 방법·검증 환경·남은 일을 같은 문서에 갱신한다. 과거 시험 기록은 새 실행 승인으로 사용하지 않는다.
 3. 현재 작업에 필요한 `docs/ARCHITECTURE.md`, `docs/INTERFACES.md`, `docs/SIM_TO_REAL.md`
 4. `docs/DECISIONS.md` — 팀에서 확정한 기술 결정 및 미해결 사항
 5. `docs/reference/ORIGINAL_PROPOSAL.md` — 상세 근거 및 최종 요구사항 확인

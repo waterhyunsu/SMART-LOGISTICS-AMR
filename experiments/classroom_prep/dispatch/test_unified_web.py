@@ -10,7 +10,7 @@ CONTEXT = '/v1/navigation/context'
 COMMANDS = '/v1/navigation/commands'
 
 
-@pytest.mark.parametrize('first', ['navigation', 'logistics', 'race'])
+@pytest.mark.parametrize('first', ['navigation', 'logistics', 'race', 'lost-pickup'])
 def test_unified_web_exclusion(isolated_mock, tmp_path, monkeypatch, first):
     if os.getenv('MOVEIT_WEB_TEST') == '1':
         import httpx
@@ -42,7 +42,10 @@ def test_unified_web_exclusion(isolated_mock, tmp_path, monkeypatch, first):
                 async with web.router.lifespan_context(web), httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=web), base_url='http://test', trust_env=False
                 ) as e:
-                    await check(http, e, context['map_revision'])
+                    if first == 'lost-pickup':
+                        await _lost_pickup(http, e, context['map_revision'], client, monkeypatch)
+                    else:
+                        await check(http, e, context['map_revision'])
 
     async def check(http, e, revision):
         # E has no /navigate proxy yet. Submit navigation directly to the same A port.
@@ -86,3 +89,52 @@ def test_unified_web_exclusion(isolated_mock, tmp_path, monkeypatch, first):
                 assert result == receipt
 
     asyncio.run(trial())
+
+
+async def _lost_pickup(http, e, revision, client, monkeypatch):
+    """A accepted bag one. E retries only after the second slot is ready."""
+    from app.mission_client import MissionTimeout
+    from experiments.classroom_prep.dispatch.test_unified import post, read, until
+
+    jobs = []
+    for _ in range(2):
+        job = await e.post('/api/job-requests', json={'pickup': 'PICKUP_1', 'dropoff': 'DROP_1'})
+        assert job.status_code == 201 and job.json()['status'] == 'ACCEPTED'
+        jobs.append(job.json()['job_id'])
+    assert len(set(jobs)) == 2
+    mission = {'mission_id': job.json()['mission_id']}
+    assert (await e.post('/api/mission/run', json=mission)).json()['outcome'] == 'accepted'
+
+    async def pending(slot):
+        state = await until(http, '/v1/state', lambda s: s['bag_slots']['handoff_ready'])
+        assert state['bag_slots']['target_slot'] == slot
+        return dict(mission, step_id=state['current_goal']['step_id'])
+
+    first = await pending(1)
+    deliver = client.handoff
+
+    async def lose_response(*args):
+        assert await deliver(*args) == 'accepted'
+        raise MissionTimeout('MOCK response lost after acceptance')
+
+    with monkeypatch.context() as fault:
+        fault.setattr(client, 'handoff', lose_response)
+        missing = (await e.post('/api/handoffs', json=first)).json()
+    assert missing['status'] == 'UNCONFIRMED'
+    second = await pending(2)
+    assert first['step_id'] != second['step_id']
+    assert (await e.post('/api/handoffs', json=first)).status_code == 409
+    retry = (await e.post('/api/handoffs/' + missing['event_id'] + '/retry')).json()
+    assert retry['status'] == 'ACCEPTED' and retry['event_id'] == missing['event_id']
+    assert retry['attempts'] == 2
+    assert await post(http, '/v1/handoffs', dict(second, event_id=retry['event_id'])) == {
+        'outcome': 'conflict'}
+    state = await read(http, '/v1/state')
+    assert state['current_goal']['step_id'] == second['step_id']
+    assert state['bag_slots']['jobs'] == [jobs[0], None]
+    assert state['bag_slots']['handoff_ready']
+    cmd = dict(command_id='blocked', waypoint_id='HOME', map_revision=revision)
+    assert (await post(http, COMMANDS, cmd, 409))['reason'] == 'owner_busy'
+    assert (await e.post('/api/handoffs', json=second)).json()['status'] == 'ACCEPTED'
+    assert (await read(http, '/v1/state'))['bag_slots']['jobs'] == jobs
+    assert len((await e.get('/api/handoffs')).json()) == 2

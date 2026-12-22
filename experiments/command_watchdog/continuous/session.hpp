@@ -1,0 +1,250 @@
+// One target attempt. In-memory decisions only. No ROS, serial or torque control.
+#pragma once
+#include "../feedback_guard.hpp"
+#include "../stream_window.hpp"
+#include <optional>
+#include <utility>
+
+namespace moveit_guard::continuous {
+using Goal = std::array<uint8_t, 16>;
+using Gid = std::string;  // complete binary rmw_gid_t data, including zero bytes
+struct Binding {
+  Goal goal{};
+  Gid sender;
+  Telemetry::Sources sensors{};  // raw, joints, corrected, odom
+  Gid laser;
+  Gid navigator;  // action status publisher pinned when the goal is reserved
+};
+
+struct Twist {
+  Goal goal{};
+  Gid sender;
+  Gid navigator;
+  int64_t stamp = 0;  // source wall ns
+  double linear = 0, angular = 0;  // m/s, rad/s
+  double linear_y = 0, linear_z = 0, angular_x = 0, angular_y = 0;
+};
+struct Approval {
+  Goal goal{};
+  int64_t requested = 0;  // local monotonic ns
+};
+struct Sample {
+  int64_t read_at = 0;  // monotonic ns, beginning of the board read
+  uint32_t board_ms = 0;
+  int64_t wheel_stamp = 0, imu_stamp = 0, odom_stamp = 0;  // wall ns
+  std::array<int32_t, 2> ticks{};
+  std::array<int32_t, 2> velocity{};  // OpenCR velocity registers, left then right
+  double x = 0, y = 0, yaw = 0;  // odometry (m, m, rad)
+};
+struct Scan {
+  int64_t stamp = 0;  // source wall ns
+  bool coverage_ok = false;
+  unsigned raw_near_hits = 0;  // all raw positives <= 0.30 m, including candidate pairs
+};
+struct Input {
+  Binding sources;  // verified identities, not the configured expectations
+  unsigned publishers = 0;
+  bool active = false, unique_sensors = false, watchdog_ok = false;
+  bool interlocks_ok = false, clearance_ok = false, localized = false;
+  bool board_ok = false, torque_on = false, buttons_clear = false, telemetry_ok = false;
+  int voltage_cv = 0;  // centivolts
+  uint64_t ack = 0;
+  int64_t ack_at = 0;  // previous sequence's write ACK, monotonic ns
+  std::optional<Sample> sample;
+  std::optional<Scan> scan;
+  std::optional<Twist> command;
+  std::optional<Approval> manual;
+};
+
+enum class State { locked, approved, ready, driving, ended };
+enum class Reason { none, clock, watchdog, ack, identity, sensor, obstacle, interlock,
+                    approval, command, timeout, distance, turn, stop, stall };
+
+class Session {
+  static constexpr int64_t ms = 1000000;
+  static constexpr int64_t period = 100*ms;
+  // Trial budgets per leg. Reserve one watchdog period before each return.
+  static constexpr int64_t duration = 105000*ms;
+  static constexpr double travel_m = .90, turn_rad = 6.65, pi = 3.141592653589793;
+  const Binding expected_;
+  State state_ = State::locked;
+  Reason reason_ = Reason::none;
+  StopEvidence stop_;
+  StreamWindow wheel_ = StreamWindow::wheels(), scan_ = StreamWindow::scan();
+  Sample last_{};
+  Time origin_{}, previous_{}, approved_{}, received_{};
+  int64_t last_stamp_ = 0, zero_ready_ = 0;
+  std::array<int64_t,2> motion_at_{};
+  std::array<int32_t,2> motion_ticks_{};
+  uint64_t sequence_ = 0;
+  unsigned zeros_ = 0;
+  Command output_{};
+  double path_ = 0, turn_ = 0, issued_path_ = 0, issued_turn_ = 0;
+
+  static bool valid(const Gid & g) {
+    return (g.size() == 16 || g.size() == 24) &&
+           g.find_first_not_of(char(0)) != std::string::npos;
+  }
+  static bool fresh(int64_t now, int64_t then, int64_t age) {
+    return then > 0 && then <= now && now - then < age;
+  }
+  static bool clocks(Time t, Time base) {
+    return t.mono > base.mono && t.wall > base.wall &&
+           std::abs((t.wall-base.wall)-(t.mono-base.mono)) <= 30*ms;
+  }
+  bool identity(const Input & in) const {
+    const auto & actual = in.sources;
+    return in.active && in.publishers == 1 && in.unique_sensors &&
+      actual.goal != Goal{} && actual.goal == expected_.goal &&
+      valid(actual.sender) && actual.sender == expected_.sender &&
+      valid(actual.laser) && actual.laser == expected_.laser &&
+      valid(actual.navigator) && actual.navigator == expected_.navigator &&
+      actual.sensors == expected_.sensors &&
+      std::all_of(actual.sensors.begin(), actual.sensors.end(), valid);
+  }
+  bool feedback(Time t, const Sample & s) {
+    if (!fresh(t.mono, s.read_at, 180*ms) ||
+        classify_feedback(last_.board_ms, s.board_ms, last_.read_at, s.read_at).reason ||
+        s.wheel_stamp != s.imu_stamp || s.wheel_stamp != s.odom_stamp ||
+        !wheel_.advance(t.mono, t.wall, s.wheel_stamp) ||
+        !std::isfinite(s.x) || !std::isfinite(s.y) || !(std::abs(s.yaw) <= pi)) return false;
+    if (last_.read_at) {
+      path_ += std::hypot(s.x-last_.x, s.y-last_.y);
+      turn_ += std::abs(std::remainder(s.yaw-last_.yaw, 2*pi));
+    }
+    if (state_ == State::driving) {
+      // Waffle Pi separation is 0.287 m. A moving wheel cannot vouch for
+      // its peer, nor can jitter within the two-tick stationary band.
+      for (size_t i=0; i<2; ++i) {
+        const double speed = output_.linear + (i ? .1435 : -.1435)*output_.angular;
+        const auto delta = static_cast<int64_t>(s.ticks[i]) - motion_ticks_[i];
+        if (s.read_at > motion_at_[i] && speed*s.velocity[i] > 0 &&
+            std::abs(delta) > 2 && speed*delta > 0) {
+          motion_at_[i] = s.read_at;
+          motion_ticks_[i] = s.ticks[i];
+        }
+      }
+    } else {
+      if (s.velocity[0] || s.velocity[1] || path_ > .002 || turn_ > .01) return false;
+      // The first baseline has no confirmed prior zero and cannot count.
+      if (sequence_ && !stop_.wheels(s.read_at, t.mono, true, s.ticks)) return false;
+    }
+    last_ = s;
+    return true;
+  }
+  Reason consume(Time t, const Twist & cmd) {
+    if (cmd.goal != expected_.goal || cmd.sender != expected_.sender ||
+        cmd.navigator != expected_.navigator) return Reason::identity;
+    if (!fresh(t.wall, cmd.stamp, 150*ms) || cmd.stamp <= last_stamp_ ||
+        cmd.linear_y != 0 || cmd.linear_z != 0 || cmd.angular_x != 0 || cmd.angular_y != 0 ||
+        !std::isfinite(cmd.linear) || !std::isfinite(cmd.angular) ||
+        cmd.linear < 0 || cmd.linear > .03 || std::abs(cmd.angular) > .10 ||
+        (cmd.linear != 0 && cmd.linear < .01) ||
+        (cmd.angular != 0 && std::abs(cmd.angular) < .01)) return Reason::command;
+    last_stamp_ = cmd.stamp;
+    received_ = t;
+    if (cmd.linear == 0 && cmd.angular == 0) {
+      if (state_ == State::driving) return Reason::stop;
+      if (zeros_ < 3 && ++zeros_ == 3) zero_ready_ = t.mono;
+      if (state_ == State::approved && cmd.stamp > approved_.wall) state_ = State::ready;
+    } else {
+      if (state_ != State::ready && state_ != State::driving) return Reason::approval;
+      if (state_ == State::ready) {
+        motion_at_.fill(t.mono);
+        motion_ticks_ = last_.ticks;
+      }
+      state_ = State::driving;
+      stop_.motion();
+      // Match v5 truncation. Never round a request up to the smallest speed.
+      output_ = {static_cast<int32_t>(100*cmd.linear), static_cast<int32_t>(100*cmd.angular)};
+    }
+    return Reason::none;
+  }
+  Command end(Reason why) {
+    reason_ = why;
+    state_ = State::ended;
+    return output_ = {};
+  }
+
+public:
+  explicit Session(Binding expected) : expected_(std::move(expected)) {}
+  Session(const Session &) = delete;
+  Session & operator=(const Session &) = delete;
+  State state() const { return state_; }
+  Reason reason() const { return reason_; }
+  uint64_t sequence() const { return sequence_; }
+
+  // Recheck the original command and sensor deadlines at write completion.
+  // A late ACK cannot renew a command selected just before expiration.
+  bool output_current(Time t) const {
+    return state_ == State::driving && t.mono >= previous_.mono && t.wall >= previous_.wall &&
+        t.wall-last_stamp_ < 200*ms &&
+        t.mono-received_.mono < 200*ms-(received_.wall-last_stamp_) &&
+        fresh(t.mono, last_.read_at, 180*ms) && wheel_.current(t.mono, t.wall) &&
+        scan_.current(t.mono, t.wall) &&
+        t.mono-std::min(motion_at_[0], motion_at_[1]) < 500*ms;
+  }
+
+  // Single owner. The caller must poll independently of any command callbacks.
+  // Do not queue outputs. A nonzero decision is valid only for this poll.
+  Command step(Time t, const Input & in) {
+    if (state_ == State::ended) return {};
+    if (t.mono <= 0 || t.wall <= 0) return end(Reason::clock);
+    if (!sequence_) origin_ = t;
+    if (sequence_ && (!clocks(t, origin_) || !clocks(t, previous_))) return end(Reason::clock);
+    if (!in.watchdog_ok || (sequence_ && t.mono-previous_.mono >= period))
+      return end(Reason::watchdog);
+    if (!identity(in)) return end(Reason::identity);
+    if (!in.interlocks_ok || !in.localized || !in.torque_on || !in.buttons_clear ||
+        !in.board_ok || in.voltage_cv < 1120 || in.voltage_cv > 1300)
+      return end(Reason::interlock);
+    if (!in.clearance_ok || (in.scan && (!in.scan->coverage_ok || in.scan->raw_near_hits)))
+      return end(Reason::obstacle);
+    if (in.ack != sequence_ || (!sequence_ && in.ack_at) ||
+        (sequence_ && (in.ack_at < previous_.mono || in.ack_at > t.mono)))
+      return end(Reason::ack);
+    // Check before consuming a late report. Neither an updated setpoint nor
+    // an arriving wheel sample may renew an already expired motion interval.
+    if (state_ == State::driving && t.mono-std::min(motion_at_[0], motion_at_[1]) >= 500*ms)
+      return end(Reason::stall);
+    if (sequence_) {
+      if (state_ != State::driving) stop_.zero_ack(in.ack_at);
+      const double dt = (t.mono-previous_.mono)*1e-9;
+      issued_path_ += output_.linear*.01*dt;
+      issued_turn_ += std::abs(output_.angular)*.01*dt;
+    }
+    if (!in.telemetry_ok || (last_.read_at && !fresh(t.mono, last_.read_at, 180*ms)) ||
+        (in.sample && !feedback(t, *in.sample)) || !wheel_.current(t.mono, t.wall) ||
+        (in.scan && !scan_.advance(t.mono, t.wall, in.scan->stamp)) ||
+        !scan_.current(t.mono, t.wall)) return end(Reason::sensor);
+
+    // Do not let a replacement sample or a clock adjustment renew an expired lease.
+    if (last_stamp_ && (t.wall-last_stamp_ >= 200*ms ||
+        t.mono-received_.mono >= 200*ms-(received_.wall-last_stamp_))) return end(Reason::timeout);
+    if ((!approved_.mono && t.mono-origin_.mono >= 5000*ms) ||
+        (approved_.mono && (t.mono-approved_.mono >= duration-period ||
+         (state_ != State::driving && t.mono-approved_.mono >= 750*ms))))
+      return end(Reason::timeout);
+
+    if (in.manual) {
+      const auto & p = *in.manual;
+      if (state_ != State::locked || p.goal != expected_.goal ||
+          !fresh(t.mono, p.requested, period) || !zero_ready_ ||
+          p.requested < zero_ready_ || !stop_.ready(p.requested)) return end(Reason::approval);
+      approved_ = {p.requested, t.wall};
+      state_ = State::approved;
+    }
+    if (in.command) {
+      const auto result = consume(t, *in.command);
+      if (result != Reason::none) return end(result);
+    }
+    if (std::max(path_, issued_path_) + output_.linear*.01*(period*1e-9) >= travel_m)
+      return end(Reason::distance);
+    if (std::max(turn_, issued_turn_) + std::abs(output_.angular)*.01*(period*1e-9) >= turn_rad)
+      return end(Reason::turn);
+    previous_ = t;
+    ++sequence_;
+    return output_;
+  }
+};
+}  // namespace moveit_guard::continuous
