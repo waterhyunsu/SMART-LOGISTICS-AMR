@@ -613,7 +613,7 @@ function roundRect(x, y, w, h, r) {
 
 // ------------------------------------------------------------------ 요청
 // 주문 등록 (PR #34): 누를 때 주문 고유값(intent_id)을 만들어 이 탭에 보관한다. 응답을 못 받으면 같은 값으로
-// '같은 요청 확인'을 다시 보내므로 E·A에 주문이 두 번 생기지 않는다. 접수가 확인되면 '같은 구간 새 주문 작성'으로 새로 시작.
+// '같은 요청 확인'을 다시 보내므로 E·A에 주문이 두 번 생기지 않는다. 접수가 확인되면 '새 주문 작성'으로 새로 시작.
 const ORDER = { intent: null, sending: false, received: false, key: '' };
 function orderFormState() {
   const form = $('#job-form'), { pickup, dropoff } = form.elements, submit = form.querySelector('[type=submit]');

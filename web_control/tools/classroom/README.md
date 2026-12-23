@@ -16,13 +16,13 @@ VM에서 12/18~12/21 강의실 지도 화면을 확인할 때 쓴 도구다. **�
 ```bash
 export PYTHONPATH=ros2_ws/src/mission_manager:web_control:experiments/classroom_prep/operator
 D=$(mktemp -d)
-python3 web_control/tools/classroom/combined_mock_sensors.py --database $D/a.sqlite --auto     # A 결합 MOCK + 강의실 지점 (18766)
+python3 web_control/tools/classroom/combined_mock_sensors.py --database $D/a.sqlite            # A 결합 MOCK + 강의실 지점 (18766), 센서는 /sensors 에서 직접
 python3 web_control/tools/classroom/combined_web_classroom.py --database $D/e.sqlite           # E (8000), PC·휴대폰 같은 강의실 지도
 ```
 
 - 화면: PC `http://localhost:8000/` · 휴대폰 `/handoff` (오른쪽 "무적재 이동 ›") · `/navigate` · 센서 흉내 `/sensors`
 - `combined_mock_sensors.py` 선택:
-  - `--auto` 센서 자동 변경 (없으면 `/sensors`에서 직접)
+  - `--auto` 센서 자동 변경 (도착 1.5초 뒤 가방이 저절로 들어감 — 자동 시험용. 적재 확인을 직접 볼 때는 빼고 `/sensors`에서 직접)
   - `--one-mission` 완료 뒤 새 운행 없음
   - `--a-stops` A 원래 지점(S1·HOME)
   - `--scenario arrive|hold|obstacle|not-ready|busy`
