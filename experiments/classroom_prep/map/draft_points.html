@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>MOVEIT · 목적지 초안</title>
+<style>
+* {box-sizing:border-box}
+body {margin:auto; max-width:1110px; padding:20px; background:#eff3f7; color:#172d42; font:15px/1.5 system-ui,sans-serif; word-break:keep-all}
+header, footer, .row, button {display:flex; align-items:center; justify-content:space-between; gap:10px}
+header {border-bottom:1px solid #ccd6df; padding-bottom:14px}
+header b {font:bold 20px system-ui; letter-spacing:2px}
+header span {border-radius:20px; padding:4px 12px; color:#116453; background:#d7ede7; font-weight:bold}
+h1 {font-size:25px; margin:18px 0 2px}
+h2 {font-size:18px; margin:0}
+p {margin:0 0 16px; color:#4e6477}
+main {display:grid; grid-template-columns:minmax(0,1fr) 320px; gap:18px; align-items:start}
+section, aside {background:white; border:1px solid #d6dee5; border-radius:16px; padding:18px}
+#map {position:relative; margin:auto; cursor:crosshair; touch-action:none; user-select:none;
+  max-width:min(720px, calc(var(--ratio) * 660px))}
+canvas {display:block; width:100%; image-rendering:pixelated}
+.pin {position:absolute; width:14px; height:14px; translate:-50% -50%; border-radius:50%;
+  pointer-events:none; background:var(--ink); border:2px solid white; box-shadow:0 1px 4px #17365060}
+.pin b {display:block; position:absolute; padding:1px 6px; border-radius:6px; font:700 12px/18px system-ui;
+  white-space:nowrap; color:white; background:var(--ink); left:50%; translate:-50%}
+.pin i {position:absolute; top:3px; left:5px; width:28px; height:4px; border-radius:3px; background:var(--ink); transform-origin:0 50%; box-shadow:0 0 1px white}
+.pin i:after {content:""; position:absolute; right:-3px; top:-4px; border:6px solid transparent; border-left:10px solid var(--ink); border-right:none}
+footer {font-size:13px; color:#4e6477; margin-top:14px; flex-wrap:wrap}
+footer i {display:inline-block; width:11px; height:11px; margin-right:5px; border-radius:3px}
+#status {background:#f0f6fc; border-radius:9px; margin:14px 0 0; padding:11px; font-size:14px}
+#status.error {background:#fff2dc; color:#853808}
+#count {font-weight:bold; color:#087763}
+#load {position:absolute; width:1px; height:1px; clip-path:inset(100%)}
+label[for=load] {cursor:pointer; font-weight:600; color:#204aac; font-size:13px; text-decoration:underline}
+#load:focus-visible + label {outline:2px solid #204aac}
+#distance small {display:block; color:#984911}
+#list {display:grid; gap:8px; margin:14px 0}
+#distance {margin:0 0 12px; font-weight:600}
+button {border:1px solid #d6dee5; color:inherit; background:white; cursor:pointer; border-radius:10px;
+  font:inherit; padding:12px; width:100%; min-height:48px}
+button:hover {background:#f4f8fb}
+button[aria-pressed=true] {outline:2px solid #087763; background:#edf9f4; color:#075b4c}
+button span {font-size:13px; color:#4e6477; font-variant-numeric:tabular-nums}
+#save, #remove {justify-content:center; font-weight:600}
+#save {margin-top:8px; color:white; background:#086b5b; border-color:transparent}
+button:disabled {opacity:.45; cursor:default}
+aside p {font-size:13px; margin:14px 0 0}
+@media(max-width:710px) {
+  body {padding:12px} main {grid-template-columns:1fr} section, aside {padding:14px}
+  h1 {font-size:22px} header span {font-size:12px}
+}
+@media(min-width:660px) and (max-height:540px) {
+  body {padding:8px; font-size:13px} header {padding-bottom:3px}
+  header b {font-size:16px} h1 {display:none} body > p {margin:5px 0}
+  main {grid-template-columns:minmax(0,1fr) 290px; gap:10px}
+  section, aside {padding:9px} h2 {font-size:15px}
+  #map {max-width:calc(var(--ratio) * max(210px, 100svh - 158px))}
+  #list {gap:4px; margin:6px 0} #distance {margin:4px 0}
+  button {min-height:30px; padding:6px} footer, #status {margin-top:5px; font-size:12px}
+  #status {padding:6px} .actions {display:flex; gap:6px} #save {margin-top:0}
+}
+</style>
+<header><b>MOVEIT</b><span id="source"></span></header>
+<h1>정차 위치와 방향 지정</h1>
+<p>지점을 선택하고 지도에서 로봇이 멈출 중심을 눌러 전면 방향으로 끌어 놓으세요.</p>
+<main>
+<section aria-label="지도">
+  <div id="map"><canvas aria-label="빈 칸을 눌러 로봇이 바라볼 방향으로 드래그"></canvas></div>
+  <footer>
+    <span><i style="background:#eef3fa;border:1px solid #bccada"></i>빈 칸</span>
+    <span><i style="background:#263c51"></i>점유</span>
+    <span><i style="background:#d7d2c4"></i>미확인</span>
+    <span id="scale"></span>
+  </footer>
+  <p id="status" role="status">draft_points.py로 만든 HTML 파일을 열어주세요.</p>
+</section>
+<aside>
+  <div class="row">
+    <h2>목적지 초안</h2><span id="count"></span>
+    <input type="file" id="load" accept=".json,application/json"><label for="load">불러오기</label>
+  </div>
+  <div id="list"></div>
+  <p id="distance"></p>
+  <div class="actions">
+    <button id="remove" disabled>선택 지점 지우기</button>
+    <button id="save" disabled>초안 JSON 저장</button>
+  </div>
+  <p>좌표는 셀 중심의 X, Y(m)입니다. 오른쪽이 0°, 위쪽이 90°입니다. 파일에는 방향을 라디안으로 저장합니다.</p>
+  <p>검토용 초안입니다. 지도와 내려받은 JSON은 Git 저장소 밖의 비공개 폴더에 보관하세요.</p>
+  <p>빈 칸만 확인합니다. 차체 여유와 도착 자세는 현장에서 실측해야 합니다. 주행 명령은 보내지 않습니다.</p>
+</aside>
+</main>
+<script>
+"use strict";
+const data = /*MAP_DATA*/ null;
+if (!data) throw new Error("지도 파일이 없습니다. draft_points.py에서 HTML을 생성하세요.");
+const {x, y, draft, ids} = data, points = draft.candidates;
+const w = x.length, h = y.length, cells = atob(data.mask);
+const $ = selector => document.querySelector(selector);
+const map = $("#map"), canvas = $("canvas"), ctx = canvas.getContext("2d");
+$("#source").textContent = (data.example ? "공개 SIM 예시" : "로컬 지도") + "  ·  오프라인";
+$("#scale").textContent = (100 * data.step).toFixed(1) + " cm/칸   ·   +X →   +Y ↑";
+canvas.width = w;
+canvas.height = h;
+map.style.setProperty("--ratio", w / h);
+for (let i = 0; i < cells.length; i++) {
+  ctx.fillStyle = ["#eef3fa", "#263c51", "#d7d2c4"][cells.charCodeAt(i)];
+  ctx.fillRect(i % w, Math.floor(i / w), 1, 1);
+}
+
+function note(text, error = false) {
+  $("#status").textContent = text;
+  $("#status").classList.toggle("error", error);
+}
+function mark(name, p, active) {
+  const col = x.indexOf(p.x_m), row = y.indexOf(p.y_m);
+  const pin = document.createElement("div"), arrow = document.createElement("i");
+  pin.className = "pin";
+  pin.style.setProperty("--ink", active ? "#087763" : "#204aac");
+  pin.style.left = 100 * (col + .5) / w + "%";
+  pin.style.top = 100 * (row + .5) / h + "%";
+  arrow.style.transform = "rotate(" + (-p.yaw_rad) + "rad)";
+  const label = document.createElement("b");
+  label.textContent = name;
+  label.style.top = (row < h * .1 || (Math.sin(p.yaw_rad) > .4 && row < h * .9)) ? "16px" : "-26px";
+  pin.append(arrow, label);
+  map.append(pin);
+}
+
+let selected = ids.find(id => !points[id]) || "HOME", start;
+const buttons = ids.map(name => {
+  const button = document.createElement("button");
+  button.setAttribute("aria-label", name);
+  button.innerHTML = "<b></b><span></span>";
+  button.firstChild.textContent = name;
+  button.onclick = () => { selected = name; render(); };
+  $("#list").append(button);
+  return button;
+});
+function paint(preview) {
+  map.querySelectorAll(".pin").forEach(node => node.remove());
+  for (const name of ids) {
+    const p = name === selected && preview ? preview : points[name];
+    if (p) mark(name, p, name === selected);
+  }
+}
+function render() {
+  const count = Object.keys(points).length;
+  $("#count").textContent = count + " / " + ids.length;
+  $("#remove").disabled = !points[selected];
+  $("#save").disabled = !count;
+  const {HOME, S1} = points;
+  const distance = $("#distance");
+  distance.textContent = "";
+  if (HOME && S1) {
+    const d = Math.hypot(HOME.x_m - S1.x_m, HOME.y_m - S1.y_m);
+    distance.textContent = "HOME ↔ S1 직선거리 " + d.toFixed(3) + " m";
+    if (d <= .16 || d > .90) {
+      const warning = document.createElement("small");
+      warning.textContent = "첫 구간 시험 범위 밖 (0.16 m 초과 ~ 0.90 m 이하)";
+      distance.append(warning);
+    }
+  }
+  buttons.forEach((button, index) => {
+    const name = ids[index], p = points[name];
+    button.setAttribute("aria-pressed", String(selected === name));
+    button.lastChild.textContent = p ? [p.x_m.toFixed(3), p.y_m.toFixed(3)].join(", ") +
+      "  ·  " + Math.round(p.yaw_rad * 180 / Math.PI) + "°" : "미지정";
+  });
+  paint();
+  note(selected + (points[selected] ? " 선택됨 · 다시 끌면 위치와 방향이 바뀝니다." : " · 지도에서 정차 중심과 방향을 지정하세요."));
+}
+$("#remove").onclick = () => { delete points[selected]; render(); };
+function checkedPoints(text) {
+  const saved = JSON.parse(text);
+  if (saved?.schema !== draft.schema || saved.frame !== draft.frame || saved.motion_authorized !== false ||
+      saved.source_sha256?.map_yaml !== draft.source_sha256.map_yaml ||
+      saved.source_sha256.image !== draft.source_sha256.image ||
+      !saved.candidates || Array.isArray(saved.candidates) || typeof saved.candidates !== "object")
+    throw Error();
+  const next = {}, used = new Set();
+  for (const [id, p] of Object.entries(saved.candidates)) {
+    const u = x.indexOf(p?.x_m), v = y.indexOf(p?.y_m), cell = v*w + u;
+    if (!ids.includes(id) || u < 0 || v < 0 || used.has(cell) || cells.charCodeAt(cell) ||
+        !Number.isFinite(p.yaw_rad) || Math.abs(p.yaw_rad) > Math.PI)
+      throw Error();
+    used.add(cell);
+    next[id] = {x_m:x[u], y_m:y[v], yaw_rad:p.yaw_rad};
+  }
+  // All allowed strings are fixed IDs, schema, frame or hashes without colons.
+  // Each ':' marks a field, including duplicates that JSON.parse discards.
+  const canonical = JSON.stringify({...draft, candidates:next});
+  if (text.split(":").length !== canonical.split(":").length) throw Error();
+  return next;
+}
+$("#load").onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  try {
+    if (file.size > 65536) throw Error();
+    const next = checkedPoints(await file.text());
+    if (Object.keys(points).length && !confirm("현재 지점들을 저장해 둔 초안으로 바꿀까요?")) return;
+    for (const id of ids) delete points[id];
+    Object.assign(points, next);
+    selected = ids.find(id => !points[id]) || "HOME";
+    render();
+  } catch {
+    note("이 지도의 초안 JSON인지 확인하세요. 현재 지점은 유지합니다.", true);
+  }
+};
+$("#save").onclick = () => {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(draft,null,2)], {type:"application/json"}));
+  link.download = "moveit-draft.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+};
+map.onpointerdown = e => {
+  if (!e.isPrimary || e.button !== 0) return;
+  const rect = canvas.getBoundingClientRect();
+  const u = Math.floor((e.clientX - rect.left) / rect.width * w);
+  const v = Math.floor((e.clientY - rect.top) / rect.height * h);
+  if (u < 0 || u >= w || v < 0 || v >= h) return;
+  const state = cells.charCodeAt(v * w + u);
+  if (state) return note((state === 1 ? "점유" : "미확인") + " 셀입니다. 빈 칸을 선택하세요.", true);
+  const collision = ids.find(id => id !== selected && points[id]?.x_m === x[u] && points[id]?.y_m === y[v]);
+  if (collision) return note(collision + "와 같은 셀입니다. 다른 칸을 선택하세요.", true);
+  map.setPointerCapture(e.pointerId);
+  start = {id:e.pointerId, name:selected, u, v, left:e.clientX, top:e.clientY};
+};
+map.onpointermove = map.onpointerup = e => {
+  if (start?.id !== e.pointerId || selected !== start.name) return;
+  const dx = e.clientX - start.left, dy = start.top - e.clientY;
+  const pose = {x_m:x[start.u], y_m:y[start.v], yaw_rad:Math.atan2(dy, dx)};
+  if (Math.hypot(dx,dy) < 8) {
+    paint();
+    return note("정차 중심을 누른 채 로봇이 바라볼 방향으로 조금 더 끌어주세요.", true);
+  }
+  if (e.type === "pointermove") return paint(pose);
+  points[selected] = pose;
+  selected = ids.find(id => !points[id]) || selected;
+  render();
+};
+map.onlostpointercapture = () => { start = null; paint(); };
+render();
+</script>
+</html>
