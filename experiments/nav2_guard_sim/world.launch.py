@@ -1,4 +1,5 @@
 """Private simulation chain. The only wheel input is the Gazebo-only relay."""
+import os
 from pathlib import Path
 from runpy import run_path
 from tempfile import TemporaryDirectory
@@ -18,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 AIRPORT = HERE.parent / 'airport_sim'
 
 
-def parameters(params, directory):
+def parameters(params, directory, *, round_trip=False):
     for name in ('controller_server', 'behavior_server', 'velocity_smoother',
                  'collision_monitor', 'docking_server'):
         params[name]['ros__parameters']['enable_stamped_cmd_vel'] = True
@@ -33,12 +34,20 @@ def parameters(params, directory):
     params['bt_navigator']['ros__parameters']['default_cancel_timeout'] = 500
     controller = params['controller_server']['ros__parameters']
     controller['general_goal_checker']['xy_goal_tolerance'] = .10
+    if round_trip:
+        # A short trip may have less than 0.5 m of translation between the
+        # departure and parking turns. Keep the original radius and timeout.
+        controller['general_goal_checker'].update(xy_goal_tolerance=.04, yaw_goal_tolerance=.05)
+        controller['progress_checker'].update(
+            plugin='nav2_controller::PoseProgressChecker', required_movement_angle=.5)
     controller['FollowPath'] = {
         'plugin': 'nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController',
         'desired_linear_vel': .16, 'rotate_to_heading_angular_vel': .5,
         'use_collision_detection': True, 'allow_reversing': False,
         'regulated_linear_scaling_min_speed': .08, 'min_approach_linear_velocity': .05,
     }
+    if round_trip:
+        controller['FollowPath']['stateful'] = True
     params['velocity_smoother']['ros__parameters'].update(
         max_velocity=[.16, 0., .60], min_velocity=[0., 0., -.60],
         max_accel=[.5, 0., 1.], max_decel=[-.5, 0., -1.],
@@ -73,7 +82,9 @@ def generate_launch_description():
                        gz_type_name='gz.msgs.Odometry', direction='GZ_TO_ROS'))
     (folder / 'bridge.yaml').write_text(yaml.safe_dump(bridge))
     params = yaml.safe_load((nav / 'params/nav2_params.yaml').read_text())
-    (folder / 'trial.yaml').write_text(yaml.safe_dump(parameters(params, folder)))
+    round_trip = os.environ.get('MOVEIT_GUARD_ROUND_TRIP') == '1'
+    (folder / 'trial.yaml').write_text(yaml.safe_dump(
+        parameters(params, folder, round_trip=round_trip)))
     bringup = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(nav / 'launch/bringup_launch.py')),
         launch_arguments={'map': str(AIRPORT / 'assets/airport.yaml'), 'use_sim_time': 'true',

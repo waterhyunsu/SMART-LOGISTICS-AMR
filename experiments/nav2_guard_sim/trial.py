@@ -1,7 +1,7 @@
-"""Run one fixed synthetic goal. The only output endpoint is a local Gazebo bridge."""
+"""Run a fixed synthetic goal with an optional separate HOME leg. The only output endpoint is a local Gazebo bridge."""
 import argparse
 import json
-from math import hypot, isfinite
+from math import atan2, cos, hypot, isfinite, remainder, sin, tau
 import os
 from pathlib import Path
 import signal
@@ -14,6 +14,8 @@ from .session import Session, World, ZERO, milliseconds, within_limits
 
 WORLD = Path(__file__).with_name('world.launch.py')
 GOAL = (1.15, .42)
+# A synthetic pair within the first-leg distance range. No field coordinates.
+SHORT_GOAL = (.55, .20)
 OUTPUT = '/guard_sim/wheels'
 INPUT = '/guard_sim/checked'
 STAMPED = 'geometry_msgs/msg/TwistStamped'
@@ -72,17 +74,30 @@ class Paths:
     """Keep the last state per FollowPath goal, even when it leaves the status array."""
     def __init__(self):
         self.states = {}
+        self.previous = {}
+
+    def begin_leg(self):
+        if self.active():
+            raise RuntimeError('unfinished FollowPath before new goal')
+        self.previous = self.states.copy()
+
+    def current_states(self):
+        return sorted(value for goal, value in self.states.items() if goal not in self.previous)
 
     def record(self, msg):
         for entry in msg.status_list:
-            self.states[bytes(entry.goal_info.goal_id.uuid)] = entry.status
+            goal = bytes(entry.goal_info.goal_id.uuid)
+            if goal in self.previous and entry.status != self.previous[goal]:
+                raise RuntimeError('previous FollowPath status changed')
+            self.states[goal] = entry.status
 
     def active(self):
         return {goal for goal, state in self.states.items() if state not in (4, 5, 6)}
 
     def finished(self, expected, required):
-        return (not self.active() and expected in self.states.values()
-                and all(self.states.get(goal) == expected for goal in required))
+        return (not self.active() and expected in self.current_states()
+                and all(goal not in self.previous and self.states.get(goal) == expected
+                        for goal in required))
 
 
 def guarded_spin(session, spin, now, zero):
@@ -118,7 +133,19 @@ def command_clock(node, origin, session, now, zero):
     return wall, sim
 
 
-def verify(node, process, interrupt):
+def arrival_error(position, heading, target, yaw, round_trip):
+    """Use independent world observations, never the requested or AMCL pose."""
+    distance = hypot(position[0] - target[0], position[1] - target[1])
+    angle = abs(remainder(heading - yaw, tau))
+    if (not isfinite(distance) or not isfinite(angle) or distance > .20
+            or round_trip and (distance > .08 or angle > .10)):
+        raise RuntimeError(f'world pose outside tolerance: {distance:.4f} m, {angle:.4f} rad')
+    return distance, angle
+
+
+def verify(node, process, interrupt, round_trip=False):
+    if interrupt and round_trip:
+        raise ValueError('interrupted sessions cannot have a return leg')
     import rclpy
     from action_msgs.msg import GoalStatus, GoalStatusArray
     from geometry_msgs.msg import Twist, TwistStamped
@@ -141,6 +168,10 @@ def verify(node, process, interrupt):
     world, writes, lost, rejected = World(), [], [], []
     origin = None
     handle = result = None
+    goal_ids = set()
+    phase = 'discovery'
+    shutdown_rejected = 0
+    world_yaw = None
 
     def now():
         return node.get_clock().now().nanoseconds * 1e-9
@@ -176,7 +207,14 @@ def verify(node, process, interrupt):
         return receive
 
     def command(msg):
+        nonlocal shutdown_rejected
         if not handle:
+            # After the final goal shutdown still spins the executor. Count
+            # late inputs, never forward them or treat them as a new session.
+            if goal_ids and (msg.twist.linear.x or msg.twist.angular.z):
+                if phase != 'shutdown':
+                    raise RuntimeError('nonzero command between goals')
+                shutdown_rejected += 1
             return
         wall, sim = command_clock(node, origin, session, now, zero)
         if (interrupt and writes and wall - writes[0][0] >= 1.5
@@ -206,7 +244,12 @@ def verify(node, process, interrupt):
             output.publish(Twist())
 
     def measure(msg):
+        nonlocal world_yaw
         check_source(TRACK)
+        q = msg.pose.pose.orientation
+        if not .99 <= hypot(q.x, q.y, q.z, q.w) <= 1.01:
+            raise RuntimeError('invalid world orientation')
+        world_yaw = atan2(2 * (q.w*q.z + q.x*q.y), 1 - 2 * (q.y*q.y + q.z*q.z))
         p, v = msg.pose.pose.position, msg.twist.twist
         world.record(monotonic(), seconds(msg.header.stamp), p.x, p.y,
                      hypot(v.linear.x, v.linear.y), abs(v.angular.z))
@@ -245,17 +288,15 @@ def verify(node, process, interrupt):
                 tick = monotonic() + .2
                 wait(lambda: monotonic() >= tick, 1, 'lifecycle')
 
-    try:
-        wait(lambda: client.server_is_ready() and endpoints(node) and settled(0),
-             55, 'discovery')
-        states(State.PRIMARY_STATE_ACTIVE)
-        wait(manager.service_is_ready, 5, 'manager')
-        origin = endpoints(node)
+    def run_leg(target, yaw=0.):
+        nonlocal handle, result
+        paths.begin_leg()
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = 'map'
         goal.pose.header.stamp = node.get_clock().now().to_msg()
-        goal.pose.pose.position.x, goal.pose.pose.position.y = GOAL
-        goal.pose.pose.orientation.w = 1.
+        goal.pose.pose.position.x, goal.pose.pose.position.y = target
+        goal.pose.pose.orientation.z = sin(yaw / 2)
+        goal.pose.pose.orientation.w = cos(yaw / 2)
         if (not origin or origin != endpoints(node) or not settled(0)
                 or not session.begin(monotonic(), now())):
             raise RuntimeError('unsafe simulation start')
@@ -264,6 +305,10 @@ def verify(node, process, interrupt):
         handle = sent.result()
         if not handle.accepted or origin != endpoints(node) or not session.check(monotonic(), now()):
             raise RuntimeError('trial could not start')
+        identifier = bytes(handle.goal_id.uuid)
+        if len(identifier) != 16 or not any(identifier) or identifier in goal_ids:
+            raise RuntimeError('invalid or repeated NavigateToPose goal ID')
+        goal_ids.add(identifier)
         result = handle.get_result_async()
         wait(lambda: result.done() or session.reason, 28, 'motion')
         stopped_at = monotonic()
@@ -285,7 +330,10 @@ def verify(node, process, interrupt):
         elif session.reason not in ('zero', 'result'):
             raise RuntimeError(f'guard stopped at {len(writes)} writes: {session.reason}')
         wait(result.done, 5, 'terminal state')
-        status = result.result().status
+        reply = result.result()
+        if reply.result.error_code != 0:
+            raise RuntimeError('navigation action reported an error')
+        status = reply.status
         if status != (GoalStatus.STATUS_CANCELED if interrupt else GoalStatus.STATUS_SUCCEEDED):
             raise RuntimeError(f'unexpected result: {status}')
         wait(lambda: paths.finished(status, required), 3, 'FollowPath terminal state')
@@ -294,9 +342,8 @@ def verify(node, process, interrupt):
             raise RuntimeError('unexpected FollowPath after terminal state')
         if not writes or not world.moved(writes[0][0], lost[0] if lost else stopped_at):
             raise RuntimeError('no independent evidence of motion')
-        delta = hypot(world.rows[-1][2] - GOAL[0], world.rows[-1][3] - GOAL[1])
-        if not interrupt and delta > .20:
-            raise RuntimeError(f'world pose outside tolerance: {delta}')
+        if not interrupt:
+            delta, angle = arrival_error(world.rows[-1][2:4], world_yaw, target, yaw, round_trip)
         if (writes[-1][1] - writes[0][1] <= 1
                 or not any(v and w for _, _, v, w in writes)
                 or len({row[2:] for row in writes}) < 2 or origin != endpoints(node)):
@@ -304,14 +351,41 @@ def verify(node, process, interrupt):
         report = dict(
             stamped_sources=[owner for owner, _ in origin['/cmd_vel_nav']],
             dropped_duplicates=session.duplicates, timing=session.timing,
-            follow_path_states=sorted(paths.states.values()),
+            follow_path_states=paths.current_states(),
             mode='SIM', status=int(status), stop=session.reason, writes=len(writes),
             sim_motion_s=round(writes[-1][1]-writes[0][1], 3),
             curved=sum(bool(v and w) for _, _, v, w in writes),
             goal_error_m=round(delta, 4) if not interrupt else None,
+            yaw_error_rad=round(angle, 4) if not interrupt else None,
             rejected_after_loss=len(rejected),
             last_forward_to_zero_ms=round((stopped_at-writes[-1][0])*1000, 1))
-        handle = None
+        handle = result = None
+        return report
+
+    try:
+        wait(lambda: client.server_is_ready() and endpoints(node) and settled(0),
+             55, 'discovery')
+        states(State.PRIMARY_STATE_ACTIVE)
+        wait(manager.service_is_ready, 5, 'manager')
+        origin = endpoints(node)
+        if round_trip:
+            # Side-facing S1 avoids two near half-turns on the return leg.
+            phase = 'S1'
+            report = run_leg(SHORT_GOAL, tau / 4)
+            # New measurements and a fresh stop gate. Preserve the graph and
+            # old action identities to distinguish retained status history.
+            phase = 'HOME readiness'
+            since = monotonic()
+            session = Session()
+            writes, lost, rejected = [], [], []
+            wait(lambda: monotonic() - since >= .5 and settled(since), 4, 'HOME readiness')
+            phase = 'HOME'
+            home = run_leg((0., 0.))
+            report = dict(mode='SIM', S1=report, HOME=home)
+        else:
+            phase = 'interrupt' if interrupt else 'outbound'
+            report = run_leg(GOAL)
+        phase = 'shutdown'
         request = ManageLifecycleNodes.Request()
         request.command = request.SHUTDOWN
         future = manager.call_async(request)
@@ -319,10 +393,11 @@ def verify(node, process, interrupt):
         if not future.result().success:
             raise RuntimeError('Nav2 shutdown failed')
         states(State.PRIMARY_STATE_FINALIZED)
+        report['shutdown_nonzero_rejected'] = shutdown_rejected
         return report
     except Exception as exc:
         # Attach only relative timing and counts. Do not print while driving.
-        exc.add_note(json.dumps(dict(mode='SIM', stop=session.reason, writes=len(writes),
+        exc.add_note(json.dumps(dict(mode='SIM', leg=phase, stop=session.reason, writes=len(writes),
                                      timing=session.timing), allow_nan=False))
         raise
     finally:
@@ -336,7 +411,10 @@ def main():
     import rclpy
     from rclpy.parameter import Parameter
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--interrupt', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--interrupt', action='store_true')
+    mode.add_argument('--round-trip', action='store_true',
+                      help='after a confirmed stop, send a new synthetic HOME goal')
     parser.add_argument('--log', type=Path, required=True)
     args = parser.parse_args()
     os.environ['GZ_PARTITION'] = 'guard_sim_' + uuid4().hex
@@ -350,10 +428,11 @@ def main():
             if node.get_node_names() != ['guard_trial']:
                 raise RuntimeError('simulation domain is already occupied')
         with args.log.open('x') as log:
+            env = dict(os.environ, MOVEIT_GUARD_ROUND_TRIP='1' if args.round_trip else '0')
             p = subprocess.Popen(['ros2', 'launch', str(WORLD)], stdout=log, stderr=log,
-                                 start_new_session=True)
+                                 env=env, start_new_session=True)
             try:
-                evidence = verify(node, p, args.interrupt)
+                evidence = verify(node, p, args.interrupt, args.round_trip)
             finally:
                 if p.poll() is None:
                     p.send_signal(signal.SIGINT)
@@ -362,8 +441,11 @@ def main():
                     except subprocess.TimeoutExpired:
                         os.killpg(p.pid, signal.SIGTERM)
                         p.wait(timeout=8)
-        if p.returncode or '[ERROR]' in args.log.read_text(errors='replace'):
+        launch_log = args.log.read_text(errors='replace')
+        if p.returncode or '[ERROR]' in launch_log:
             raise RuntimeError('simulation launch or node error, inspect the trial log')
+        if args.round_trip and 'nav2_controller::PoseProgressChecker' not in launch_log:
+            raise RuntimeError('no confirmation of the SIM return progress checker')
         print(json.dumps(evidence, allow_nan=False))
     finally:
         node.destroy_node()
