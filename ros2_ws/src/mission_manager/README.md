@@ -30,6 +30,7 @@ ros2 run mission_manager mission_manager --job J1 A HOME --start HOME --cost-rev
 - A는 상대 서비스명 `optimize_route`를 사용한다. 서버 탐색과 응답을 합한 제한 시간은 단조 시계로 측정하며 `optimizer_timeout_sec`로 설정한다. 기본 5초는 개발용 설정이다. 실패·시간 초과 시 기존 활성 계획을 보존하며 재계산은 새 요청으로 시작한다.
 - 단일 executor에서 `register_jobs`로 신규 주문을 받아 재요청한다. `state.start_next()`로 현재 단계를 선택하고 `arrive(step_id)`, `handoff(event_id, mission_id, step_id)`로 D·E 결과를 주입할 수 있다. 이 Python 경계는 테스트·후속 어댑터용이다.
 - 현재 단계가 있으면 유효한 응답을 하나만 보류한다. 인계 후 요청 ID·활성 버전·비용표·남은 단계를 다시 검사해 승인한다. 인계 원장은 기본 `:memory:` 실행에서는 메모리에, `database_path`에 파일을 지정한 실행에서는 SQLite에 저장된다.
+- 공항 SIM 웹 서버는 C의 비용표에 기록된 방향별 도달 여부로 출발점부터 남은 단계와 마지막 HOME까지 검사한다. 복귀가 불가능한 후보는 거절하며 기존 목표와 인계는 유지한다. 같은 지점을 경유해 다른 곳에서 HOME으로 복귀하는 순서는 허용한다. 재시작 뒤 목표 선점과 재시도에도 같은 기준을 적용한다. A가 C의 순서나 추정 거리를 바꾸지 않는다. 비용표를 전달하지 않는 독립 MOCK은 이 검사를 수행하지 않는다.
 
 워크스페이스에서 `python3 -m pytest -q src/mission_manager/test/test_dds.py`로 DDS 경계 테스트를 실행한다. Nav2 주행과 실제 웹 이벤트 전송은 후속 연동 범위다.
 
