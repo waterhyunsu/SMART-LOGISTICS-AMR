@@ -1,5 +1,6 @@
 """Local tests. No ROS node or link to actual hardware."""
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from mission_manager.navigation_commands import NavigationError
@@ -56,20 +57,41 @@ class Transport:
         self.canceled = True
 
 
+def odometry(ns, x=0.):
+    vector = SimpleNamespace(x=0., y=0., z=0.)
+    pose = SimpleNamespace(position=SimpleNamespace(x=x, y=0., z=0.),
+                           orientation=SimpleNamespace(x=0., y=0., z=0., w=1.))
+    header = SimpleNamespace(frame_id='odom', stamp=SimpleNamespace(
+        sec=ns // 10**9, nanosec=ns % 10**9))
+    return SimpleNamespace(header=header, child_frame_id='base_footprint',
+                           pose=SimpleNamespace(pose=pose),
+                           twist=SimpleNamespace(twist=SimpleNamespace(linear=vector, angular=vector)))
+
+
 class Trial:
     def __init__(self, path):
         self.driver = FakeDriver()
         self.nav = Transport()
         self.now = 10.0
+        self.stamp_shift = 0
         self.data = Observation(
             stamp=self.now, revision='v', pose=TARGETS['HOME'], voltage=11.8,
             raw_near_hits=0, hw_ready=True, clearance=True, localized=True,
             navigation_ready=True, continuous_ready=True, brake_verified=True,
             comm_loss_verified=True, supervised=True, logistics_idle=True,
-            stopped=True, no_active_goal=True, no_pending_dispatch=True, clock_ok=True)
+            stopped=True, no_active_goal=True, no_pending_dispatch=True, clock_ok=True,
+            odom_gid=b'o' * 16)
         self.app = FieldNavigation(path, 'v', TARGETS, self.nav, self.driver,
-                                   clock=lambda: self.now, bench=True)
+                                   clock=lambda: self.now, clock_ns=self.ns, bench=True)
         self.tick()
+
+    def ns(self):
+        return round(self.now * 10**9) + self.stamp_shift
+
+    def quiet(self, count=105, **changes):
+        for _ in range(count):
+            self.tick(**changes)
+            self.app.odometry(odometry(self.ns()), self.data.odom_gid)
 
     def tick(self, **changes):
         self.now += .02
@@ -95,7 +117,7 @@ class Trial:
         assert self.driver.revoked[-1] == self.driver.goal
         assert self.app.get(dest)['state'] == 'NAVIGATING'
         self.data = replace(self.data, pose=TARGETS[dest])
-        self.tick()
+        self.quiet()
         assert self.app.get(dest)['state'] == 'ARRIVED'
         assert self.driver.goal is None
         self.tick()
@@ -144,7 +166,7 @@ def test_loss_after_acceptance_is_sticky(t, condition):
 @pytest.mark.parametrize('condition', [
     {'stopped': False}, {'no_active_goal': False}, {'no_pending_dispatch': False},
     {'raw_near_hits': 1}, {'revision': 'changed'}, {'goal_id': 'wrong'},
-    {'clock_ok': False}])
+    {'clock_ok': False}, {'odom_gid': b'x' * 16}])
 def test_last_moment_veto(t, condition):
     t.send()
     t.tick(**condition)
@@ -199,7 +221,7 @@ def test_cancel_then_rest(t):
     t.nav.state = 'canceled'
     t.tick(stopped=False)
     assert t.nav.canceled and t.app.get('S1')['state'] == 'CANCELING'
-    t.tick()
+    t.quiet()
     assert t.app.get('S1')['state'] == 'CANCELED'
 
 
@@ -306,5 +328,162 @@ def test_driver_handoff_failure_requires_review(t):
     t.nav.state = 'succeeded'
     t.driver.release = lambda _: False
     t.tick()
-    t.tick(pose=TARGETS['S1'])
+    t.quiet(pose=TARGETS['S1'])
+    assert t.app.get('S1')['state'] == 'REVIEW'
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "canceled", "aborted"])
+def test_one_idle_sample_cannot_end_goal(t, outcome):
+    t.start()
+    if outcome == "canceled":
+        t.app.cancel("S1")
+    t.nav.state = outcome
+    t.tick(stopped=False)
+    t.tick(pose=TARGETS["S1"])
+    assert t.driver.goal is not None
+    assert t.app.get("S1")["state"] in ("CANCELING", "NAVIGATING")
+    # A child controller may start after the parent's terminal report.
+    t.tick(no_pending_dispatch=False)
+    assert t.app.get("S1")["state"] == "REVIEW"
+    assert t.nav.sent == [TARGETS["S1"]]
+
+
+def test_conflicting_terminal_is_not_reinterpreted_as_an_arrival(t):
+    t.start()
+    t.nav.state = "aborted"
+    t.tick(stopped=False)
+    t.nav.state = "succeeded"
+    t.tick(pose=TARGETS["S1"])
+    assert t.app.get("S1")["state"] == "REVIEW"
+
+
+@pytest.mark.parametrize('fault', ['missing', 'replay', 'sender', 'goal_source', 'queued', 'travel'])
+def test_bad_post_stop_data_never_frees_return_leg(t, fault):
+    t.start()
+    t.nav.state = 'succeeded'
+    t.tick()
+    t.data = replace(t.data, pose=TARGETS['S1'])
+    old = odometry(t.ns())
+    for i in range(305):
+        if fault == 'goal_source' and i == 80:
+            t.nav.status_gid = b'x' * 16
+        t.tick(no_pending_dispatch=fault != 'queued' or i != 80)
+        if fault == 'missing':
+            continue
+        msg = odometry(t.ns(), x=.03 * (i % 2) if fault == 'travel' else 0.)
+        t.app.odometry(old if fault == 'replay' else msg,
+                       b'x' * 16 if fault == 'sender' and i == 80 else t.data.odom_gid)
+    assert t.app.get('S1')['state'] == 'REVIEW'
+    assert t.driver.goal is not None
+    with pytest.raises(NavigationError):
+        t.send('HOME')
+    assert len(t.nav.sent) == 1
+
+
+def test_stop_before_terminal_does_not_count(t):
+    t.start()
+    t.quiet(stopped=False)
+    t.nav.state = 'succeeded'
+    t.tick()
+    t.data = replace(t.data, pose=TARGETS['S1'])
+    t.quiet(count=90)
+    assert t.app.get('S1')['state'] == 'NAVIGATING'
+    t.quiet(count=15)
+    assert t.app.get('S1')['state'] == 'ARRIVED'
+
+
+@pytest.mark.parametrize("lag_ms", [180, 210])
+def test_field_rejects_old_odometry_even_with_fresh_summary(t, lag_ms):
+    t.start()
+    t.nav.state = 'succeeded'
+    t.tick()
+    for i in range(310):
+        t.tick(pose=TARGETS['S1'])
+        # First delayed stamp must already be newer than the terminal cutoff.
+        if i >= 11:
+            t.app.odometry(odometry(t.ns() - lag_ms * 1_000_000), t.data.odom_gid)
+    assert t.driver.goal is not None
+    assert t.app.get('S1')['state'] == 'REVIEW'
+
+
+def test_cannot_request_cancel_after_arrival_result(t):
+    t.start()
+    t.nav.state = 'succeeded'
+    t.tick()
+    assert not t.app.context()['can_cancel']
+    with pytest.raises(NavigationError) as error:
+        t.app.cancel('S1')
+    assert error.value.reason == 'cancel_unavailable'
+    t.quiet(pose=TARGETS['S1'])
+    assert t.app.get('S1')['state'] == 'ARRIVED'
+
+
+@pytest.mark.parametrize('delay', ['poll', 'release', 'clock'])
+def test_handoff_rechecks_evidence_after_blocking_calls(t, delay):
+    t.start()
+    t.nav.state = 'succeeded'
+    t.tick()
+    t.data = replace(t.data, pose=TARGETS['S1'])
+    for i in range(102):
+        if i == 50:
+            t.now += .005  # Keep the last interval strictly above 2 s despite rounding.
+        t.tick(stamp=t.now + .02 - min(i, 6) * .010)
+        t.app.odometry(odometry(t.ns()), t.data.odom_gid)
+    bound = t.driver.goal
+    assert bound and t.app.get('S1')['state'] == 'NAVIGATING'
+    release = t.driver.release
+
+    def check(goal_id):
+        if delay == 'release':
+            t.now += .130
+        elif delay == 'clock':
+            t.stamp_shift += 200_000_000
+        return release(goal_id)
+
+    def poll():
+        if delay == 'poll':
+            t.now += .130
+        return 'succeeded'
+
+    t.nav.poll, t.driver.release = poll, check
+    # 60 ms old observation before the call, 190 ms after. Odom is still fresh.
+    t.tick(stamp=t.now + .02 - .060)
+    if delay == 'poll':
+        assert t.driver.goal == bound
+    assert t.app.get('S1')['state'] == 'REVIEW'
+    with pytest.raises(NavigationError):
+        t.send('HOME')
+
+
+@pytest.mark.parametrize('missing', [b'', bytes(16), b'o' * 15, 'wrong type'])
+def test_no_grant_without_identifiable_odometry(t, missing):
+    t.tick(odom_gid=missing)
+    with pytest.raises(NavigationError):
+        t.send()
+    assert not t.nav.sent
+
+
+def test_new_odom_owner_while_awaiting_submission_invalidates_grant(t):
+    t.app.grant('S1', 'S1')
+    t.app.odometry(odometry(t.ns()), b'x' * 16)
+    with pytest.raises(NavigationError):
+        t.app.submit('S1', 'S1', 'v')
+    assert not t.nav.sent
+
+
+def test_halted_tick_retries_failed_stop_without_unlock(t):
+    t.start()
+    cancel = t.nav.cancel
+
+    def fail_once():
+        t.nav.cancel = cancel
+        raise RuntimeError('transport unavailable')
+
+    t.nav.cancel = fail_once
+    with pytest.raises(RuntimeError):
+        t.app.odometry(odometry(t.ns()), b'x' * 16)
+    assert t.driver.revoked and not t.nav.canceled
+    assert t.app.get('S1')['state'] == 'REVIEW'
+    t.tick()
+    assert t.nav.canceled and t.nav.sent == [TARGETS['S1']]
     assert t.app.get('S1')['state'] == 'REVIEW'

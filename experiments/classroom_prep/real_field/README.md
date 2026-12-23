@@ -28,9 +28,13 @@
 | `POST /v1/navigation/commands/{command_id}/cancel` | 해당 시도의 구동 권한 철회와 목표 취소 요청. 최종 정지 증거를 기다린다. |
 
 1. [FieldNavigation](navigation.py)에 전용 영속 DB, 지도·지점 버전, [FieldFiles(map_yaml, waypoints, pair, d_report)](destinations.py), [Nav2Transport](nav2_transport.py)와 독립 정지 감시가 있는 드라이버를 전달한다. `pair`는 [prepare_pair --files](../map/README.md)로 만든 새 폴더다. D의 결과, 원본 세 파일의 해시, 버전을 재대조한다. HOME과 S1 사이 직선거리 0.16m 초과 0.90m 이하, 방향은 ±π rad 이내인 단일 구간 시험용이다. 좌표 사전은 `bench=True`에서만 허용한다.
-2. 한 ROS 실행 루프가 최신 관측을 `owner.step(observation)`으로 계속 전달한다. 실제 사용 중인 지도 버전, 시각 상태(`clock_ok`), 물류 점유, 출발 위치, 현장 승인, 제동·단절 시험 근거, 통행 여유, 장치 상태는 HTTP로 설정할 수 없다. 관측의 가장 오래된 입력이 180ms 이상이면 유효하지 않다. 송신 직전에도 재확인한다.
+2. 한 ROS 실행 루프가 최신 관측을 `owner.step(observation)`으로 계속 전달한다. `Observation.odom_gid`에 유일한 오도메트리 발행자의 GID를 바이트로 담는다. 같은 실행 루프의 수신 콜백에서 새 표본마다 `owner.odometry(msg, bytes(info.publisher_gid))`를 한 번 호출한다. 현재 시각은 `use_sim_time=false`인 PC의 시스템 시각(ns)과 단조 시각(s)을 따로 사용한다. 실제 사용 중인 지도 버전, 시각 상태(`clock_ok`), 물류 점유, 출발 위치, 현장 승인, 제동·단절 시험 근거, 통행 여유, 장치 상태는 HTTP로 설정할 수 없다. 관측의 가장 오래된 입력이 180ms 이상이면 유효하지 않다. 송신 직전에도 재확인한다.
 3. 현장에서 한 구간만 `owner.grant(command_id, waypoint_id)`로 허용한다. 2초 내 접수와 송신 검사를 마쳐야 한다. 드라이버의 `bind(goal_id, status_gid)`는 목표 UUID와 Nav2 상태 발행자를 예약한다. 자체 모터 승인은 별개다. 취소 시 `revoke`는 HTTP 스레드에서도 즉시 잠글 수 있어야 한다. 실제 취소 송신은 ROS 루프에서 처리한다.
 4. S1 성공 후 새로운 정지 관측, 남은 목표·송신 부재, 위치 오차 8cm 이내와 방향 오차 0.10rad 이내를 확인하고 `release`가 성공해야 HOME 요청을 허용한다. HOME은 새 ID와 별도 승인이 필요하다. 이 수치는 시험 설계값이다. 유실이나 재시작으로 생긴 미확인 상태는 자동 재전송하지 않는다. 늦은 수락에 대한 취소 처리를 위해 계속 관측하고 종료 시 `owner.close()`를 호출한다.
+
+**종료 판정** — 최종 결과를 받은 즉시 구동 권한을 철회한다. 2초 안에 해당 목표의 새 양륜 정지, 하위 목표 종료, 송신 대기 없음이 모두 들어와야 한다. 그 뒤 [정지 관측](../../../ros2_ws/src/mission_manager/mission_manager/stop_window.py)을 새로 시작한다. 원본 시각과 수신 시각 모두 2초 이상, 최소 10개 표본을 요구하며 지연과 간격은 180ms 미만이다. 총 확인 기한은 결과 수신 후 6초다. 확인 중 추가 주행 권한이 생기지 않는다. 하위 목표나 예약 송신이 다시 나타나거나, 발행자·결과가 변경되거나, 기한이 지나면 검토 잠금을 유지한다. 확인 중 새 취소 요청은 거절한다.
+
+`driver.release`는 같은 목표 UUID와 Nav2 상태 발행자에 대해 0 쓰기 응답 이후의 양륜 정지 근거를 별도로 확인해야 한다. A는 D의 명시적인 미전송·하위 종료 확인도 요구한다. 오도메트리나 속도 토픽의 침묵만으로 이를 추론하지 않는다. 상태 조회와 드라이버 응답 중 만료된 근거는 사용할 수 없다. 정지 요청 호출에서 예외가 나면 검토 잠금 상태로 다음 실행 주기에 정지 처리를 재시도한다. Nav2 전송 계층이 이미 수락 또는 취소 결과 유실을 보고한 경우에는 같은 목표를 다시 보내지 않는다. 정지 기준은 격리 시험용이며 실기 보정이 남았다.
 
 DB는 모드와 지도·지점 버전별로 분리한다. 식별값이 없거나 다른 기존 장부를 재사용하지 않는다. S1 도착 확정 후 재시작하면 다음 목적지는 HOME으로 유지하되 새 위치·정지 관측과 승인을 요구한다. 진행 중 재시작은 검토 잠금을 유지한다. DB 삭제로 해제하지 않는다.
 
@@ -42,13 +46,13 @@ DB는 모드와 지도·지점 버전별로 분리한다. 식별값이 없거나
 
 ## 검사
 
-저장소 루트에서 FastAPI, Uvicorn, pytest와 ROS 2 Jazzy, nav2_msgs, nav2_bt_navigator가 설치된 환경으로 실행한다.
+저장소 루트에서 C++17(g++), FastAPI, Uvicorn, pytest와 ROS 2 Jazzy, nav2_msgs, nav2_bt_navigator가 설치된 환경으로 실행한다.
 
 ```bash
 source /opt/ros/jazzy/setup.bash
 export PYTHONPATH="$PWD/ros2_ws/src/mission_manager:$PYTHONPATH"
 python3 -m pytest -q experiments/classroom_prep/real_field
-timeout 32s python3 -m experiments.classroom_prep.real_field.bench_navigator
+timeout 48s python3 -m experiments.classroom_prep.real_field.bench_navigator
 ```
 
-마지막 검사는 별도 로컬 도메인과 이름공간에서 실제 Jazzy `bt_navigator`와 목표 수신만 확인하는 모의 플래너를 사용한다. 좌표, 위치와 정지 관측은 합성한다. 속도 제어기나 실차에 연결하지 않는다. BENCH의 ARRIVED는 실차 도착 근거로 사용할 수 없다. 현장에서는 [실차 인수 기록](../../FIELD_HANDOFF.md)을 따른다.
+마지막 검사는 별도 로컬 도메인과 이름공간에서 Jazzy `bt_navigator`에 HTTP로 접수한 S1과 별도 HOME 목표를 보낸다. 모의 플래너와 `FollowPath` 수신기가 경로를 접수한다. 별도 장부에서는 S1 도중 같은 취소를 두 번 보내고 하위 취소와 정지 확인 이후의 `CANCELED`를 검사한다. 종료 때마다 같은 UUID·GID를 [C++ 메모리 시험](../../command_watchdog/continuous/README.md)에 전달해 0 쓰기 응답과 이후의 양륜 표본을 대조한다. 메모리 시험은 독립 합성 시계에서 한 번씩 재생한다. 좌표, 오도메트리와 장치 입력은 모두 합성한다. 속도 제어기나 실차에 연결하지 않는다. BENCH의 ARRIVED는 실차 도착 근거로 사용할 수 없다. 현장에서는 [실차 인수 기록](../../FIELD_HANDOFF.md)을 따른다.

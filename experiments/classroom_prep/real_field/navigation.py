@@ -12,6 +12,11 @@ from typing import Protocol
 from mission_manager.navigation_commands import (
     Conditions, NavigationCommands, NavigationError, validate_command, validate_command_id,
 )
+from mission_manager.stop_window import StopWindow
+
+
+def _valid_gid(gid):
+    return isinstance(gid, bytes) and len(gid) in (16, 24) and any(gid)
 
 
 def _valid_pose(pose):
@@ -44,9 +49,10 @@ class Observation:
     clock_ok: bool = False
     # Driver ownership from binding through the fresh post-stop report.
     goal_id: str | None = None
+    odom_gid: bytes = b''
 
     def valid(self, now, revision):
-        return (self.revision == revision and _valid_pose(self.pose)
+        return (_valid_gid(self.odom_gid) and self.revision == revision and _valid_pose(self.pose)
                 and type(self.stamp) in (float, int) and 0 <= now - self.stamp < .180
                 and type(self.voltage) in (float, int) and 11.20 <= self.voltage <= 13.
                 and type(self.raw_near_hits) is int and self.raw_near_hits == 0
@@ -64,14 +70,16 @@ class Driver(Protocol):
     """One local owner. Binding a stopped session never enables the motors."""
     def bind(self, goal_id: str, status_gid: bytes) -> bool: ...
     def revoke(self, goal_id: str) -> None: ...
-    def release(self, goal_id: str) -> bool: ...
+    def release(self, goal_id: str) -> bool:
+        """True only with independent, current zero-write and wheel proof."""
+        ...
 
 
 class FieldNavigation:
     """Thread-safe API around A's durable ledger, polled from one ROS executor."""
 
     def __init__(self, path, revision, targets, transport, driver: Driver, *,
-                 clock=time.monotonic, bench=False):
+                 clock=time.monotonic, clock_ns=time.time_ns, bench=False):
         if not isinstance(revision, str) or not revision.strip():
             raise ValueError('map and targets revision required')
         if type(bench) is not bool:
@@ -92,9 +100,11 @@ class FieldNavigation:
         self._next = 'S1'
         self._obs = self._permit = self._ticket = None
         self._sent = self._accepted = self._cancel = self._halted = False
-        self._revoked = False
+        self._revoked = self._stop_pending = False
         self._endpoint = False
-        self._finished = None
+        self._clock_ns = clock_ns
+        self._finished = self._terminal = self._window = None
+        self._odom_gid = self._status_gid = None
         self._ledger = NavigationCommands(path, sample=self._conditions,
                                           dispatch=self._queue, request_cancel=self._interrupt,
                                           clock=clock, ledger_identity=f'{self._mode}/{revision}')
@@ -150,7 +160,8 @@ class FieldNavigation:
                           hardware=valid, navigation=valid, approved=allowed,
                           stopped=valid and obs.stopped is True,
                           logistics_busy=not valid or obs.logistics_idle is not True,
-                          cancel_available=self._ticket is not None and not self._cancel)
+                          cancel_available=(self._ticket is not None and not self._cancel
+                                            and self._terminal is None))
 
     def grant(self, command_id, waypoint_id):
         """Local operator only. A distinct one-use grant is required per leg."""
@@ -202,6 +213,9 @@ class FieldNavigation:
     def _stop(self):
         ticket = self._ticket
         if ticket is not None:
+            # An exception may escape a driver or transport before latching
+            # cancellation. Retry the stop only, never the goal, on a held tick.
+            self._stop_pending = True
             try:
                 if not self._revoked:
                     self._driver.revoke(ticket.goal_uuid)
@@ -209,6 +223,7 @@ class FieldNavigation:
             finally:
                 if self._sent:
                     self._transport.cancel()
+            self._stop_pending = False
 
     def _hold(self):
         self._halted = True
@@ -225,7 +240,7 @@ class FieldNavigation:
         # Hold the ledger reservation across the last check and asynchronous send.
         def send():
             owner = self._transport.status_gid
-            if not isinstance(owner, bytes) or len(owner) not in (16, 24) or not any(owner):
+            if not _valid_gid(owner):
                 # Lost navigator identity. Fall through to a durable hold without
                 # killing the owner loop needed for late result processing.
                 return None
@@ -236,6 +251,7 @@ class FieldNavigation:
             def admit():
                 if self._sent or self._cancel or not self._conditions().ready(self._clock()):
                     return False
+                self._odom_gid, self._status_gid = self._obs.odom_gid, owner
                 self._sent = True
                 return True
 
@@ -247,27 +263,65 @@ class FieldNavigation:
             self._hold()
         self._permit = None
 
+    def odometry(self, msg, publisher_gid):
+        """Feed each /odom receipt once from the same local executor as step()."""
+        with self._lock:
+            if self._halted or not (self._permit or self._ticket):
+                return
+            expected = self._odom_gid if self._sent else self._obs.odom_gid
+            if not _valid_gid(publisher_gid) or publisher_gid != expected:
+                if not self._ticket:
+                    self._permit = None
+                    return
+                self._hold()
+                return
+            if self._window is not None:
+                self._window.add(msg, self._clock_ns(), self._clock())
+
     def _finish(self, state):
         ticket = self._ticket
         if self._finished is None:
             if not self._revoked:
                 self._driver.revoke(ticket.goal_uuid)
                 self._revoked = True
-            self._finished = self._clock()
+            self._finished, self._terminal = self._clock(), state
             return
         obs = self._obs
-        if self._clock() - self._finished >= 2.:
+        # Keep the existing 2 s deadline to see an idle handoff. Allow up to
+        # 6 s total for sustained evidence, never extending the motion budget.
+        now = self._clock()
+        if now - self._finished >= (2. if self._window is None else 6.):
             self._hold()
             return
         if obs.stamp <= self._finished or not obs.idle():
+            if self._window is not None:
+                # A late child or queued command invalidates the handoff.
+                self._hold()
             return
         if state == 'succeeded':
             if self._cancel or not self._at(ticket.waypoint_id):
                 self._hold()
                 return
+        if self._window is None:
+            # StopWindow's default permits 250 ms in MOCK. Field samples must
+            # be strictly younger than 180 ms, including at the point of use.
+            self._window = StopWindow(max_gap_ns=180_000_000 - 1)
+            self._window.begin(ticket.goal_uuid, self._clock_ns(), now)
+            return
+        if not self._window.confirmed(ticket.goal_uuid, self._clock_ns(), now):
+            return
         # Retire the already revoked binding only after fresh idle proof. A
         # failed handoff cannot free the durable slot for the return leg.
         if self._driver.release(ticket.goal_uuid) is not True:
+            self._hold()
+            return
+        # A driver check can outlive the last observation or cross a clock
+        # discontinuity. Do not retire the mission reservation on old data.
+        self._endpoint = self._transport.available()
+        now = self._clock()
+        if (not self._fresh() or self._transport.status_gid != self._status_gid
+                or self._transport.goal_id != ticket.goal_uuid or now - self._finished >= 6.
+                or not self._window.confirmed(ticket.goal_uuid, self._clock_ns(), now)):
             self._hold()
             return
         if not self._ledger.report(ticket, 2, state.upper(), nav2_error_code=0,
@@ -276,20 +330,24 @@ class FieldNavigation:
             return
         arrived = self._ledger.get(ticket.command_id)['state'] == 'ARRIVED'
         self._next = 'HOME' if arrived and ticket.waypoint_id == 'S1' else None
-        self._ticket = self._finished = None
+        self._ticket = self._finished = self._window = self._terminal = None
+        self._odom_gid = self._status_gid = None
         self._sent = self._accepted = self._cancel = self._revoked = False
 
     def step(self, observation):
         """One serialized ROS owner tick. Keep polling even on loss for late cancellation."""
         with self._lock:
             if self._halted:
+                if self._stop_pending:
+                    self._stop()
                 self._transport.poll()
                 return
             try:
                 now = self._clock()
                 previous = self._obs
                 gap = previous and (not previous.valid(now, self._revision) or
-                                    observation.stamp < previous.stamp)
+                                    observation.stamp < previous.stamp or
+                                    observation.odom_gid != previous.odom_gid)
                 self._obs = observation
                 self._endpoint = self._transport.available()
                 if (gap or not self._fresh() or
@@ -313,7 +371,11 @@ class FieldNavigation:
                 if self._cancel:
                     self._stop()
                 state = self._transport.poll()
-                if (state == 'lost' or self._transport.goal_id != ticket.goal_uuid
+                if (state == 'lost' or not self._fresh()
+                        or self._transport.goal_id != ticket.goal_uuid
+                        or self._transport.status_gid != self._status_gid
+                        or observation.odom_gid != self._odom_gid
+                        or (self._terminal is not None and state != self._terminal)
                         or observation.goal_id != ticket.goal_uuid):
                     self._hold()
                     return
