@@ -52,6 +52,7 @@ class Conditions:
     stopped: bool = False
     logistics_busy: bool | None = False
     cancel_available: bool = True
+    result_timeout: bool = False
 
     def current_pose(self, now):
         if (not _finite(self.stamp) or not 0 <= now - self.stamp < 1
@@ -121,6 +122,9 @@ class NavigationCommands:
         self._lock = Lock()
         self._forwarded = None
         self._pending_review = None
+        self._review_reason = 'review_required'
+        self._reopened = None
+        self._no_load = None
         # A durable claim blocks other work. Only this live session may also
         # advance it. A restart or a single bad observation revokes that grant.
         self._logistics_revision = None
@@ -178,6 +182,9 @@ class NavigationCommands:
                     WHERE slot=1 AND state IN
                     ('ACCEPTED','NAVIGATING','WAITING_OBSTACLE','CANCELING')
                 """)
+                pending = self._slot()
+                if pending:
+                    self._reopened = pending['command_id']
         except Exception:
             self.close()
             raise
@@ -189,6 +196,21 @@ class NavigationCommands:
                     self._db.close()
             finally:
                 self._file.close()
+
+    def bind_no_load(self, check):
+        """Optional combined MOCK gate. The callback must never reenter this ledger."""
+        with self._lock:
+            if self._no_load is not None or not callable(check):
+                raise ValueError('invalid no-load guard')
+            self._no_load = check
+
+    def _permitted(self, target):
+        if self._no_load is None:
+            return True
+        try:
+            return self._no_load(target) is True
+        except Exception:
+            return False
 
     def last_arrival(self):
         """Return only an independently completed last leg, never a live pose."""
@@ -256,7 +278,7 @@ class NavigationCommands:
         """Offline MOCK reconciliation only. Never clear a live session's reservation."""
         return bool(token and token == self._interrupted and self.release_logistics(token))
 
-    def _change(self, row, state, *, seq=None, accepted=False):
+    def _change(self, row, state, *, seq=None, accepted=False, cause='review_required'):
         slot = None if state in ('ARRIVED', 'CLOSED_UNCONFIRMED') else 1
         # One slot, under the ledger lock. Keep the ID if UPDATE or COMMIT
         # fails, even when the next sample looks healthy. Restart also holds it.
@@ -270,6 +292,8 @@ class NavigationCommands:
             """, (state, int(state != row['state']), str(seq) if seq is not None else None,
                   accepted, state == 'CANCELING', slot, row['command_id']))
         self._pending_review = None
+        if state == 'REVIEW':
+            self._review_reason = cause
         return self._find(row['command_id'])
 
     def _observe(self):
@@ -303,9 +327,11 @@ class NavigationCommands:
             inputs = replace(inputs, logistics_busy=True)
         if row and row['state'] not in (*_NEED_APPROVAL, 'REVIEW'):
             if (not inputs.ready(now, moving=True) or inputs.logistics_busy
+                    or (row['state'] == 'ACCEPTED' and not self._permitted(row['waypoint_id']))
                     or row['map_revision'] != inputs.map_revision
                     or row['waypoint_id'] not in inputs.waypoints):
-                row = self._change(row, 'REVIEW')
+                cause = 'result_timeout' if inputs.result_timeout else 'readiness_lost'
+                row = self._change(row, 'REVIEW', cause=cause)
         return inputs, row, now
 
     @staticmethod
@@ -325,8 +351,15 @@ class NavigationCommands:
             inputs, slot, now = self._observe()
             reason = self._blocked(inputs, slot, now)
             active = slot if slot and slot['state'] not in _NEED_APPROVAL else None
+            if reason is None and not self._permitted(None):
+                reason = 'not_ready'
+            restart = ((slot is not None and self._reopened == slot['command_id'])
+                       or (self._interrupted is not None and self._logistics() is not None))
+            recovery = self._review_reason if reason == 'review' else None
             return dict(mode='MOCK', map_revision=inputs.map_revision,
-                        waypoints=list(inputs.waypoints), current_pose=inputs.current_pose(now),
+                        waypoints=list(inputs.waypoints),
+                        current_pose=None if restart else inputs.current_pose(now),
+                        recovery_reason='restart' if restart else recovery,
                         ready=reason is None, blocked_reason=reason,
                         active_command_id=active['command_id'] if active else None,
                         can_cancel=bool(active and active['state'] in _CANCELABLE
@@ -366,7 +399,7 @@ class NavigationCommands:
                 reason = 'unknown_stop_or_map'
             else:
                 reason = self._blocked(inputs, slot, now)
-                if reason == 'review':
+                if reason == 'review' or (reason is None and not self._permitted(waypoint_id)):
                     reason = 'not_ready'
             with self._db:
                 self._db.execute("""
@@ -452,13 +485,13 @@ class NavigationCommands:
                 self._change(row, 'REVIEW')
                 raise
 
-    def require_review(self, ticket):
+    def require_review(self, ticket, *, cause='review_required'):
         """Hold only this in-flight command when its transport proof is lost."""
         with self._lock:
             row = self._slot()
             if (row and row['state'] in (*_CANCELABLE, 'CANCELING')
                     and ticket == _goal(row)):
-                self._change(row, 'REVIEW')
+                self._change(row, 'REVIEW', cause=cause)
                 return True
             return False
 
