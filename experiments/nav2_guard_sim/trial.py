@@ -10,7 +10,7 @@ from time import monotonic
 from uuid import uuid4
 
 from .isolation import require_isolation
-from .session import Session, World, ZERO, within_limits
+from .session import Session, World, ZERO, milliseconds, within_limits
 
 WORLD = Path(__file__).with_name('world.launch.py')
 GOAL = (1.15, .42)
@@ -85,6 +85,39 @@ class Paths:
                 and all(self.states.get(goal) == expected for goal in required))
 
 
+def guarded_spin(session, spin, now, zero):
+    """Bound the requested wait and recheck after synchronous callbacks."""
+    if not session.started or session.reason:
+        spin(.01)
+        return
+    wall, sim = monotonic(), now()
+    if not session.check(wall, sim, phase='before_spin'):
+        zero()
+        return
+    spin(session.wait_budget(wall, sim))
+    end = monotonic()
+    session.timing['spin_ms'] = milliseconds(end - wall)
+    if not session.reason and not session.check(end, now(), phase='post_spin'):
+        zero()
+
+
+def command_clock(node, origin, session, now, zero):
+    """Keep full identity checks even after a timeout or simulated loss."""
+    active = session.started and not session.reason
+    if active and not session.check(monotonic(), now(), phase='before_graph'):
+        zero()
+    start = monotonic()
+    current = endpoints(node)
+    wall, sim = monotonic(), now()
+    if active:
+        session.timing['graph_ms'] = milliseconds(wall - start)
+    if origin != current:
+        raise RuntimeError('velocity graph changed')
+    if active and not session.reason and not session.check(wall, sim, phase='after_graph'):
+        zero()
+    return wall, sim
+
+
 def verify(node, process, interrupt):
     import rclpy
     from action_msgs.msg import GoalStatus, GoalStatusArray
@@ -111,6 +144,12 @@ def verify(node, process, interrupt):
 
     def now():
         return node.get_clock().now().nanoseconds * 1e-9
+
+    def spin(timeout):
+        rclpy.spin_once(node, timeout_sec=timeout)
+
+    def zero():
+        output.publish(Twist())
 
     def check_source(topic):
         if origin:
@@ -139,9 +178,7 @@ def verify(node, process, interrupt):
     def command(msg):
         if not handle:
             return
-        if origin != endpoints(node):
-            raise RuntimeError('velocity graph changed')
-        wall, sim = monotonic(), now()
+        wall, sim = command_clock(node, origin, session, now, zero)
         if (interrupt and writes and wall - writes[0][0] >= 1.5
                 and sim - writes[0][1] >= 1.15):
             if not lost:
@@ -157,7 +194,7 @@ def verify(node, process, interrupt):
             return
         if session.reason == 'stamp':
             output.publish(Twist())
-            raise RuntimeError(f'command timestamp rejected: {stamp=}, {sim=}, last={session.last_command}')
+            raise RuntimeError('command timestamp rejected')
         if pair != ZERO:
             writes.append((wall, sim, *pair))
             output.publish(msg.twist)
@@ -187,9 +224,7 @@ def verify(node, process, interrupt):
             if process.poll() is not None or monotonic() >= deadline:
                 raise RuntimeError(f'{label} timeout, stop={session.reason}, '
                                    f'streams={list(session.samples)}, writes={len(writes)}')
-            rclpy.spin_once(node, timeout_sec=.01)
-            if session.started and not session.reason and not session.check(monotonic(), now()):
-                output.publish(Twist())
+            guarded_spin(session, spin, now, zero)
 
     def settled(since):
         wall, sim = monotonic(), now()
@@ -268,7 +303,7 @@ def verify(node, process, interrupt):
             raise RuntimeError('missing continuous curved motion or graph changed')
         report = dict(
             stamped_sources=[owner for owner, _ in origin['/cmd_vel_nav']],
-            dropped_duplicates=session.duplicates,
+            dropped_duplicates=session.duplicates, timing=session.timing,
             follow_path_states=sorted(paths.states.values()),
             mode='SIM', status=int(status), stop=session.reason, writes=len(writes),
             sim_motion_s=round(writes[-1][1]-writes[0][1], 3),
@@ -285,6 +320,11 @@ def verify(node, process, interrupt):
             raise RuntimeError('Nav2 shutdown failed')
         states(State.PRIMARY_STATE_FINALIZED)
         return report
+    except Exception as exc:
+        # Attach only relative timing and counts. Do not print while driving.
+        exc.add_note(json.dumps(dict(mode='SIM', stop=session.reason, writes=len(writes),
+                                     timing=session.timing), allow_nan=False))
+        raise
     finally:
         output.publish(Twist())
         if handle and handle.accepted and (result is None or not result.done()):

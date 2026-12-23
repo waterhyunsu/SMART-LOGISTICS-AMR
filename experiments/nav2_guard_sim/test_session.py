@@ -1,7 +1,9 @@
+import json
 from math import inf, nan
 
 import pytest
 
+from . import trial
 from .session import Session, ZERO
 
 
@@ -84,6 +86,7 @@ def test_duplicate_smoother_tick_cannot_forward_change_or_refresh_lease():
     inputs(s, 1.21)
     assert s.command(1.21, 1.21, 1.21, (.1, .1)) == ZERO
     assert s.reason == 'command'
+    assert s.timing['duplicates_since_valid'] == 1
 
 
 def test_zero_still_stops_on_repeated_header():
@@ -126,3 +129,84 @@ def test_clock_advancement_without_new_data_and_discontinuity():
     s = prepared()
     s.sample('odom', 1.3, 1.3, stopped=True)
     assert s.reason == 'odom'
+
+
+def test_spin_caps_wait_and_never_revives_expired_command(monkeypatch):
+    s = prepared()
+    assert s.command(1., 1.069, 1., (.1, .2)) != ZERO
+    inputs(s, 1.1)
+    wall = iter((1.128535, 1.131098))
+    monkeypatch.setattr(trial, 'monotonic', lambda: next(wall))
+    waits, zeros = [], []
+    trial.guarded_spin(s, waits.append, lambda: 1.11, lambda: zeros.append(True))
+    assert waits == [pytest.approx(.002465)]
+    assert zeros and s.reason == 'command'
+    assert s.timing['phase'] == 'post_spin'
+    assert s.timing['expired_wall'] and not s.timing['expired_sim']
+    assert s.timing['wall_over_ms'] == .098
+    assert s.timing['effective_wall_budget_ms'] == 131.
+    first = dict(s.timing)
+    assert s.command(1.14, 1.15, 1.15, (.1, .2)) == ZERO
+    assert s.timing == first
+
+
+def test_expired_before_spin_stops_without_waiting(monkeypatch):
+    s = prepared()
+    monkeypatch.setattr(trial, 'monotonic', lambda: 1.18515)
+    zeros = []
+    trial.guarded_spin(s, lambda timeout: pytest.fail('already overdue'), lambda: 1.033,
+                       lambda: zeros.append(True))
+    assert zeros and s.reason == 'odom'
+    assert s.timing['phase'] == 'before_spin'
+    assert s.timing['sample_wall_ms'] == 185.15 and s.timing['sample_sim_ms'] == 33.
+
+
+def test_late_graph_does_not_grant_a_new_lease(monkeypatch):
+    s = prepared()
+    assert s.command(1., 1.069, 1., (.1, .2)) != ZERO
+    inputs(s, 1.1)
+    wall = iter((1.128535, 1.128535, 1.172974))
+    monkeypatch.setattr(trial, 'monotonic', lambda: next(wall))
+    monkeypatch.setattr(trial, 'endpoints', lambda node: 'same')
+    zeros = []
+    trial.command_clock(None, 'same', s, lambda: 1.11, lambda: zeros.append(True))
+    assert zeros and s.reason == 'command'
+    assert s.timing['phase'] == 'after_graph'
+    assert s.timing['graph_ms'] == 44.439
+    assert s.timing['wall_over_ms'] == 41.974
+    assert s.command(1.173, 1.11, 1.039, (.1, .2)) == ZERO
+
+
+def test_pre_graph_expiry_still_runs_identity_check(monkeypatch):
+    s = prepared()
+    events = []
+    monkeypatch.setattr(trial, 'monotonic', lambda: 1.18515)
+    monkeypatch.setattr(trial, 'endpoints', lambda node: events.append('graph'))
+    with pytest.raises(RuntimeError, match='graph changed'):
+        trial.command_clock(None, 'old', s, lambda: 1.033, lambda: events.append('zero'))
+    assert events == ['zero', 'graph']
+    assert s.reason == 'odom' and s.timing['phase'] == 'before_graph'
+
+
+def test_sim_clock_may_expire_first():
+    s = prepared()
+    assert s.command(1., 1., 1., (.1, .2)) != ZERO
+    inputs(s, 1.1)
+    assert s.wait_budget(1.16, 1.199) == pytest.approx(.001)
+    assert not s.check(1.16, 1.201)
+    assert s.reason == 'command'
+    assert s.timing['expired_sim'] and not s.timing['expired_wall']
+
+
+def test_sensor_clock_limits_wait_and_duplicate_is_not_timeout():
+    s = prepared()
+    assert s.wait_budget(1., 1.179) == pytest.approx(.001)
+    assert s.wait_budget(1.179, 1.) == pytest.approx(.001)
+    assert s.wait_budget(1., 1.) == .01
+    s.sample('odom', 1.03, 1.)
+    assert s.reason == 'odom' and s.timing['phase'] == 'sample'
+    assert s.timing['stamp_gap_ms'] == 0. and s.timing['wall_gap_ms'] == 30.
+    s = prepared()
+    s.sample('odom', 1.03, nan)
+    assert s.reason == 'odom'
+    json.dumps(s.timing, allow_nan=False)
