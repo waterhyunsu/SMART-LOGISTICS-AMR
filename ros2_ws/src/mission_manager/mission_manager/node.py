@@ -74,7 +74,8 @@ class MissionManager(Node):
         self._beams = (None, None)
         self._sample_time = None
         self._sample_step = None
-        self._arrival_time = None
+        self._handoff_cutoff = None
+        self._resumed_wait = False
         self._pending_slot_alarm = False
         topic = self.declare_parameter(
             "bag_slot_topic", "", ParameterDescriptor(read_only=True)).value
@@ -290,12 +291,15 @@ class MissionManager(Node):
             self._sample_time = None
             return
         expected = tuple(job is not None for job in self.state.slot_jobs)
-        if (self.state.waiting and self._arrival_time is not None
-                and now - age < self._arrival_time):
+        if (self.state.waiting and self._handoff_cutoff is not None
+                and now - age < self._handoff_cutoff):
             # A late reading cannot verify pickup or restore the expected load.
             # A carried bag already missing before arrival is still a travel loss.
             self._sample_time = None
-            if any(want and seen is False for want, seen in zip(expected, (first, second))):
+            # A restored handoff was already at the destination before the
+            # restart. Recovery time is not evidence of its travel interval.
+            if not self._resumed_wait and any(
+                    want and seen is False for want, seen in zip(expected, (first, second))):
                 self._latch_slot_alarm()
             return
         self._beams = (first, second)
@@ -418,9 +422,11 @@ class MissionManager(Node):
         if not isinstance(observation, NavigationObservation):
             raise ValueError('expected a NavigationObservation')
         if observation in (NavigationObservation.ARRIVED, NavigationObservation.NOT_ARRIVED):
+            was_waiting = self.state.waiting
             self.state.reconcile(check.step_id, arrived=observation is NavigationObservation.ARRIVED)
             if self.state.waiting:
-                self._arrival_time = monotonic()
+                self._handoff_cutoff = monotonic()
+                self._resumed_wait = was_waiting
         self._recovery_check = None
         if observation is NavigationObservation.NO_ACTIVE_GOAL:
             self._retry_check = check
@@ -443,7 +449,8 @@ class MissionManager(Node):
     def arrive(self, step_id):
         arrived = self.state.arrive(step_id)
         if arrived:
-            self._arrival_time = monotonic()
+            self._handoff_cutoff = monotonic()
+            self._resumed_wait = False
         return arrived
 
     def handoff(self, event_id, mission_id, step_id):
