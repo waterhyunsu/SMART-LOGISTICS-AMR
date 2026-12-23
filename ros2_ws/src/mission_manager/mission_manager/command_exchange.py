@@ -36,13 +36,13 @@ class CommandExchange:
             self.hold()
             raise
 
-    def hold(self):
+    def hold(self, *, cause='review_required'):
         """Called on timeout, missing transport evidence or conflicting reports."""
         # Never consume a delayed receipt after a failed SQLite write. Retrying
         # the hold is safe because the ledger matches the entire ticket.
         self.closed = True
         self.pending_success = None
-        self.commands.require_review(self.ticket)
+        self.commands.require_review(self.ticket, cause=cause)
 
     def receipt(self, reply):
         if self.closed or self.received:

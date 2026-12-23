@@ -68,7 +68,7 @@ class WebMission:
             if stored.get(load.step_id) != load or stored.get(unload.step_id) != unload:
                 raise InputConflict('job_id already registered with different waypoints')
         else:
-            if state.recovery_required:
+            if state.recovery_required or self._ownership_review():
                 raise RecoveryPending('external step reconciliation required')
             if state.work_completed:
                 raise InputConflict('mission is returning home or complete')
@@ -253,6 +253,11 @@ class WebMission:
         state = manager.state
         goal = manager.current_goal()
         review = self._ownership_review()
+        recovery_reason = None
+        if state.recovery_required:
+            recovery_reason = 'restart' if self._awaiting_restart_run else 'review_required'
+        elif review:
+            recovery_reason = 'readiness_lost'
         slots = manager.slot_status() if state.slot_jobs is not None else None
         if review and slots is not None:
             slots = dict(slots, handoff_ready=False, dispatch_ready=False)
@@ -268,6 +273,7 @@ class WebMission:
             'mission_status': 'recovery_required' if review else manager.mission_status,
             'plan_status': manager.plan_status, 'cost_revision': self.revision,
             'active_version': state.active_version, 'recovery_required': review or state.recovery_required,
+            'recovery_reason': recovery_reason,
             'run_authorized': self.authorized and manager.mission_status not in ('completed', 'recovery_required'),
             'ready': not review and self.ready(), 'current_goal': asdict(goal) if goal else None,
             'waiting_confirmation': state.waiting and not state.recovery_required and not review,

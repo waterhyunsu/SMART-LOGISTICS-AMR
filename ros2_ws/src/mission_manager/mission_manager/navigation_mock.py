@@ -24,7 +24,8 @@ class _Classroom:
         self.failed = False
         self.scenario = scenario
         self.interval = interval
-        self.pose = _POSES['HOME']
+        self.poses = dict(_POSES)
+        self.pose = self.poses['HOME']
         self.stopped = True
         self.task = None
         self.cancel = None
@@ -78,7 +79,7 @@ class _Classroom:
             if not self.commands.report(ticket, seq, event, nav2_error_code=0):
                 return
             if event == 'SUCCEEDED':
-                self.pose = _POSES[ticket.waypoint_id]
+                self.pose = self.poses[ticket.waypoint_id]
                 self.stopped = True
 
     async def shutdown(self, app):
@@ -99,7 +100,7 @@ def create_app(database, scenario='arrive', *, interval=1.0, configure=None):
     try:
         app = make_app(classroom.commands)
         if configure is not None:
-            configure(app, classroom.commands)
+            configure(app, classroom.commands, classroom, classroom.poses)
     except Exception:
         classroom.commands.close()
         raise
