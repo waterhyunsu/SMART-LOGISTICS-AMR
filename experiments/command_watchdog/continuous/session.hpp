@@ -61,6 +61,7 @@ enum class Reason { none, clock, watchdog, ack, identity, sensor, obstacle, inte
                     approval, command, timeout, distance, turn, stop, stall };
 
 class Session {
+  friend class DriverCycle;
   static constexpr int64_t ms = 1000000;
   static constexpr int64_t period = 100*ms;
   // Trial budgets per leg. Reserve one watchdog period before each return.
@@ -88,13 +89,13 @@ class Session {
   static bool fresh(int64_t now, int64_t then, int64_t age) {
     return then > 0 && then <= now && now - then < age;
   }
-  static bool clocks(Time t, Time base) {
-    return t.mono > base.mono && t.wall > base.wall &&
+  static bool consistent(Time t, Time base) {
+    return t.mono >= base.mono && t.wall >= base.wall &&
            std::abs((t.wall-base.wall)-(t.mono-base.mono)) <= 30*ms;
   }
   bool identity(const Input & in) const {
     const auto & actual = in.sources;
-    return in.active && in.publishers == 1 && in.unique_sensors &&
+    return in.publishers == 1 && in.unique_sensors &&
       actual.goal != Goal{} && actual.goal == expected_.goal &&
       valid(actual.sender) && actual.sender == expected_.sender &&
       valid(actual.laser) && actual.laser == expected_.laser &&
@@ -124,7 +125,7 @@ class Session {
           motion_ticks_[i] = s.ticks[i];
         }
       }
-    } else {
+    } else if (state_ != State::ended) {
       if (s.velocity[0] || s.velocity[1] || path_ > .002 || turn_ > .01) return false;
       // The first baseline has no confirmed prior zero and cannot count.
       if (sequence_ && !stop_.wheels(s.read_at, t.mono, true, s.ticks)) return false;
@@ -177,24 +178,47 @@ public:
   // Recheck the original command and sensor deadlines at write completion.
   // A late ACK cannot renew a command selected just before expiration.
   bool output_current(Time t) const {
-    return state_ == State::driving && t.mono >= previous_.mono && t.wall >= previous_.wall &&
+    return state_ == State::driving && observations_current(t) &&
         t.wall-last_stamp_ < 200*ms &&
         t.mono-received_.mono < 200*ms-(received_.wall-last_stamp_) &&
-        fresh(t.mono, last_.read_at, 180*ms) && wheel_.current(t.mono, t.wall) &&
-        scan_.current(t.mono, t.wall) &&
         t.mono-std::min(motion_at_[0], motion_at_[1]) < 500*ms;
   }
 
   // Single owner. The caller must poll independently of any command callbacks.
   // Do not queue outputs. A nonzero decision is valid only for this poll.
   Command step(Time t, const Input & in) {
-    if (state_ == State::ended) return {};
+    return state_ == State::ended ? Command{} : advance(t, in, false);
+  }
+
+private:
+  bool observations_current(Time t) const {
+    return consistent(t, previous_) && consistent(t, origin_) && t.mono-previous_.mono < period &&
+        fresh(t.mono, last_.read_at, 180*ms) && wheel_.current(t.mono, t.wall) &&
+        scan_.current(t.mono, t.wall);
+  }
+
+  Command stopped_tick(Time t) {
+    // Count the last motion interval and coast-down, without reserving
+    // another motion period. A late stop cannot undo an overrun.
+    if (std::max(path_, issued_path_) >= travel_m) return end(Reason::distance);
+    if (std::max(turn_, issued_turn_) >= turn_rad) return end(Reason::turn);
+    previous_ = t;
+    ++sequence_;
+    return end(Reason::stop);
+  }
+
+  // Only the watchdog continues to consume stop telemetry after
+  // revocation. A terminal fault must never turn into a normal stop.
+  Command advance(Time t, const Input & in, bool revoked) {
+    if (state_ == State::ended && (!revoked || reason_ != Reason::stop)) return {};
+    if (revoked && (in.command || in.manual)) return end(Reason::command);
     if (t.mono <= 0 || t.wall <= 0) return end(Reason::clock);
     if (!sequence_) origin_ = t;
-    if (sequence_ && (!clocks(t, origin_) || !clocks(t, previous_))) return end(Reason::clock);
+    if (sequence_ && (t.mono <= previous_.mono || t.wall <= previous_.wall ||
+        !consistent(t, origin_) || !consistent(t, previous_))) return end(Reason::clock);
     if (!in.watchdog_ok || (sequence_ && t.mono-previous_.mono >= period))
       return end(Reason::watchdog);
-    if (!identity(in)) return end(Reason::identity);
+    if ((!revoked && !in.active) || !identity(in)) return end(Reason::identity);
     if (!in.interlocks_ok || !in.localized || !in.torque_on || !in.buttons_clear ||
         !in.board_ok || in.voltage_cv < 1120 || in.voltage_cv > 1300)
       return end(Reason::interlock);
@@ -208,7 +232,7 @@ public:
     if (state_ == State::driving && t.mono-std::min(motion_at_[0], motion_at_[1]) >= 500*ms)
       return end(Reason::stall);
     if (sequence_) {
-      if (state_ != State::driving) stop_.zero_ack(in.ack_at);
+      if (state_ != State::driving && state_ != State::ended) stop_.zero_ack(in.ack_at);
       const double dt = (t.mono-previous_.mono)*1e-9;
       issued_path_ += output_.linear*.01*dt;
       issued_turn_ += std::abs(output_.angular)*.01*dt;
@@ -218,6 +242,7 @@ public:
         (in.scan && !scan_.advance(t.mono, t.wall, in.scan->stamp)) ||
         !scan_.current(t.mono, t.wall)) return end(Reason::sensor);
 
+    if (state_ == State::ended) return stopped_tick(t);
     // Do not let a replacement sample or a clock adjustment renew an expired lease.
     if (last_stamp_ && (t.wall-last_stamp_ >= 200*ms ||
         t.mono-received_.mono >= 200*ms-(received_.wall-last_stamp_))) return end(Reason::timeout);
@@ -225,6 +250,8 @@ public:
         (approved_.mono && (t.mono-approved_.mono >= duration-period ||
          (state_ != State::driving && t.mono-approved_.mono >= 750*ms))))
       return end(Reason::timeout);
+
+    if (revoked) return stopped_tick(t);
 
     if (in.manual) {
       const auto & p = *in.manual;
@@ -236,6 +263,7 @@ public:
     }
     if (in.command) {
       const auto result = consume(t, *in.command);
+      if (result == Reason::stop) return stopped_tick(t);
       if (result != Reason::none) return end(result);
     }
     if (std::max(path_, issued_path_) + output_.linear*.01*(period*1e-9) >= travel_m)

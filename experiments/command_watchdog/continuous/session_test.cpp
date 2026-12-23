@@ -60,12 +60,15 @@ struct Trial {
   void zeros(int count) {
     for (int i=0; i<count; ++i) CHECK(zero(cycle(next())));
   }
-  void start() {
+  void ready() {
     zeros(5);
     CHECK(zero(cycle(approve())));
     CHECK(guard.state() == State::approved);
     zeros(1);
     CHECK(guard.state() == State::ready);
+  }
+  void start() {
+    ready();
     CHECK(cycle(next(.02)).linear == 2);
   }
   void ended(Reason r) {
@@ -208,6 +211,33 @@ void expiration() {
     for(int i=0;i<9;++i) { auto in=t.next(.02); in.scan.reset(); CHECK(t.cycle(in).linear==2); }
     CHECK(zero(t.cycle(t.next(.02)))); t.ended(Reason::sensor); }
 }
+void tight_turns() {
+  // Model nearest register feedback, not actual motor firmware. The inner
+  // wheel at .01 m/s and +/- .07 rad/s moves only .000045 m/s in this model.
+  for (double w : {-.08, -.07, -.06, .06, .07, .08}) {
+    Trial t;
+    t.ready();
+    const bool unresolved = std::abs(w) == .07;
+    CHECK(t.cycle(t.next(.01, w)).linear == 1);
+    for (int frame=1; frame<=10; ++frame) {
+      auto in=t.next(.01, w);
+      for (int i=0; i<2; ++i) {
+        const double speed=.01 + (i ? .1435 : -.1435)*w;
+        const auto reg=std::lround(speed / (.229 * .0034557519189487725));
+        in.sample->velocity[i]=reg;
+        in.sample->ticks[i]=std::lround(reg*.229/60.*4096.*.05*frame);
+      }
+      auto out=t.cycle(in);
+      if (unresolved && frame==10) {
+        CHECK(zero(out));
+        t.ended(Reason::stall);
+      } else {
+        CHECK(out.linear==1 && out.angular==static_cast<int>(w*100));
+      }
+    }
+  }
+}
+
 void budgets() {
   { Trial t; t.start();
     for(int i=0;i<650 && t.guard.state()==State::driving;++i) {
@@ -247,7 +277,7 @@ void original_v5() {
 }  // namespace
 
 int main() {
-  valid_trace(); approvals(); vetoes(); expiration(); budgets(); original_v5();
+  valid_trace(); approvals(); vetoes(); expiration(); tight_turns(); budgets(); original_v5();
   std::cout << "In-memory checks passed: controlled updates, independent loss and "
                "budget checks, latched rejection, original v5 one-second cap.\n";
 }
