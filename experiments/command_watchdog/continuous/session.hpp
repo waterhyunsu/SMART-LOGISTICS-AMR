@@ -73,8 +73,17 @@ class Session {
   StopEvidence stop_;
   StreamWindow wheel_ = StreamWindow::wheels(), scan_ = StreamWindow::scan();
   Sample last_{};
-  Time origin_{}, previous_{}, approved_{}, received_{};
-  int64_t last_stamp_ = 0, zero_ready_ = 0;
+  struct CommandLease {
+    Time received{};
+    int64_t stamp = 0;
+    bool current(Time t) const {
+      return t.wall-stamp < 200*ms &&
+             t.mono-received.mono < 200*ms-(received.wall-stamp);
+    }
+  };
+  CommandLease command_{};
+  Time origin_{}, previous_{}, approved_{};
+  int64_t zero_ready_ = 0;
   std::array<int64_t,2> motion_at_{};
   std::array<int32_t,2> motion_ticks_{};
   uint64_t sequence_ = 0;
@@ -136,14 +145,13 @@ class Session {
   Reason consume(Time t, const Twist & cmd) {
     if (cmd.goal != expected_.goal || cmd.sender != expected_.sender ||
         cmd.navigator != expected_.navigator) return Reason::identity;
-    if (!fresh(t.wall, cmd.stamp, 150*ms) || cmd.stamp <= last_stamp_ ||
+    if (!fresh(t.wall, cmd.stamp, 150*ms) || cmd.stamp <= command_.stamp ||
         cmd.linear_y != 0 || cmd.linear_z != 0 || cmd.angular_x != 0 || cmd.angular_y != 0 ||
         !std::isfinite(cmd.linear) || !std::isfinite(cmd.angular) ||
         cmd.linear < 0 || cmd.linear > .03 || std::abs(cmd.angular) > .10 ||
         (cmd.linear != 0 && cmd.linear < .01) ||
         (cmd.angular != 0 && std::abs(cmd.angular) < .01)) return Reason::command;
-    last_stamp_ = cmd.stamp;
-    received_ = t;
+    command_ = {t, cmd.stamp};
     if (cmd.linear == 0 && cmd.angular == 0) {
       if (state_ == State::driving) return Reason::stop;
       if (zeros_ < 3 && ++zeros_ == 3) zero_ready_ = t.mono;
@@ -179,9 +187,7 @@ public:
   // A late ACK cannot renew a command selected just before expiration.
   bool output_current(Time t) const {
     return state_ == State::driving && observations_current(t) &&
-        t.wall-last_stamp_ < 200*ms &&
-        t.mono-received_.mono < 200*ms-(received_.wall-last_stamp_) &&
-        t.mono-std::min(motion_at_[0], motion_at_[1]) < 500*ms;
+        command_.current(t) && motion_current(t);
   }
 
   // Single owner. The caller must poll independently of any command callbacks.
@@ -191,6 +197,10 @@ public:
   }
 
 private:
+  bool motion_current(Time t) const {
+    return t.mono-std::min(motion_at_[0], motion_at_[1]) < 500*ms;
+  }
+
   bool observations_current(Time t) const {
     return consistent(t, previous_) && consistent(t, origin_) && t.mono-previous_.mono < period &&
         fresh(t.mono, last_.read_at, 180*ms) && wheel_.current(t.mono, t.wall) &&
@@ -229,7 +239,7 @@ private:
       return end(Reason::ack);
     // Check before consuming a late report. Neither an updated setpoint nor
     // an arriving wheel sample may renew an already expired motion interval.
-    if (state_ == State::driving && t.mono-std::min(motion_at_[0], motion_at_[1]) >= 500*ms)
+    if (state_ == State::driving && !motion_current(t))
       return end(Reason::stall);
     if (sequence_) {
       if (state_ != State::driving && state_ != State::ended) stop_.zero_ack(in.ack_at);
@@ -244,8 +254,7 @@ private:
 
     if (state_ == State::ended) return stopped_tick(t);
     // Do not let a replacement sample or a clock adjustment renew an expired lease.
-    if (last_stamp_ && (t.wall-last_stamp_ >= 200*ms ||
-        t.mono-received_.mono >= 200*ms-(received_.wall-last_stamp_))) return end(Reason::timeout);
+    if (command_.stamp && !command_.current(t)) return end(Reason::timeout);
     if ((!approved_.mono && t.mono-origin_.mono >= 5000*ms) ||
         (approved_.mono && (t.mono-approved_.mono >= duration-period ||
          (state_ != State::driving && t.mono-approved_.mono >= 750*ms))))

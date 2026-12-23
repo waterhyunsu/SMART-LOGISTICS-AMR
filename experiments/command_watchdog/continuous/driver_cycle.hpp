@@ -75,6 +75,10 @@ public:
   template<class Device, class Snapshot, class Clock>
   bool poll(Device & device, Snapshot snapshot, Clock clock) {
     bool selected = false, nonzero = false, stopping = false;
+    // The previous output may remain in effect until this write completes.
+    // advance() can replace its command or enter the stopped state.
+    const bool was_driving = session_.state() == State::driving;
+    const auto previous_command = session_.command_;
     try {
       const bool ok = device.write_guarded([&](uint8_t * bytes) {
         std::memset(bytes, 0, 24);
@@ -117,6 +121,10 @@ public:
       if (last_ack_.mono && completed.mono - last_ack_.mono >= Session::period)
         return fail(device);
       if (nonzero && revoked_.load()) return fail(device, Reason::interlock);
+      if (was_driving && !previous_command.current(completed))
+        return fail(device, Reason::timeout);
+      if (was_driving && !session_.motion_current(completed))
+        return fail(device, Reason::stall);
       if (nonzero ? !session_.output_current(completed) : !session_.observations_current(completed))
         return fail(device, Reason::timeout);
       acknowledged_ = session_.sequence();

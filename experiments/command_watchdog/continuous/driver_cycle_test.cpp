@@ -119,7 +119,58 @@ StopReport clean_stop(Trial & t) {
   return report;
 }
 
+void previous_command_must_survive_write() {
+  enum class Next { revoke, zero, replace };
+  struct Timing { int write_ms, wall_jump_ms; bool expired; };
+  for (auto next : {Next::revoke, Next::zero, Next::replace}) {
+    for (auto timing : {Timing{48,0,false}, Timing{49,0,true}, Timing{50,0,true},
+                        Timing{48,1,true}, Timing{49,-1,true}}) {
+      Trial t; t.start();
+      for (int i=0; i<2; ++i) {
+        auto in=t.input(); in.command.reset(); CHECK(t.step(in));
+      }
+      // Old command is 151 ms old. Either clock alone may reach 200 ms
+      // during a write whose ACK gap is still strictly below 100 ms.
+      t.port.send_time=timing.write_ms*ms;
+      t.port.wall_jump=timing.wall_jump_ms*ms;
+      if (next==Next::revoke) t.driver.revoke();
+      const bool ok=t.step(next==Next::revoke ? t.silence() :
+                           t.input(next==Next::zero ? 0 : .03));
+      CHECK(ok==(next==Next::replace && !timing.expired));
+      t.port.send_time=ms; t.port.wall_jump=0;
+      t.driver.revoke();
+      t.drain(5);
+      if (timing.expired) {
+        CHECK(t.report().state==StopState::fault && !t.report().zero_ack_at);
+        CHECK(t.driver.reason()==Reason::timeout);
+      } else CHECK(t.report().state==StopState::confirmed);
+    }
+  }
+}
+
+void stalled_wheel_during_zero_write() {
+  for (int delay : {49,50}) {
+    Trial t; t.start();
+    for (int i=0; i<8; ++i) {
+      auto in=t.input(.02);
+      in.sample->velocity[1]=0; in.sample->ticks[1]=0;
+      CHECK(t.step(in));
+    }
+    // Right wheel has no motion feedback after 450 ms. Zero must be
+    // acknowledged before its 500 ms deadline, even after revocation.
+    t.driver.revoke(); t.port.send_time=delay*ms;
+    t.drain(1); t.port.send_time=ms; t.drain(4);
+    if (delay==49) CHECK(t.report().state==StopState::confirmed);
+    else {
+      CHECK(t.report().state==StopState::fault && !t.report().zero_ack_at);
+      CHECK(t.driver.reason()==Reason::stall);
+    }
+  }
+}
+
 void stop_tests() {
+  previous_command_must_survive_write();
+  stalled_wheel_during_zero_write();
   { Trial t; clean_stop(t);
     t.drain(5); CHECK(t.report().state == StopState::confirmed);
     t.port.advance(50*ms);  // exactly 100 ms since the last decision
