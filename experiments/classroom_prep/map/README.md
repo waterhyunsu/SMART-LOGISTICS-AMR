@@ -133,3 +133,17 @@ A가 B의 [계획 전용 실행기](../../path_planner/launch/planner_bench.laun
 [요청별 결과](2026-12-17/trials.csv) · [실행 설정](2026-12-17/meta.json) · [반환된 XY 좌표](2026-12-17/paths.json)
 
 두 경로 모두 확인해야 한다. 정적 지도와 팽창 레이어, 고정 TF와 `base_footprint`를 썼다. D의 전체 주행 구성에는 `base_link`와 장애물 레이어도 있다. 실제 차체의 통과 여유, 주행 거리, 정차 오차는 미확인이다. 다른 팽창 반경을 적용한 과거 결과와 구분한다.
+
+## D의 AMCL 기록 검토 [초안-팀합의필요]
+
+선택 검사다. D가 정지와 위치 추정 상태를 확인한 뒤 별도 비공개 CSV에서 같은 회차의 5개 서로 다른 메시지를 지점마다 시각 순으로 기록한다. HOME·S1 두 곳 또는 다섯 곳만 넣는다. 빈 기록지에서 측정하지 않은 행은 빼고, stamp_ns에는 원본 헤더 시각을 정수 ns로 넣는다. 스프레드시트에서 긴 정수를 반올림하지 않도록 텍스트로 보존한다.
+
+```text
+id,frame_id,stamp_ns,x_m,y_m,yaw_rad,var_x,var_y
+```
+
+```bash
+python3 -m experiments.classroom_prep.map.survey_review "$map_yaml" "$samples_csv"
+```
+
+[D의 설정 초안](../../../ros2_ws/src/amr_navigation/REAL_NAV2.md)에 맞춰 x·y 분산(공분산 0·7번, m²)을 각각 0~0.0025로 확인한다. 표본 쌍 사이의 최대 거리는 2cm, 최대 방향 차이는 0.03rad 이내로 두었다. ±π에서 방향을 원형 평균하고 평균 위치의 중심 셀을 대조한다. 결과에 좌표가 있으므로 비공개로 유지한다. 이 검사는 표본의 실제 출처·정지·회전 여유를 보증하지 않으며 waypoints.yaml과 d.json을 만들지 않는다. 원본 대조와 현장 실측 인수 절차는 그대로 따른다.

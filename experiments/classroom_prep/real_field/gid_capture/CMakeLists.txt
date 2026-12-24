@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(moveit_gid_capture LANGUAGES CXX)
+find_package(rclcpp REQUIRED)
+add_executable(gid_capture capture.cpp)
+target_compile_features(gid_capture PRIVATE cxx_std_17)
+target_link_libraries(gid_capture PRIVATE rclcpp::rclcpp)

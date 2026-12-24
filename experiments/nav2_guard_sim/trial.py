@@ -9,6 +9,7 @@ from pathlib import Path
 import signal
 import threading
 import subprocess
+from tempfile import TemporaryDirectory
 from time import monotonic, time_ns
 from uuid import uuid4
 
@@ -182,6 +183,8 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
     output = node.create_publisher(Twist, OUTPUT, 1)
     client = ActionClient(node, NavigateToPose, '/navigate_to_pose')
     manager = node.create_client(ManageLifecycleNodes, '/lifecycle_manager_navigation/manage_nodes')
+    localization = node.create_client(
+        ManageLifecycleNodes, '/lifecycle_manager_localization/manage_nodes')
     services = [node.create_client(GetState, '/' + name + '/get_state') for name in
                 ('docking_server', 'bt_navigator', 'controller_server', 'collision_monitor')]
     world, writes, lost, rejected = World(), [], [], []
@@ -417,7 +420,14 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
              55, 'discovery')
         states(State.PRIMARY_STATE_ACTIVE)
         wait(manager.service_is_ready, 5, 'manager')
+        wait(localization.service_is_ready, 5, 'localization manager')
         origin = endpoints(node)
+        if not circuit:
+            # Lifecycle RPCs can outlast the initial stationary sample window.
+            # Require new observations before the very first goal as for HOME.
+            gc.collect()
+            since = monotonic()
+            wait(lambda: monotonic() - since >= .5 and settled(since), 4, 'first readiness')
         if circuit:
             circuit.state['status'] = 'READY'
             wait(circuit.start.is_set, 120, 'dashboard start')
@@ -473,6 +483,7 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
             # New measurements and a fresh stop gate. Preserve the graph and
             # old action identities to distinguish retained status history.
             phase = 'HOME readiness'
+            gc.collect()
             since = monotonic()
             session = Session()
             writes, lost, rejected = [], [], []
@@ -491,15 +502,12 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
         if not future.result().success:
             raise RuntimeError('Nav2 shutdown failed')
         states(State.PRIMARY_STATE_FINALIZED)
-        if circuit:
-            # Drain the second lifecycle manager before terminating the container.
-            localization = node.create_client(
-                ManageLifecycleNodes, '/lifecycle_manager_localization/manage_nodes')
-            wait(localization.service_is_ready, 5, 'localization manager')
-            future = localization.call_async(request)
-            wait(future.done, 12, 'localization shutdown')
-            if not future.result().success:
-                raise RuntimeError('localization shutdown failed')
+        # Drain the second lifecycle manager before terminating the container.
+        wait(localization.service_is_ready, 5, 'localization manager')
+        future = localization.call_async(request)
+        wait(future.done, 12, 'localization shutdown')
+        if not future.result().success:
+            raise RuntimeError('localization shutdown failed')
         report['shutdown_nonzero_rejected'] = shutdown_rejected
         return report
     except Exception as exc:
@@ -514,12 +522,11 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
             handle.cancel_goal_async()
 
 
-def start_gazebo(launch, circuit, log):
-    sdf = circuit.config.with_name('trial.sdf')
+def start_gazebo(launch, sdf, log):
     until = monotonic() + 10.
     while not sdf.exists():
         if launch.poll() is not None or monotonic() > until:
-            raise RuntimeError('missing circuit world')
+            raise RuntimeError('missing simulator world')
         threading.Event().wait(.05)
     return subprocess.Popen(['gz', 'sim', '-s', '-r', '--headless-rendering', str(sdf)],
                             start_new_session=True, stdout=log, stderr=log)
@@ -544,6 +551,30 @@ def stop_gazebo(server):
             except subprocess.TimeoutExpired:
                 os.killpg(server.pid, signal.SIGKILL)
                 server.wait(timeout=4)
+
+
+def finish_launch(launch, gazebo):
+    """Keep Gazebo alive until ROS (including the bridge) has drained."""
+    try:
+        if launch.poll() is not None:
+            raise RuntimeError('ROS launch exited before shutdown')
+        launch.send_signal(signal.SIGINT)
+        try:
+            launch.wait(timeout=18)
+        except subprocess.TimeoutExpired:
+            os.killpg(launch.pid, signal.SIGTERM)
+            launch.wait(timeout=8)
+            raise RuntimeError('ROS launch required SIGTERM')
+    finally:
+        if gazebo is not None:
+            stop_gazebo(gazebo)
+
+
+def check_launch(log, returncode, round_trip):
+    if returncode or '[ERROR]' in log or 'failed to terminate' in log:
+        raise RuntimeError('simulation launch or node error, inspect the trial log')
+    if round_trip and 'nav2_controller::PoseProgressChecker' not in log:
+        raise RuntimeError('no confirmation of the SIM return progress checker')
 
 
 def main():
@@ -577,17 +608,18 @@ def main():
             rclpy.spin_once(node, timeout_sec=.05)
             if node.get_node_names() != ['guard_trial']:
                 raise RuntimeError('simulation domain is already occupied')
-        with args.log.open('x') as log:
+        with args.log.open('x') as log, TemporaryDirectory(prefix='guard-world-') as tmp:
             env = dict(os.environ, MOVEIT_GUARD_ROUND_TRIP='1' if args.round_trip else '0')
             env.pop('MOVEIT_CIRCUIT_CONFIG', None)
             if circuit:
                 env['MOVEIT_CIRCUIT_CONFIG'] = str(circuit.config.resolve())
+            world_dir = circuit.config.resolve().parent if circuit else Path(tmp)
+            env['MOVEIT_GUARD_WORLD_DIR'] = str(world_dir)
             p = subprocess.Popen(['ros2', 'launch', str(WORLD)], stdout=log, stderr=log,
                                  env=env, start_new_session=True)
             gazebo = None
             try:
-                if circuit:
-                    gazebo = start_gazebo(p, circuit, log)
+                gazebo = start_gazebo(p, world_dir / 'trial.sdf', log)
                 server = circuit.serve() if circuit else None
                 try:
                     evidence = verify(node, p, args.interrupt, args.round_trip, circuit)
@@ -602,22 +634,8 @@ def main():
                         server.shutdown()
                         server.server_close()
             finally:
-                try:
-                    if p.poll() is None:
-                        p.send_signal(signal.SIGINT)
-                        try:
-                            p.wait(timeout=18)
-                        except subprocess.TimeoutExpired:
-                            os.killpg(p.pid, signal.SIGTERM)
-                            p.wait(timeout=8)
-                finally:
-                    if gazebo is not None:
-                        stop_gazebo(gazebo)
-        launch_log = args.log.read_text(errors='replace')
-        if p.returncode or '[ERROR]' in launch_log:
-            raise RuntimeError('simulation launch or node error, inspect the trial log')
-        if args.round_trip and 'nav2_controller::PoseProgressChecker' not in launch_log:
-            raise RuntimeError('no confirmation of the SIM return progress checker')
+                finish_launch(p, gazebo)
+        check_launch(args.log.read_text(errors='replace'), p.returncode, args.round_trip)
         print(json.dumps(evidence, allow_nan=False))
     finally:
         node.destroy_node()

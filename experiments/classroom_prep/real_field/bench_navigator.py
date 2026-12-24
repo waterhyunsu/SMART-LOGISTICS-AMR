@@ -29,7 +29,7 @@ _WITH_CHILD = """<root BTCPP_format="4" main_tree_to_execute="Probe">
   <BehaviorTree ID="Probe">
     <Sequence>
       <ComputePathToPose goal="{goal}" path="{path}" planner_id="CaptureOnly"/>
-      <FollowPath path="{path}" controller_id="CaptureOnly"/>
+      <FollowPath path="{path}" controller_id="CaptureOnly" error_code_id="{follow_path_error_code}"/>
     </Sequence>
   </BehaviorTree>
 </root>"""
@@ -43,10 +43,16 @@ class _Child:
         self.done = threading.Event()
         self.seen = set()
         self.canceled = self.wait_for_cancel = False
+        self.abort_requested = False
+        self.aborted_goal = None
 
-    def reset(self, wait_for_cancel):
+    def reset(self, wait_for_cancel, *, abort=False):
+        if wait_for_cancel and abort:
+            raise ValueError('choose cancellation or abort')
         if self.started.is_set() and not self.done.is_set():
             raise RuntimeError('previous child not terminated')
+        self.abort_requested = abort
+        self.aborted_goal = None
         self.started.clear()
         self.done.clear()
         self.canceled = False
@@ -58,13 +64,18 @@ class _Child:
         msg = handle.request
         uid = bytes(handle.goal_id.uuid)
         result = FollowPath.Result()
-        if (self.started.is_set() or not any(uid) or uid in self.seen or
+        if (self.started.is_set() or len(uid) != 16 or not any(uid) or uid in self.seen or
                 msg.controller_id != 'CaptureOnly' or len(msg.path.poses) != 1):
             handle.abort()
             return result
         self.seen.add(uid)
         self.started.set()
-        if self.wait_for_cancel:
+        if self.abort_requested:
+            result.error_code = FollowPath.Result.FAILED_TO_MAKE_PROGRESS
+            result.error_msg = 'synthetic BENCH progress failure'
+            handle.abort()
+            self.aborted_goal = uid.hex()
+        elif self.wait_for_cancel:
             end = time.monotonic() + 3.
             while not handle.is_cancel_requested:
                 if time.monotonic() >= end:
@@ -108,7 +119,7 @@ def _isolate(directory):
         raise RuntimeError('source ROS 2 Jazzy in a fresh process')
     settings = dict(ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST',
                     RMW_IMPLEMENTATION='rmw_fastrtps_cpp', SKIP_DEFAULT_XML='1',
-                    ROS_DOMAIN_ID=str(secrets.choice([i for i in range(39, 95) if i != 79])),
+                    ROS_DOMAIN_ID=str(secrets.choice([i for i in range(39, 95) if not 60 <= i <= 79])),
                     ROS_HOME=directory, ROS_LOG_DIR=directory)
     forbidden = ('ROS_STATIC_PEERS', 'ROS_DISCOVERY_SERVER', 'ROS_LOCALHOST_ONLY',
                  'FASTRTPS_DEFAULT_PROFILES_FILE', 'FASTDDS_DEFAULT_PROFILES_FILE',
@@ -212,7 +223,7 @@ def bench(*, child=None):
                 '-p', 'use_sim_time:=false', '-p', 'robot_base_frame:=base_link',
                 '-p', 'navigators:=[navigate_to_pose]',
                 '-p', 'navigate_to_pose.plugin:=nav2_bt_navigator::NavigateToPoseNavigator',
-                '-p', 'error_code_names:=[compute_path_error_code]',
+                '-p', 'error_code_names:=[compute_path_error_code,follow_path_error_code]',
                 '-p', f'default_nav_to_pose_bt_xml:={path}',
                 '-p', 'wait_for_service_timeout:=2500', '--log-level', 'warn'],
                 cwd=home, stdin=subprocess.DEVNULL, start_new_session=True)
@@ -283,7 +294,7 @@ def _draft_points(source, draft):
     return {k: tuple(points[k][axis] for axis in ('x_m', 'y_m', 'yaw_rad')) for k in IDS}
 
 
-def _verify(*, all_targets=False, draft=None):
+def _verify(*, all_targets=False, draft=None, abort=False):
     """No external target data, motor services or ROS speed publishers."""
     from .nav2_transport import Nav2Transport
 
@@ -324,6 +335,10 @@ def _verify(*, all_targets=False, draft=None):
             points = candidates
         cells = {pose[:2] for pose in points.values()}
         transport = Nav2Transport(b.node, lambda x, y: (x, y) in cells)
+        if abort:
+            _trip(b, child, transport, SyntheticDriver(), Path(scratch) / 'abort.db',
+                  points, 'S1', cancel=False, abort=True)
+            return
         targets = [name for name in points if name != 'HOME']
         for target in targets:
             _trip(b, child, transport, SyntheticDriver(), Path(scratch) / f'{target}.db',
@@ -336,7 +351,20 @@ def _verify(*, all_targets=False, draft=None):
         print(f'{expected} distinct BENCH goals, no velocity publisher or physical movement')
 
 
-def _trip(b, child, transport, driver, db, points, target, *, cancel):
+def _check_abort(child, transport, goals, statuses):
+    """Require the two actual action status streams, not just a failed receipt."""
+    from action_msgs.msg import GoalStatus
+
+    upper, lower = transport.goal_id, child.aborted_goal
+    if (not child.done.is_set() or child.canceled or not lower or upper == lower
+            or goals != {upper} or child.seen != {bytes.fromhex(lower)}
+            or transport.poll() != 'aborted'
+            or statuses['navigate_to_pose'] != {upper: GoalStatus.STATUS_ABORTED}
+            or statuses['follow_path'] != {lower: GoalStatus.STATUS_ABORTED}):
+        raise RuntimeError('missing or conflicting abort evidence')
+
+
+def _trip(b, child, transport, driver, db, points, target, *, cancel, abort=False):
     from http.client import HTTPConnection
     import json
     import rclpy
@@ -386,7 +414,27 @@ def _trip(b, child, transport, driver, db, points, target, *, cancel):
         finally:
             conn.close()
 
+    subscriptions = []
+    statuses = {}
+
+    def watch(action):
+        from action_msgs.msg import GoalStatusArray
+        from rclpy.qos import qos_profile_action_status_default
+
+        observed = statuses[action] = {}
+
+        def record(msg):
+            for entry in msg.status_list:
+                uid = bytes(entry.goal_info.goal_id.uuid).hex()
+                observed[uid] = entry.status
+
+        subscriptions.append(b.node.create_subscription(
+            GoalStatusArray, action + '/_action/status', record, qos_profile_action_status_default))
+
     try:
+        if abort:
+            watch('navigate_to_pose')
+            watch('follow_path')
         with serve(FieldSession(), navigation=navigation) as (port, token):
             limit = time.monotonic() + 5
             while not transport.available():
@@ -395,9 +443,9 @@ def _trip(b, child, transport, driver, db, points, target, *, cancel):
                 rclpy.spin_once(b.node, timeout_sec=.02)
             http('GET', 'context', expected=401, authenticated=False)
             goals = set()
-            legs = (target,) if cancel else (target, 'HOME')
+            legs = (target,) if cancel or abort else (target, 'HOME')
             for count, name in enumerate(legs, len(b.received) + 1):
-                child.reset(wait_for_cancel=cancel)
+                child.reset(wait_for_cancel=cancel, abort=abort)
                 requested = False
                 command = 'bench-' + name
                 body = dict(command_id=command, waypoint_id=name, map_revision=revision)
@@ -417,7 +465,7 @@ def _trip(b, child, transport, driver, db, points, target, *, cancel):
                 limit = time.monotonic() + 5
                 while time.monotonic() < limit:
                     rclpy.spin_once(b.node, timeout_sec=.01)
-                    if driver.revoked and not cancel:
+                    if driver.revoked and not (cancel or abort):
                         if len(b.received) != count:
                             raise RuntimeError('no matching planner request after stop')
                         pose = b.received[-1].pose
@@ -444,7 +492,17 @@ def _trip(b, child, transport, driver, db, points, target, *, cancel):
                                 or http('POST', url) != ack):
                             raise RuntimeError('cancel did not latch exactly once')
                         requested = True
-                    if state == ('CANCELED' if cancel else 'ARRIVED'):
+                    if abort and state == 'FAILED':
+                        _check_abort(child, transport, goals, statuses)
+                        failed = http('GET', 'commands/' + command)
+                        context = http('GET', 'context')
+                        if (context['ready'] or context['waypoints']
+                                or failed['goal_uuid'] != receipt['goal_uuid']
+                                or http('POST', 'commands', body) != failed):
+                            raise RuntimeError('abort was not retained')
+                        http('POST', 'commands', dict(body, command_id='bench-next'), expected=409)
+                        break
+                    if not abort and state == ('CANCELED' if cancel else 'ARRIVED'):
                         if cancel and not (requested and child.canceled and child.done.is_set()):
                             raise RuntimeError('child cancellation not confirmed')
                         break
@@ -459,7 +517,20 @@ def _trip(b, child, transport, driver, db, points, target, *, cancel):
                       f'FollowPath ended, synthetic wheel and odom stop, {state}')
             b.check()
     finally:
+        for sub in subscriptions:
+            b.node.destroy_subscription(sub)
         navigation.close()
+    if abort:
+        navigation = FieldNavigation(db, revision, points, transport, driver, bench=True)
+        try:
+            tick()  # Fresh idle evidence cannot erase the failed reservation.
+            if (navigation.get(command) != failed or navigation.context()['ready']
+                    or len(b.received) != count):
+                raise RuntimeError('aborted reservation lost on restart')
+            print('BENCH abort: distinct FollowPath and NavigateToPose UUIDs both ABORTED, '
+                  'FAILED retained on restart, no retry or HOME dispatch')
+        finally:
+            navigation.close()
 
 
 if __name__ == '__main__':
@@ -469,5 +540,7 @@ if __name__ == '__main__':
                         help='Check separate synthetic S1, S2, G1 and G2 round trips.')
     options.add_argument('--draft', nargs=2, type=Path, metavar=('MAP_YAML', 'DRAFT_JSON'),
                          help='Use five map-bound candidates on the isolated synthetic bench only.')
+    options.add_argument('--abort', action='store_true',
+                         help='Abort one synthetic S1 FollowPath and verify both goals and the ledger.')
     args = parser.parse_args()
-    _verify(all_targets=args.all_targets, draft=args.draft)
+    _verify(all_targets=args.all_targets, draft=args.draft, abort=args.abort)
