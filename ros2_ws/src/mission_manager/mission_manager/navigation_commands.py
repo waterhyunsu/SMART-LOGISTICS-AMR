@@ -190,14 +190,19 @@ class NavigationCommands:
             finally:
                 self._file.close()
 
-    def last_arrival(self):
-        """Return only an independently completed last leg, never a live pose."""
+    def last_leg(self):
+        """Return the latest reserved leg, distinguishing a failure from a new ledger."""
         with self._lock:
             row = self._db.execute("""
                 SELECT state, waypoint_id FROM navigation_commands
                 WHERE reason IS NULL ORDER BY rowid DESC LIMIT 1
             """).fetchone()
-            return row['waypoint_id'] if row and row['state'] == 'ARRIVED' else None
+            return dict(row) if row else None
+
+    def last_arrival(self):
+        """Return only an independently completed last leg, never a live pose."""
+        row = self.last_leg()
+        return row['waypoint_id'] if row and row['state'] == 'ARRIVED' else None
 
     def _find(self, key):
         return self._db.execute(

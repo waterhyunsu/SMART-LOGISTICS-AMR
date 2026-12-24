@@ -115,9 +115,9 @@ class FieldNavigation:
                                           clock=clock, ledger_identity=f'{self._mode}/{revision}')
         # No saved observation or permission survives restart. Only a confirmed
         # arrival can change which stop may be approved after fresh observations.
-        last = self._ledger.last_arrival()
+        last = self._ledger.last_leg()
         if last is not None:
-            self._after_leg(last)
+            self._after_leg(last['waypoint_id'] if last['state'] == 'ARRIVED' else None)
 
     def _after_leg(self, arrived):
         # A completed return ends the trial. Never infer a second outbound leg.

@@ -557,3 +557,43 @@ def test_distance_checked_against_permitted_leg_only(tmp_path):
         assert not t.app.context()['waypoints']
     finally:
         t.app.close()
+
+
+@pytest.mark.parametrize('outcome,state', [('canceled', 'CANCELED'), ('aborted', 'FAILED'),
+                                            ('rejected', 'FAILED')])
+@pytest.mark.parametrize('leg', ['G1', 'HOME'])
+def test_restart_after_failed_leg_cannot_offer_new_destination(tmp_path, outcome, state, leg):
+    db = tmp_path / 'stopped.db'
+    t = Trial(db, FIVE)
+    try:
+        if leg == 'HOME':
+            t.start('G1')
+            t.finish('G1')
+        if outcome == 'rejected':
+            t.send(leg)
+            t.tick()
+        else:
+            t.start(leg)
+        if outcome == 'canceled':
+            t.app.cancel(leg)
+        t.nav.state = outcome
+        t.tick()
+        t.quiet()
+        receipt = t.app.get(leg)
+        assert receipt['state'] == state
+        assert t.app.context()['waypoints'] == []
+    finally:
+        t.app.close()
+
+    # A fresh, otherwise valid HOME observation cannot reopen a failed trial.
+    u = Trial(db, FIVE)
+    try:
+        assert u.app.submit(leg, leg, 'v') == receipt
+        assert not u.app.context()['ready']
+        assert u.app.context()['waypoints'] == []
+        with pytest.raises(NavigationError, match='not_ready'):
+            u.app.grant('new', 'G2')
+        u.tick()
+        assert not u.nav.sent
+    finally:
+        u.app.close()
