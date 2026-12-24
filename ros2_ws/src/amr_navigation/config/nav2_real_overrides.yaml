@@ -1,0 +1,83 @@
+# [초안-팀합의필요] D 실차용 Nav2 덮어쓰기 값 (classroom REAL)
+#
+# - 설치된 nav2_bringup params/nav2_params.yaml 위에만 덮어쓴다 (real_params.py).
+# - nav2_guard_sim의 SIM 값을 복사한 파일이 아니다. 속도 상한은 SIM 감시 상한
+#   (0.16 m/s, 0.60 rad/s)을 넘지 않게만 두었고, C의 구동 제한이 항상 우선한다.
+# - 아직 실차에 적용하지 않았다. 적용 전 A 승인, C의 드라이버 정책과 대조가 필요하다.
+# - 지도·지점 좌표, 장비 주소는 넣지 않는다.
+
+common:
+  use_sim_time: false
+
+nodes:
+  # 기체 turtlebot3_node: enable_stamped_cmd_vel=True (12/21 param get).
+  # 속도를 내보내거나 받는 5개 노드를 모두 TwistStamped로 맞춘다.
+  controller_server:
+    enable_stamped_cmd_vel: true
+    controller_frequency: 20.0
+    progress_checker:
+      # 회전도 진행으로 센다. 정차 방향을 맞추는 제자리 회전이 정체로 판정되지 않게.
+      plugin: nav2_controller::PoseProgressChecker
+      required_movement_radius: 0.5
+      required_movement_angle: 0.5
+      movement_time_allowance: 10.0
+    general_goal_checker:
+      # SIM 왕복용 0.04 m / 0.05 rad보다 넓게 시작한다. A의 도착 수용 기준
+      # 0.08 m / 0.10 rad 안에서 AMCL 오차 여유를 남기는 값. [미확인] 실측 후 조정.
+      stateful: true
+      xy_goal_tolerance: 0.05
+      yaw_goal_tolerance: 0.08
+    FollowPath:
+      plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
+      desired_linear_vel: 0.12
+      rotate_to_heading_angular_vel: 0.4
+      use_rotate_to_heading: true
+      allow_reversing: false
+      use_collision_detection: true
+      regulated_linear_scaling_min_speed: 0.05
+      min_approach_linear_velocity: 0.03
+      stateful: true
+  behavior_server:
+    enable_stamped_cmd_vel: true
+  velocity_smoother:
+    enable_stamped_cmd_vel: true
+    smoothing_frequency: 20.0
+    # OPEN_LOOP은 취소 뒤 자기 직전 출력에서부터 감속하므로 0이 아닌 꼬리가 남는다.
+    # D의 stop_evidence가 이 꼬리를 분류한다. CLOSED_LOOP 전환은 별도 비교 후 결정.
+    feedback: OPEN_LOOP
+    max_velocity: [0.12, 0.0, 0.40]
+    min_velocity: [0.0, 0.0, -0.40]
+    max_accel: [0.5, 0.0, 1.0]
+    max_decel: [-0.5, 0.0, -1.0]
+    velocity_timeout: 0.2
+    stamp_smoothed_velocity_with_smoothing_time: false
+  collision_monitor:
+    enable_stamped_cmd_vel: true
+    cmd_vel_in_topic: cmd_vel_smoothed
+    cmd_vel_out_topic: cmd_vel
+  docking_server:
+    enable_stamped_cmd_vel: true
+  planner_server:
+    planner_plugins: [GridBased]
+    GridBased:
+      plugin: nav2_navfn_planner::NavfnPlanner
+      use_astar: false
+      tolerance: 0.5
+      allow_unknown: true
+  amcl:
+    base_frame_id: base_footprint
+    odom_frame_id: odom
+    global_frame_id: map
+    scan_topic: scan
+    # 시작 위치는 운영자가 HOME에서 2D Pose Estimate로 지정한다.
+    set_initial_pose: false
+    laser_max_range: 8.0
+    laser_min_range: 0.16
+  local_costmap:
+    robot_radius: 0.22  # [미확인] 상판 장착 후 실제 외곽으로 교체
+  global_costmap:
+    robot_radius: 0.22  # [미확인]
+
+# 이 노드들은 실차에서 'cmd_vel' 외의 이름을 쓰면 안 된다.
+remaps:
+  docking_server: {cmd_vel: cmd_vel_nav}
