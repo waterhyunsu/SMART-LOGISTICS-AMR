@@ -1,16 +1,19 @@
 """Run a fixed synthetic goal with an optional separate HOME leg. The only output endpoint is a local Gazebo bridge."""
 import argparse
+from contextlib import contextmanager, nullcontext
+import gc
 import json
 from math import atan2, cos, hypot, isfinite, remainder, sin, tau
 import os
 from pathlib import Path
 import signal
+import threading
 import subprocess
-from time import monotonic
+from time import monotonic, time_ns
 from uuid import uuid4
 
 from .isolation import require_isolation
-from .session import Session, World, ZERO, milliseconds, within_limits
+from .session import CircuitSession, Session, World, ZERO, milliseconds, within_limits
 
 WORLD = Path(__file__).with_name('world.launch.py')
 GOAL = (1.15, .42)
@@ -67,7 +70,8 @@ def endpoints(node):
 
 
 def seconds(stamp):
-    return stamp.sec + stamp.nanosec * 1e-9
+    # Match now() exactly, including a first command in the goal's clock tick.
+    return (stamp.sec * 1_000_000_000 + stamp.nanosec) * 1e-9
 
 
 class Paths:
@@ -116,6 +120,19 @@ def guarded_spin(session, spin, now, zero):
         zero()
 
 
+@contextmanager
+def admission(circuit, session, now, zero):
+    """Serialize with dashboard stop. Never renew a lease while waiting for the lock."""
+    with circuit.lock if circuit else nullcontext():
+        if circuit and circuit.stop.is_set():
+            zero()
+            raise RuntimeError('dashboard stop')
+        active = session.check(monotonic(), now(), phase='before_send')
+        if not active:
+            zero()
+        yield active
+
+
 def command_clock(node, origin, session, now, zero):
     """Keep full identity checks even after a timeout or simulated loss."""
     active = session.started and not session.reason
@@ -126,6 +143,8 @@ def command_clock(node, origin, session, now, zero):
     wall, sim = monotonic(), now()
     if active:
         session.timing['graph_ms'] = milliseconds(wall - start)
+        session.timing['max_graph_ms'] = max(session.timing.get('max_graph_ms', 0.),
+                                             session.timing['graph_ms'])
     if origin != current:
         raise RuntimeError('velocity graph changed')
     if active and not session.reason and not session.check(wall, sim, phase='after_graph'):
@@ -143,7 +162,7 @@ def arrival_error(position, heading, target, yaw, round_trip):
     return distance, angle
 
 
-def verify(node, process, interrupt, round_trip=False):
+def verify(node, process, interrupt, round_trip=False, circuit=None):
     if interrupt and round_trip:
         raise ValueError('interrupted sessions cannot have a return leg')
     import rclpy
@@ -153,12 +172,12 @@ def verify(node, process, interrupt, round_trip=False):
     from lifecycle_msgs.srv import GetState
     from nav2_msgs.action import NavigateToPose
     from nav2_msgs.srv import ManageLifecycleNodes
-    from nav_msgs.msg import Odometry
+    from nav_msgs.msg import Odometry, Path as NavPath
     from rclpy.action import ActionClient
     from rclpy.qos import qos_profile_action_status_default, qos_profile_sensor_data
     from sensor_msgs.msg import Imu, LaserScan
 
-    session = Session()
+    session = CircuitSession() if circuit else Session()
     paths = Paths()
     output = node.create_publisher(Twist, OUTPUT, 1)
     client = ActionClient(node, NavigateToPose, '/navigate_to_pose')
@@ -206,7 +225,7 @@ def verify(node, process, interrupt, round_trip=False):
             session.sample(topic, monotonic(), seconds(msg.header.stamp), stopped=stopped)
         return receive
 
-    def command(msg):
+    def command(msg, info):
         nonlocal shutdown_rejected
         if not handle:
             # After the final goal shutdown still spins the executor. Count
@@ -216,6 +235,8 @@ def verify(node, process, interrupt, round_trip=False):
                     raise RuntimeError('nonzero command between goals')
                 shutdown_rejected += 1
             return
+        if circuit:
+            session.observe_command(monotonic(), time_ns(), now(), seconds(msg.header.stamp), info)
         wall, sim = command_clock(node, origin, session, now, zero)
         if (interrupt and writes and wall - writes[0][0] >= 1.5
                 and sim - writes[0][1] >= 1.15):
@@ -234,8 +255,10 @@ def verify(node, process, interrupt, round_trip=False):
             output.publish(Twist())
             raise RuntimeError('command timestamp rejected')
         if pair != ZERO:
-            writes.append((wall, sim, *pair))
-            output.publish(msg.twist)
+            with admission(circuit, session, now, zero) as active:
+                if active:
+                    output.publish(msg.twist)
+                    writes.append((wall, sim, *pair))
         else:
             if (lost and (v.x, w.z) != ZERO and within_limits((v.x, w.z))
                     and stamp > session.last_command[1] and -.01 <= sim-stamp < .15
@@ -251,11 +274,22 @@ def verify(node, process, interrupt, round_trip=False):
             raise RuntimeError('invalid world orientation')
         world_yaw = atan2(2 * (q.w*q.z + q.x*q.y), 1 - 2 * (q.y*q.y + q.z*q.z))
         p, v = msg.pose.pose.position, msg.twist.twist
+        if circuit:
+            circuit.record(seconds(msg.header.stamp), p.x, p.y, world_yaw, v.linear.x)
         world.record(monotonic(), seconds(msg.header.stamp), p.x, p.y,
                      hypot(v.linear.x, v.linear.y), abs(v.angular.z))
 
     for topic, kind in (('imu', Imu), ('odom', Odometry), ('scan', LaserScan)):
         node.create_subscription(kind, '/' + topic, watch(topic), qos_profile_sensor_data)
+    if circuit:
+        node.create_subscription(NavPath, '/plan', circuit.plan, 5)
+        from nav_msgs.msg import OccupancyGrid
+        from rclpy.qos import DurabilityPolicy, QoSProfile
+        from .circuit import AMCL_MAP, refine_grid
+        map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        localization_map = node.create_publisher(OccupancyGrid, AMCL_MAP, map_qos)
+        node.create_subscription(OccupancyGrid, '/map',
+                                 lambda msg: localization_map.publish(refine_grid(msg)), map_qos)
     node.create_subscription(Odometry, TRACK, measure, qos_profile_sensor_data)
     node.create_subscription(GoalStatusArray, PATH_STATUS, paths.record,
                              qos_profile_action_status_default)
@@ -264,6 +298,9 @@ def verify(node, process, interrupt, round_trip=False):
     def wait(predicate, timeout, label):
         deadline = monotonic() + timeout
         while not predicate():
+            if circuit and circuit.stop.is_set():
+                zero()
+                raise RuntimeError('dashboard stop')
             if process.poll() is not None or monotonic() >= deadline:
                 raise RuntimeError(f'{label} timeout, stop={session.reason}, '
                                    f'streams={list(session.samples)}, writes={len(writes)}')
@@ -300,7 +337,10 @@ def verify(node, process, interrupt, round_trip=False):
         if (not origin or origin != endpoints(node) or not settled(0)
                 or not session.begin(monotonic(), now())):
             raise RuntimeError('unsafe simulation start')
-        sent = client.send_goal_async(goal)
+        with admission(circuit, session, now, zero) as active:
+            if not active:
+                raise RuntimeError('simulation expired before goal dispatch')
+            sent = client.send_goal_async(goal)
         wait(sent.done, 5, 'accept')
         handle = sent.result()
         if not handle.accepted or origin != endpoints(node) or not session.check(monotonic(), now()):
@@ -310,16 +350,21 @@ def verify(node, process, interrupt, round_trip=False):
             raise RuntimeError('invalid or repeated NavigateToPose goal ID')
         goal_ids.add(identifier)
         result = handle.get_result_async()
-        wait(lambda: result.done() or session.reason, 28, 'motion')
+        wait(lambda: result.done() or session.reason, session.goal_timeout + 3, 'motion')
         stopped_at = monotonic()
         session.stop('result')
         session.stopped = 0
         output.publish(Twist())
         required = set()
-        if interrupt:
-            if session.reason != 'command' or not lost or stopped_at - writes[-1][0] > .25:
+        # A host-time interruption ends this session irreversibly. The circuit
+        # may offer a *new* action only after both actions acknowledge cancel.
+        stalled = (circuit is not None and not result.done()
+                   and session.host_stall() and not circuit.stop.is_set())
+        if interrupt or stalled:
+            if interrupt and (session.reason != 'command' or not lost or stopped_at - writes[-1][0] > .25):
                 raise RuntimeError(f'unexpected stop during silence: {session.reason}')
-            wait(lambda: rejected, 2, 'reconnection refused')
+            if interrupt:
+                wait(lambda: rejected, 2, 'reconnection refused')
             required = paths.active()
             if not required:
                 raise RuntimeError('missing live FollowPath goal before cancellation')
@@ -334,12 +379,17 @@ def verify(node, process, interrupt, round_trip=False):
         if reply.result.error_code != 0:
             raise RuntimeError('navigation action reported an error')
         status = reply.status
-        if status != (GoalStatus.STATUS_CANCELED if interrupt else GoalStatus.STATUS_SUCCEEDED):
+        if status != (GoalStatus.STATUS_CANCELED if interrupt or stalled else GoalStatus.STATUS_SUCCEEDED):
             raise RuntimeError(f'unexpected result: {status}')
         wait(lambda: paths.finished(status, required), 3, 'FollowPath terminal state')
         wait(lambda: settled(stopped_at), 4, 'stationary')
         if not paths.finished(status, required):
             raise RuntimeError('unexpected FollowPath after terminal state')
+        if stalled:
+            if origin != endpoints(node):
+                raise RuntimeError('graph changed during cancellation')
+            handle = result = None
+            return None
         if not writes or not world.moved(writes[0][0], lost[0] if lost else stopped_at):
             raise RuntimeError('no independent evidence of motion')
         if not interrupt:
@@ -368,7 +418,55 @@ def verify(node, process, interrupt, round_trip=False):
         states(State.PRIMARY_STATE_ACTIVE)
         wait(manager.service_is_ready, 5, 'manager')
         origin = endpoints(node)
-        if round_trip:
+        if circuit:
+            circuit.state['status'] = 'READY'
+            wait(circuit.start.is_set, 120, 'dashboard start')
+            circuit.state['status'] = 'RUNNING'
+            for index, name in enumerate(circuit.state['route'][1:], 1):
+                phase = name
+                # Collect cyclic ROS objects while stationary, before fresh samples.
+                gc.collect()
+                x, y, yaw = circuit.points[name]
+                start_wall, start_sim = monotonic(), now()
+                for attempt in range(3):
+                    # Each attempt must supply its own independent motion evidence.
+                    writes, lost, rejected = [], [], []
+                    session = CircuitSession()
+                    since = monotonic()
+                    wait(lambda: monotonic()-since >= .5 and settled(since), 5, name+' readiness')
+                    if circuit.stop.is_set():
+                        raise RuntimeError('dashboard stop')
+                    # Keep the original per-leg time cap, including approval waits.
+                    remaining = CircuitSession.goal_timeout - max(
+                        monotonic() - start_wall, now() - start_sim)
+                    if remaining <= 0:
+                        raise RuntimeError('circuit deadline')
+                    session.goal_timeout = remaining
+                    print('SIM leg', name, attempt+1, flush=True)
+                    outcome = run_leg((x, y), yaw)
+                    if outcome is not None:
+                        circuit.legs[name] = outcome
+                        break
+                    with circuit.lock:
+                        circuit.state['interruptions'].append(dict(
+                            leg=name, cause=session.reason, timing=session.timing,
+                            canceled=True, stopped=True, sample=len(circuit.track),
+                            writes=len(writes), follow_path_states=paths.current_states()))
+                        if attempt == 2:
+                            raise RuntimeError('repeated host stalls')
+                        circuit.retry.clear()
+                        circuit.state.update(status='STOPPED', speed=0.,
+                                             reason='지연 정지 · 목표 취소와 정지 확인 완료')
+                    circuit.save()
+                    wait(circuit.retry.is_set, min(30., remaining), 'new SIM request')
+                    circuit.state.update(status='RUNNING', reason='')
+                circuit.legs[name]['end_sample'] = len(circuit.track)
+                circuit.state['index'] = index
+                circuit.save()
+                print('SIM arrived', name, circuit.legs[name]['goal_error_m'], flush=True)
+            report = dict(mode='SIM', legs=circuit.legs)
+            circuit.state['status'] = 'DONE'
+        elif round_trip:
             # Side-facing S1 avoids two near half-turns on the return leg.
             phase = 'S1'
             report = run_leg(SHORT_GOAL, tau / 4)
@@ -393,6 +491,15 @@ def verify(node, process, interrupt, round_trip=False):
         if not future.result().success:
             raise RuntimeError('Nav2 shutdown failed')
         states(State.PRIMARY_STATE_FINALIZED)
+        if circuit:
+            # Drain the second lifecycle manager before terminating the container.
+            localization = node.create_client(
+                ManageLifecycleNodes, '/lifecycle_manager_localization/manage_nodes')
+            wait(localization.service_is_ready, 5, 'localization manager')
+            future = localization.call_async(request)
+            wait(future.done, 12, 'localization shutdown')
+            if not future.result().success:
+                raise RuntimeError('localization shutdown failed')
         report['shutdown_nonzero_rejected'] = shutdown_rejected
         return report
     except Exception as exc:
@@ -407,6 +514,38 @@ def verify(node, process, interrupt, round_trip=False):
             handle.cancel_goal_async()
 
 
+def start_gazebo(launch, circuit, log):
+    sdf = circuit.config.with_name('trial.sdf')
+    until = monotonic() + 10.
+    while not sdf.exists():
+        if launch.poll() is not None or monotonic() > until:
+            raise RuntimeError('missing circuit world')
+        threading.Event().wait(.05)
+    return subprocess.Popen(['gz', 'sim', '-s', '-r', '--headless-rendering', str(sdf)],
+                            start_new_session=True, stdout=log, stderr=log)
+
+
+def stop_gazebo(server):
+    """The ROS bridge has closed. Stop only this private Gazebo partition."""
+    try:
+        if server.poll() is not None:
+            raise RuntimeError('Gazebo exited early')
+        result = subprocess.run(
+            ['gz', 'service', '-s', '/server_control', '--reqtype', 'gz.msgs.ServerControl',
+             '--reptype', 'gz.msgs.Boolean', '--timeout', '2000', '--req', 'stop: true'],
+            check=True, capture_output=True, text=True, timeout=6)
+        if 'data: true' not in result.stdout or server.wait(timeout=8) != 0:
+            raise RuntimeError('Gazebo did not exit cleanly')
+    finally:
+        if server.poll() is None:
+            os.killpg(server.pid, signal.SIGINT)
+            try:
+                server.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                os.killpg(server.pid, signal.SIGKILL)
+                server.wait(timeout=4)
+
+
 def main():
     import rclpy
     from rclpy.parameter import Parameter
@@ -416,7 +555,18 @@ def main():
     mode.add_argument('--round-trip', action='store_true',
                       help='after a confirmed stop, send a new synthetic HOME goal')
     parser.add_argument('--log', type=Path, required=True)
+    mode.add_argument('--circuit', nargs=3, type=Path, metavar=('MAP', 'DRAFT', 'PRIVATE_DIR'))
+    parser.add_argument('--obstacle', type=float, nargs=5, metavar=('X', 'Y', 'DX', 'DY', 'HEIGHT'))
     args = parser.parse_args()
+    if args.obstacle and not args.circuit:
+        parser.error('obstacle needs a circuit')
+    circuit = None
+    if args.circuit:
+        from .circuit import Circuit
+        if args.log.resolve().parent != args.circuit[2].resolve():
+            parser.error('keep the circuit log in the private output directory')
+        circuit = Circuit(*args.circuit, args.obstacle)
+        args.round_trip = True
     os.environ['GZ_PARTITION'] = 'guard_sim_' + uuid4().hex
     require_isolation()
     rclpy.init(args=[])
@@ -429,18 +579,40 @@ def main():
                 raise RuntimeError('simulation domain is already occupied')
         with args.log.open('x') as log:
             env = dict(os.environ, MOVEIT_GUARD_ROUND_TRIP='1' if args.round_trip else '0')
+            env.pop('MOVEIT_CIRCUIT_CONFIG', None)
+            if circuit:
+                env['MOVEIT_CIRCUIT_CONFIG'] = str(circuit.config.resolve())
             p = subprocess.Popen(['ros2', 'launch', str(WORLD)], stdout=log, stderr=log,
                                  env=env, start_new_session=True)
+            gazebo = None
             try:
-                evidence = verify(node, p, args.interrupt, args.round_trip)
+                if circuit:
+                    gazebo = start_gazebo(p, circuit, log)
+                server = circuit.serve() if circuit else None
+                try:
+                    evidence = verify(node, p, args.interrupt, args.round_trip, circuit)
+                except Exception as exc:
+                    if circuit:
+                        circuit.state.update(status='FAILED', reason=str(exc))
+                    raise
+                finally:
+                    if circuit:
+                        circuit.save()
+                        threading.Event().wait(2.)
+                        server.shutdown()
+                        server.server_close()
             finally:
-                if p.poll() is None:
-                    p.send_signal(signal.SIGINT)
-                    try:
-                        p.wait(timeout=18)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(p.pid, signal.SIGTERM)
-                        p.wait(timeout=8)
+                try:
+                    if p.poll() is None:
+                        p.send_signal(signal.SIGINT)
+                        try:
+                            p.wait(timeout=18)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(p.pid, signal.SIGTERM)
+                            p.wait(timeout=8)
+                finally:
+                    if gazebo is not None:
+                        stop_gazebo(gazebo)
         launch_log = args.log.read_text(errors='replace')
         if p.returncode or '[ERROR]' in launch_log:
             raise RuntimeError('simulation launch or node error, inspect the trial log')

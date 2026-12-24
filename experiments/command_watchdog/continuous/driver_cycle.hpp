@@ -52,6 +52,8 @@ class DriverCycle {
 
 public:
   explicit DriverCycle(Binding binding) : session_(std::move(binding)) {}
+  DriverCycle(Binding binding, LegPlan plan)
+    : session_(std::move(binding), std::move(plan)) {}
   void revoke() { revoked_.store(true); }
   State state() const { return revoked_.load() ? State::ended : session_.state(); }
   Reason reason() const { return session_.reason(); }
@@ -79,6 +81,7 @@ public:
     // advance() can replace its command or enter the stopped state.
     const bool was_driving = session_.state() == State::driving;
     const auto previous_command = session_.command_;
+    const auto previous_plan_stamp = session_.plan_stamp_;
     try {
       const bool ok = device.write_guarded([&](uint8_t * bytes) {
         std::memset(bytes, 0, 24);
@@ -121,6 +124,8 @@ public:
       if (last_ack_.mono && completed.mono - last_ack_.mono >= Session::period)
         return fail(device);
       if (nonzero && revoked_.load()) return fail(device, Reason::interlock);
+      if (was_driving && !session_.plan_current(completed, previous_plan_stamp))
+        return fail(device, Reason::plan);
       if (was_driving && !previous_command.current(completed))
         return fail(device, Reason::timeout);
       if (was_driving && !session_.motion_current(completed))

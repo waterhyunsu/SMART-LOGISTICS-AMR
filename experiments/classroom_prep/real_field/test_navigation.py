@@ -78,6 +78,14 @@ def initial_observation(stamp, revision, pose):
         odom_gid=b'o' * 16)
 
 
+@pytest.mark.parametrize('now, valid', [
+    (9.999999999, False), (10., True), (10.179999999, True),
+    (10.18, False), (10.180000001, False), (float('nan'), False)])
+def test_observation_expires_at_180ms(now, valid):
+    obs = initial_observation(10., 'v', TARGETS['HOME'])
+    assert obs.valid(now, 'v') is valid
+
+
 class Trial:
     def __init__(self, path, targets=TARGETS):
         self.points = targets

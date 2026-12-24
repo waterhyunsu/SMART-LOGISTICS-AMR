@@ -78,3 +78,40 @@ python3 -m experiments.nav2_guard_sim.trial --round-trip --log "$work/round.log"
 실행기는 매번 임의의 Gazebo 파티션을 만들고 처음 3초간 다른 ROS 노드가 보이면 거부한다. `use_sim_time`만으로 격리하지 않는다. VM의 처리 여유를 위해 물리 엔진의 실시간 배율 목표를 0.8로 설정했다. 지연으로 검사에 실패하면 로그와 부하를 먼저 확인한다.
 
 **적용 범위**는 공개 SIM 한 구간의 속도 전달과 정지·잠금이다. 공통 Nav2 설정, 기존 MPPI 비교 결과, 펌웨어, 기본 브링업을 바꾸지 않는다. 실제 적용에는 C·D의 기체별 구동·통신·제동 검토와 별도 실험이 필요하다. 실차 연속 주행 승인이나 실기 제동 시간의 근거로 사용하지 않는다.
+
+## 비공개 지도에서 5개 지점 순환
+
+`--circuit`은 별도 로컬 SIM 화면에서 한 번 출발시켜 HOME → S1 → S2 → G1 → G2 → HOME을 검증한다. A의 Gazebo 전용 화면이며 E의 운영 화면, 물류 상태 처리, 실차 승인 경로와 분리되어 있다. 저장소 밖에 원본 지도와 [후보 JSON](../classroom_prep/map/README.md)을 준비한다. 위와 동일하게 Jazzy를 불러온 후 저장소 루트에서 실행한다.
+
+```bash
+umask 077
+unset ROS_STATIC_PEERS ROS_DISCOVERY_SERVER ROS_LOCALHOST_ONLY GZ_RELAY FASTRTPS_DEFAULT_PROFILES_FILE FASTDDS_DEFAULT_PROFILES_FILE FASTDDS_ENVIRONMENT_FILE ROS_SUPER_CLIENT
+export ROS_DOMAIN_ID=72 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST RMW_IMPLEMENTATION=rmw_fastrtps_cpp SKIP_DEFAULT_XML=1 GZ_IP=127.0.0.1
+export PYTHONPATH="$PWD:$PYTHONPATH"
+# MAP, DRAFT는 비공개 입력 파일, OUT은 아직 없는 새 디렉터리의 절대경로
+export ROS_LOG_DIR="$OUT/log" ROS_HOME="$OUT/ros"
+python3 -m experiments.nav2_guard_sim.trial --log "$OUT/stack.log" --circuit "$MAP" "$DRAFT" "$OUT"
+# 종료 코드 0 확인 후 분석
+python3 -m experiments.nav2_guard_sim.audit_circuit "$OUT/result.json"
+```
+
+- 출력되는 루프백 URL을 같은 VM의 브라우저에서 열고 출발 대기 후 120초 이내에 주행 시작을 누른다. 사용자가 좌표나 속도를 지정할 수 없다. 페이지를 닫으면 주행이 자동으로 취소되지 않는다. 정지 버튼은 시험 전체를 중단한다. 완료 화면 후 종료 로그와 프로세스 종료 코드까지 대조한다. 지도 복사본, 경로, 화면, 로그는 공개하지 않는다.
+- 박스를 시험하려면 위 실행에 `--obstacle X Y 폭 깊이 높이`를 추가한다. 중심 X·Y 및 세 변은 지도 축 기준 m다. 점유 셀만 벽으로 만들고 박스는 Gazebo에만 둔다. 미확인 영역은 NavFn에서 금지한다. AMCL로 위치를 추정하고 NavFn Dijkstra가 전역 경로를 갱신한다. RPP는 지역 비용 지도에서 충돌을 검사하며 경로를 추종한다. RPP가 독자적으로 우회 경로를 탐색하는 실험은 아니다.
+- 연속 구간에만 목표당 75초를 적용한다. 제어 25Hz, 평활화 50Hz, 오도메트리·IMU 100Hz를 물리 갱신 간격 10ms의 정수배 주기로 맞췄다. 목표 실시간 배율 1.0, AMCL 빔 건너뛰기와 정차 허용값 0.020m·0.04rad를 사용한다. 최종 판정은 Gazebo 월드의 별도 관측으로 0.08m·0.10rad 이내여야 한다. 기존 두 시계의 명령 만료와 정지·하위 목표 종료 검사는 유지한다.
+- AMCL용 `/guard_sim/likelihood_map`은 정적 `/map`의 각 셀을 가로·세로 4분할해 같은 값을 복제한다. 원점, 물리 범위와 미확인 셀을 보존한다. 거리장 계산에 쓰는 격자를 세분화할 뿐 원본 측량 정밀도는 그대로다. 원본 파일과 전역 계획 지도는 바꾸지 않는다. Gazebo의 월드 자세는 오차 판정에만 사용한다.
+- HOME 도착 직전 방향을 반복 수정한 사례가 있어 SIM의 RPP 회전 가속도 설정을 0.8rad/s²로 낮췄다. 임시 행동 트리에서 1Hz마다 목표가 바뀌지 않았고 map 좌표계에서 목표와 8cm 이내이며 기존 경로가 유효한 경우만 경로를 유지한다. 조건이 맞지 않으면 기존 계획기로 다시 계산한다. 8cm는 경로 교체를 판단하는 범위다. 실제 도착에는 기존 FollowPath 성공과 정지·월드 오차 검사를 모두 요구한다.
+- 분석기는 월드 표본의 누적 이동과 회전량, 표본별 거리/0.03과 회전량/0.10 중 큰 값을 합한 낙관적 소요 시간을 계산한다. 이 값도 105초 이상이면 거리 제한만 바꿔서는 같은 동선을 재현할 수 없다. 박스 거리는 표본의 기체 중심과 박스 사이 거리다. 외곽·배선 여유나 실제 제동 거리를 의미하지 않는다. 실행 가능한 설정이나 승인을 생성하지 않는다.
+
+### 반복 실행과 지연 구분
+
+같은 환경에서 Playwright와 Chromium을 준비한다. 좌표와 출력 위치는 비공개로 둔다. `SERIES`는 새 디렉터리이고 `X`, `Y`는 S2 → G1의 박스 없는 주행 궤적 위에 있는 시험용 중심 좌표다.
+
+```bash
+python3 -m experiments.nav2_guard_sim.repeat "$MAP" "$DRAFT" "$SERIES" \
+  --obstacle "$X" "$Y" 0.5 0.5 0.5
+```
+
+- 빈 경로와 박스를 번갈아 두 번씩 실행한다. 매번 새 Gazebo 파티션에서 실제 Chromium 화면을 눌러 시작한다. 첫 중단에서 실패하는 것이 기본이다. 각 회차의 5개 목표, 도착과 정지, 종료 코드, 로그 오류와 [구간 한도 추정](../classroom_prep/real_field/budget_trace.py)을 대조한다. 각 쌍에서 S2 → G1의 월드 중심 궤적이 원래 박스 면적을 통과했고 설치 후 비켜 갔는지 검사한다. 충돌 여유를 보증하는 시험은 아니다.
+- `--recover`를 붙인 별도 시험에서는 단조 시계 기한이 만료되고 해당 SIM 시각 기준으로 50ms 이상 여유가 있던 지연을 구분한다. 0 출력, 기존 NavigateToPose와 활성 FollowPath의 취소·종료, 오도메트리와 월드 정지를 확인한 경우에만 화면에 새 요청을 허용한다. 브라우저가 해당 차례의 요청 버튼을 한 번 누른다. 최대 2번까지 같은 목적지를 새 목표 ID로 요청하며 구간 기한과 전체 궤적은 초기화하지 않는다. 각 시도는 자기 명령과 이동 기록만 사용한다. 운영 관제나 REAL에서 자동 재시작하지 않는다.
+- `result.json`의 `state.interruptions`에는 중단한 구간, 표본 위치, 지연 수치와 종료 근거가 남는다. 복구 후 완료는 무중단 성공과 구분한다. 구간별 `timing`의 최대 명령 갱신 간격, 경로 조회, DDS 발행~수신, 수신~콜백 지연을 분리했다. DDS 시각은 제공되는 경우 진단에만 쓰고 명령의 원본 시각과 유효시간을 바꾸지 않는다.
+- Gazebo는 실행기가 직접 관리한다. 마지막 정지 이후 Nav2와 위치 추정을 종료하고 ROS 브리지를 닫은 뒤 해당 파티션의 Gazebo 서버를 종료한다. 프로세스 오류가 발생하면 화면에서 복귀가 확인돼도 실패다.
