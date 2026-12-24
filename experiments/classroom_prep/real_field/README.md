@@ -52,7 +52,7 @@ DB는 모드와 지도·지점 버전별로 분리한다. 식별값이 없거나
 
 ## A·E 서버 연결 준비
 
-[FieldTransport](control_transport.py)는 E의 `HttpNavigationClient`에 주입하는 선택형 서버 간 연결이다. 같은 PC의 해당 포트에서 네 가지 API만 허용한다. 첫 호출 전과 각 context 조회 때 A의 모드와 버전을 대조한다. 토큰은 브라우저, URL, 저장소에 넣지 않는다. 승인되지 않은 요청, 인증 만료, 불확실한 결과는 자동으로 재전송하지 않는다.
+[FieldTransport](control_transport.py)는 E의 `HttpNavigationClient`에 주입하는 선택형 서버 간 연결이다. 같은 PC의 해당 포트에서 네 가지 API만 허용한다. 제출·조회·취소 각각의 직전에 인증한 context로 A의 모드와 지도 버전을 대조한다. 이동 중 ready=false여도 동일 명령 조회·취소는 가능하다. 응답 유실 뒤 임의 재전송은 하지 않는다. 토큰은 브라우저, URL, 저장소에 넣지 않는다. 승인되지 않은 요청, 인증 만료, 불확실한 결과는 자동으로 재전송하지 않는다.
 
 ```python
 # E 서버 프로세스 안에서만 구성한다. 연결 시험 모드는 BENCH다.
@@ -85,3 +85,19 @@ timeout 95s python3 -m experiments.classroom_prep.real_field.bench_navigator --a
 
 
 `--all-targets`는 합성 지점 네 곳에 대해 각각 새 장부로 한 번씩 왕복하고 S1 취소 1회를 확인한다. `--draft "$map_yaml" "$draft"`는 같은 격리 환경에서 원본과 대조한 짧은 지점 후보를 사용한다. 두 옵션 모두 실제 경로를 계획하지 않는다. Nav2에 전달된 좌표와 방향, 명령·종료 상태를 검증한다. 거리가 긴 배치는 [지도 계획 전용 검사](../map/README.md)로 확인한다.
+
+## 실패·정지·진행 관측을 분리해서 재현하기
+
+Jazzy 빌드 후 위 검사 환경에서 실행한다. D의 관측기와 C++ 도구는 아래 선택 검사에만 필요하다.
+
+```bash
+export PYTHONPATH="$PWD/ros2_ws/src/amr_navigation:$PYTHONPATH"
+python3 -m experiments.classroom_prep.real_field.bench_navigator --abort
+MOVEIT_GID_BENCH=1 python3 -m pytest -qs experiments/classroom_prep/real_field/test_gid_bench.py
+python3 -m pytest -q experiments/classroom_prep/real_field/test_progress.py
+```
+
+- **실패 주입**은 합성 FollowPath 서버가 진행 실패를 반환하게 한다. 상위 NavigateToPose와 하위 FollowPath의 서로 다른 UUID, 양쪽 ABORTED, 합성 양륜 정지 뒤 서버 FAILED, 동일 요청과 재시작 후 재출발 0건을 확인한다. 이 경우의 의도한 목표 실패와 프로세스 비정상 종료를 구분한다.
+- **발행자 검사**는 전용 로컬 도메인 88의 임의 이름공간에서만 동작한다. CMake와 rclcpp로 임시 빌드한 수신기가 같은 메시지에서 읽은 GID와 직렬화 본문을 전용 소켓으로 넘긴다. Python은 경로별 단독 발행자와 대조한 뒤 D의 관측기 콜백 13개에 연결한다. 이름이 같은 발행자 교체·식별값 누락·0 뒤 비영 입력은 REVIEW를 유지한다. 합성 주행 입력만 사용한다. 여러 송신자가 있는 실제 Nav2 경로의 허용 목록과 각 발행자의 역할은 현장에서 확인해야 한다.
+- **진행 관측**은 [progress.py](progress.py)의 ProgressObserver에 목표·계획·지도 버전과 첫 경로·목표를 고정한다. 첫 정지 표본과 실제 재계획 시에만 PlanUpdate를 넣는다. 각 ProgressFrame은 같은 단조 시계에서 시간순으로 짝을 이룬 원본 오도메트리, 발행 명령, 해당 시각의 지도상 위치를 요구한다. 별도 누적 거리와 회전 절댓값, 현재 위치에서 남은 경로를 계산한다. sample 결과는 None인 경우까지 그대로 owner.step의 plan에 넣는다. 누락·모호한 경로·시각 역행을 발견한 뒤 같은 관측기를 다시 사용하지 않는다.
+- 진행 검사의 1Hz 경로와 20Hz 표본은 합성 조건이다. 실제 비동기 스트림 짝짓기, 위치 정합, 지도 여유 검사와 기체 응답은 확인하지 않았다. 현장 v5와 운영 서버의 제한은 유지한다.

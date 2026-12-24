@@ -12,8 +12,8 @@ _ID = r'[A-Za-z0-9_-]{1,64}'
 class FieldTransport(httpx.AsyncBaseTransport):
     """Bind one server process to one loopback session and one expected mode.
 
-    The owner fixes mode, revision and a random token for the lifetime of serve().
-    After a successful handshake, get/cancel need no further readiness check.
+    Each request checks the owner's mode and revision. A busy owner must still
+    accept receipt lookups, duplicate command IDs and cancellation requests.
     """
 
     def __init__(self, port, token, *, mode, revision):
@@ -28,10 +28,30 @@ class FieldTransport(httpx.AsyncBaseTransport):
         self._session = httpx.AsyncClient(
             base_url=self.base_url, headers={'Authorization': 'Bearer ' + token},
             trust_env=False, follow_redirects=False, timeout=2.)
-        self._verified = False
 
     async def aclose(self):
         await self._session.aclose()
+
+    async def _request(self, method, path, **kwargs):
+        try:
+            return await self._session.request(method, path, **kwargs)
+        except httpx.HTTPError:
+            # Do not propagate a second request object containing the bearer token.
+            pass
+        raise httpx.RequestError('field response unconfirmed')
+
+    async def _context(self):
+        response = await self._request('GET', _ROOT + '/context')
+        if response.status_code != 200:
+            raise httpx.RequestError('field handshake failed')
+        try:
+            data = response.json()
+        except (ValueError, RecursionError):
+            raise httpx.RequestError('invalid field context') from None
+        if (not isinstance(data, dict) or data.get('mode') != self._mode
+                or data.get('map_revision') != self._revision):
+            raise httpx.RequestError('field mode or revision mismatch')
+        return response
 
     async def handle_async_request(self, request):
         # Never forward arbitrary headers, query strings, addresses or paths.
@@ -50,22 +70,9 @@ class FieldTransport(httpx.AsyncBaseTransport):
         if (not submit and body) or (submit and request.headers.get('content-type') != 'application/json'):
             raise httpx.RequestError('invalid field API input')
 
-        context = path == _ROOT + '/context'
-        if context or not self._verified:
-            self._verified = False
-            response = await self._session.get(_ROOT + '/context')
-            if response.status_code != 200:
-                raise httpx.RequestError('field handshake failed')
-            try:
-                data = response.json()
-            except ValueError:
-                raise httpx.RequestError('invalid field context') from None
-            if (not isinstance(data, dict) or data.get('mode') != self._mode
-                    or data.get('map_revision') != self._revision):
-                raise httpx.RequestError('field mode or revision mismatch')
-            self._verified = True
-        if not context:
-            response = await self._session.request(
+        response = await self._context()
+        if path != _ROOT + '/context':
+            response = await self._request(
                 method, path, content=body,
                 headers={'Content-Type': 'application/json'} if submit else {})
         if response.status_code not in (200, 404, 409, 422):
