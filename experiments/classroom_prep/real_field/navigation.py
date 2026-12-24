@@ -14,7 +14,7 @@ from mission_manager.navigation_commands import (
     Conditions, NavigationCommands, NavigationError, validate_command, validate_command_id,
 )
 from mission_manager.stop_window import StopWindow
-from .budget_bench import BudgetBench, ROUTE
+from .budget_bench import BudgetBench, ROUTE, sample_current
 
 
 def _valid_gid(gid):
@@ -55,7 +55,7 @@ class Observation:
 
     def valid(self, now, revision):
         return (_valid_gid(self.odom_gid) and self.revision == revision and _valid_pose(self.pose)
-                and type(self.stamp) in (float, int) and 0 <= now - self.stamp < .180
+                and sample_current(now, self.stamp)
                 and type(self.voltage) in (float, int) and 11.20 <= self.voltage <= 13.
                 and type(self.raw_near_hits) is int and self.raw_near_hits == 0
                 and all(v is True for v in (

@@ -64,6 +64,11 @@ def _fresh(now_ns, stamp_ns):
     return 0 < stamp_ns <= now_ns < stamp_ns + 180_000_000
 
 
+def sample_current(now, stamp):
+    """Shared monotonic 180 ms deadline for field observations and plan updates."""
+    return _fresh(_ns(now), _ns(stamp))
+
+
 class BudgetBench:
     """Only valid as BOTH driver and transport on a dedicated BENCH ledger."""
     status_gid = b'b' * 16
@@ -125,7 +130,7 @@ class BudgetBench:
                                 now-self.budget.started, length)
 
     def current(self, now):
-        return self._last is not None and _fresh(_ns(now), _ns(self._last.stamp))
+        return self._last is not None and sample_current(now, self._last.stamp)
 
     def available(self):
         return True

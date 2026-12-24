@@ -1,6 +1,6 @@
 """Run a fixed synthetic goal with an optional separate HOME leg. The only output endpoint is a local Gazebo bridge."""
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import gc
 import json
 from math import atan2, cos, hypot, isfinite, remainder, sin, tau
@@ -120,6 +120,19 @@ def guarded_spin(session, spin, now, zero):
         zero()
 
 
+@contextmanager
+def admission(circuit, session, now, zero):
+    """Serialize with dashboard stop. Never renew a lease while waiting for the lock."""
+    with circuit.lock if circuit else nullcontext():
+        if circuit and circuit.stop.is_set():
+            zero()
+            raise RuntimeError('dashboard stop')
+        active = session.check(monotonic(), now(), phase='before_send')
+        if not active:
+            zero()
+        yield active
+
+
 def command_clock(node, origin, session, now, zero):
     """Keep full identity checks even after a timeout or simulated loss."""
     active = session.started and not session.reason
@@ -178,14 +191,6 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
     phase = 'discovery'
     shutdown_rejected = 0
     world_yaw = None
-
-    def send_active(send, *args):
-        # Serialize admission with POST /stop, even if it arrived mid-callback.
-        with circuit.lock if circuit else nullcontext():
-            if circuit and circuit.stop.is_set():
-                zero()
-                raise RuntimeError('dashboard stop')
-            return send(*args)
 
     def now():
         return node.get_clock().now().nanoseconds * 1e-9
@@ -250,8 +255,10 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
             output.publish(Twist())
             raise RuntimeError('command timestamp rejected')
         if pair != ZERO:
-            send_active(output.publish, msg.twist)
-            writes.append((wall, sim, *pair))
+            with admission(circuit, session, now, zero) as active:
+                if active:
+                    output.publish(msg.twist)
+                    writes.append((wall, sim, *pair))
         else:
             if (lost and (v.x, w.z) != ZERO and within_limits((v.x, w.z))
                     and stamp > session.last_command[1] and -.01 <= sim-stamp < .15
@@ -330,7 +337,10 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
         if (not origin or origin != endpoints(node) or not settled(0)
                 or not session.begin(monotonic(), now())):
             raise RuntimeError('unsafe simulation start')
-        sent = send_active(client.send_goal_async, goal)
+        with admission(circuit, session, now, zero) as active:
+            if not active:
+                raise RuntimeError('simulation expired before goal dispatch')
+            sent = client.send_goal_async(goal)
         wait(sent.done, 5, 'accept')
         handle = sent.result()
         if not handle.accepted or origin != endpoints(node) or not session.check(monotonic(), now()):

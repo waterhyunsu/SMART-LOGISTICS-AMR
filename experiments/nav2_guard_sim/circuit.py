@@ -210,6 +210,7 @@ class Circuit:
                         or self.headers.get('Content-Length','0') != '0'
                         or 'Transfer-Encoding' in self.headers):
                     return self.reply(403)
+                code = 202
                 with circuit.lock:
                     if self.path == '/stop':
                         circuit.stop.set()
@@ -221,8 +222,8 @@ class Circuit:
                           and not circuit.retry.is_set() and not circuit.stop.is_set()):
                         circuit.retry.set()
                     else:
-                        return self.reply(409)
-                self.reply(202)
+                        code = 409
+                self.reply(code)
 
         server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         host = '127.0.0.1:' + str(server.server_port)

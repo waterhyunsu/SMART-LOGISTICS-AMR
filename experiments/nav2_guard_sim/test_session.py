@@ -285,3 +285,44 @@ def test_host_stall_scope(reason, details, expected):
     s = CircuitSession()
     s.stop(reason, **details)
     assert s.host_stall() is expected
+
+
+@pytest.mark.parametrize('delay, expected', [(.049, True), (.10, False)])
+def test_dashboard_lock_cannot_extend_command_lease(monkeypatch, delay, expected):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from threading import Event
+
+    s = prepared()
+    inputs(s, 1.1)
+    # A 100ms-old header leaves 100ms of wall time for the accepted command.
+    assert s.command(1.1, 1.1, 1., (.1, .2)) != ZERO
+    wall = 1.1
+
+    @contextmanager
+    def dashboard_lock():
+        nonlocal wall
+        wall += delay
+        yield
+
+    monkeypatch.setattr(trial, 'monotonic', lambda: wall)
+    circuit = SimpleNamespace(lock=dashboard_lock(), stop=Event())
+    sent = []
+    with trial.admission(circuit, s, lambda: 1.11, lambda: sent.append(ZERO)) as active:
+        if active:
+            sent.append((.1, .2))
+    assert sent == [(.1, .2) if expected else ZERO]
+    if not expected:
+        assert s.reason == 'command' and s.timing['phase'] == 'before_send'
+
+
+def test_dashboard_stop_blocks_pending_write():
+    from types import SimpleNamespace
+    from threading import Event, Lock
+    circuit = SimpleNamespace(lock=Lock(), stop=Event())
+    circuit.stop.set()
+    sent = []
+    with pytest.raises(RuntimeError, match='dashboard stop'):
+        with trial.admission(circuit, prepared(), lambda: 1., lambda: sent.append(ZERO)):
+            pytest.fail('stop was already accepted')
+    assert sent == [ZERO]
