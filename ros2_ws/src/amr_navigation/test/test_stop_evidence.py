@@ -148,17 +148,40 @@ def test_invalid_inputs_fail_closed():
     assert len(tail.violations) == 2
 
 
-def test_offline_log_classification(tmp_path):
+def test_offline_log_classification():
     from amr_navigation.stop_evidence import classify_rows
     rows = [dict(topic='upstream', received=0., stamp_ns=9, v=.16, w=0.),
-            dict(topic='smoothed', received=.01, stamp_ns=9, v=.16, w=0.),
-            dict(topic='terminal', received=.02, stamp_ns=0, v=0, w=0),
+            dict(topic='checked', received=.01, stamp_ns=9, v=.16, w=0.),
+            dict(topic='terminal', received=.02, stamp_ns=0, v=0, w=0, status=5),
             dict(topic='upstream', received=.03, stamp_ns=10, v=0., w=0.)]
-    rows += [dict(topic='smoothed', received=t, stamp_ns=s, v=v, w=w)
+    rows += [dict(topic='checked', received=t, stamp_ns=s, v=v, w=w)
              for s, v, w, t in ramp(.16, 0., 10, .03)]
-    summary = classify_rows(rows, decel_lin=DECEL_LIN, decel_ang=DECEL_ANG, frequency=HZ)
-    assert summary['smoothed'] == dict(tail_nonzero=6, reached_zero=True, settled=True,
-                                       violations=[])
-    rows.append(dict(topic='smoothed', received=1., stamp_ns=11, v=.05, w=0.))
-    late = classify_rows(rows, decel_lin=DECEL_LIN, decel_ang=DECEL_ANG, frequency=HZ)
-    assert late['smoothed']['violations'] and not late['smoothed']['settled']
+    leg = classify_rows(rows, decel_lin=DECEL_LIN, decel_ang=DECEL_ANG, frequency=HZ)[0]
+    assert leg['tails']['checked'] == dict(tail_nonzero=6, reached_zero=True, settled=True,
+                                           violations=[])
+    assert leg['late_after_window'] == 0
+    rows.append(dict(topic='checked', received=.5, stamp_ns=11, v=.05, w=0.))
+    bad = classify_rows(rows, decel_lin=DECEL_LIN, decel_ang=DECEL_ANG, frequency=HZ)[0]
+    assert bad['tails']['checked']['violations']
+    rows[-1]['received'] = 3.
+    later = classify_rows(rows, decel_lin=DECEL_LIN, decel_ang=DECEL_ANG, frequency=HZ)[0]
+    assert later['late_after_window'] == 1 and not later['tails']['checked']['violations']
+
+
+def test_trace_without_upstream_two_legs():
+    """sim_trace records only the checked input. Two legs: success, then cancel."""
+    from amr_navigation.stop_evidence import classify_rows
+    rows = [dict(topic='checked', received=.0, stamp_ns=5, v=.05, w=.5),
+            dict(topic='terminal', received=.01, stamp_ns=0, v=0, w=0, status=4)]
+    rows += [dict(topic='checked', received=t, stamp_ns=s, v=v, w=w)
+             for s, v, w, t in ramp(.05, .5, 6, .01)]
+    rows += [dict(topic='checked', received=2. + k / 20, stamp_ns=100 + k, v=.16, w=0.)
+             for k in range(5)]
+    rows.append(dict(topic='terminal', received=2.3, stamp_ns=0, v=0, w=0, status=5))
+    rows += [dict(topic='checked', received=t, stamp_ns=s, v=v, w=w)
+             for s, v, w, t in ramp(.16, 0., 200, 2.3)]
+    first, second = classify_rows(rows, decel_lin=DECEL_LIN, decel_ang=DECEL_ANG, frequency=HZ)
+    assert first['tails']['checked']['tail_nonzero'] == 9 and not first['tails']['checked']['violations']
+    assert first['late_after_window'] == 1  # the next leg's first command ends leg 1
+    assert second['tails']['checked']['tail_nonzero'] == 6 and second['late_after_window'] == 0
+    assert not second['tails']['checked']['violations']

@@ -79,11 +79,17 @@ Jazzy velocity_smoother의 동작(소스 기준):
   - `PYTHONPATH=ros2_ws/src/amr_navigation python3 -m pytest -q ros2_ws/src/amr_navigation/test/test_stop_evidence.py ros2_ws/src/amr_navigation/test/test_real_params.py` → 23건 통과
   - 기존 `nav2_guard_sim`, `classroom_prep/map`, `real_field/test_navigation.py`는 Python 3.13에서 179건 통과
   - FastAPI 의존 `real_field` 테스트 2개와 rclpy 의존 기존 D 테스트는 이 환경에 패키지가 없어 실행하지 않았다. **[미확인]**
-- **SIM 재현 (A 또는 D, Jazzy+Gazebo):** 1번 의견대로 입력을 CSV(`topic,received,stamp_ns,v,w`; topic은 upstream/smoothed/checked/terminal)로 남긴 뒤 실행한다:
+- **SIM 재현 (Jazzy+Gazebo, trial.py 수정 없이):**
+  - [sim_trace.py](amr_navigation/sim_trace.py)가 A의 trial을 감싼다. 같은 노드에서 검사 입력(`/guard_sim/checked`)의 헤더 시각·v·w와 목표 종료 상태만 기록한다.
+  - 속도 경로에 노드·발행자·구독자를 추가하지 않아서 trial의 경로 검사가 그대로 유지된다.
   ```bash
-  python3 -m amr_navigation.stop_evidence run.csv --decel-lin 0.5 --decel-ang 1.0 --frequency 20
+  export PYTHONPATH="$PWD:$PWD/ros2_ws/src/amr_navigation:$PYTHONPATH"
+  python3 -m amr_navigation.sim_trace --interrupt --log "$work/loss.log" --trace "$work/loss.csv"
+  python3 -m amr_navigation.stop_evidence "$work/loss.csv" --decel-lin 0.5 --decel-ang 1.0 --frequency 20
   ```
-  `tail_nonzero=6`, `reached_zero=true`, `violations=[]`이면 2-2 가설이 맞는 것이다. 위반이 나오면 그 행이 실제 지연 송신 후보다.
+  - 목표마다 `tail_nonzero`, `reached_zero`, `violations`, `late_after_window`를 출력한다.
+  - 마지막 목표가 `tail_nonzero=6`, `reached_zero=true`, `violations=[]`, `late_after_window=0`이면 2-2 가설이 맞는 것이다.
+  - `violations`나 `late_after_window`가 0이 아니면 그 행이 실제 지연 송신 후보다.
 - **아직 못 한 검증:** 정상 도착, 취소, 재승인, 결과 유실, 종료 후 지연 명령, S1 뒤 별도 HOME 복귀를 D 코드와 연결해 Gazebo에서 보는 것. ROS 환경에서 다시 해야 한다. **[미확인]**
 
 ## 5. 도착 설정 검토와 실차 설정안

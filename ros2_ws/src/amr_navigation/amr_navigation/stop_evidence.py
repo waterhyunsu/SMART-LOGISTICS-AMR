@@ -233,32 +233,61 @@ class StopEvidence:
                     tail_counts={n: t.tail for n, t in self.tails.items()}, reasons=reasons)
 
 
-def classify_rows(rows, *, decel_lin, decel_ang, frequency, quiet=None):
-    """Offline check of a recorded run. rows: dicts with topic, received, stamp_ns, v, w.
+def classify_rows(rows, *, decel_lin, decel_ang, frequency, window=1.0):
+    """Offline check of a recorded run, one result per terminal goal.
 
-    topic is 'upstream' (/cmd_vel_nav), 'terminal' (parent result received) or any
-    downstream name such as 'smoothed' or 'checked'. Returns one summary dict.
+    rows: dicts with topic, received, stamp_ns, v, w. topic is 'upstream'
+    (/cmd_vel_nav), 'terminal' (parent result) or a downstream name such as
+    'checked'. Without upstream rows, downstream stamps seen before the
+    terminal plus at most one new stamp after it (the controller's zero on
+    cancel) stand in for upstream. Commands within ``window`` seconds after a
+    terminal belong to its tail; later non-zero rows before the next leg's
+    first command are reported as ``late_after_window``.
     """
-    names = sorted({r['topic'] for r in rows} - {'upstream', 'terminal'}) or ['smoothed']
-    tails = {n: CommandTail(decel_lin, decel_ang, frequency) for n in names}
-    last = 0.
-    for row in sorted(rows, key=lambda r: float(r['received'])):
-        received = float(row['received'])
-        last = max(last, received)
-        if row['topic'] == 'terminal':
-            for tail in tails.values():
-                tail.parent_terminal(received)
-            continue
-        stamp, v, w = int(row['stamp_ns']), float(row['v']), float(row['w'])
-        for name, tail in tails.items():
-            if row['topic'] == 'upstream':
-                tail.upstream(stamp, v, w, received)
-            elif row['topic'] == name:
-                tail.downstream(stamp, v, w, received)
-    quiet = 2. / frequency if quiet is None else quiet
-    return {n: dict(tail_nonzero=t.tail, reached_zero=t.done_at is not None,
-                    settled=t.settled(last + quiet, quiet), violations=t.violations)
-            for n, t in tails.items()}
+    rows = sorted(rows, key=lambda r: float(r['received']))
+    names = sorted({r['topic'] for r in rows} - {'upstream', 'terminal'}) or ['checked']
+    infer = not any(r['topic'] == 'upstream' for r in rows)
+    ends = [i for i, r in enumerate(rows) if r['topic'] == 'terminal']
+    results, begin = [], 0
+    for leg, end in enumerate(ends):
+        t_end = float(rows[end]['received'])
+        nxt = ends[leg + 1] if leg + 1 < len(ends) else len(rows)
+        tails = {n: CommandTail(decel_lin, decel_ang, frequency) for n in names}
+        extra = {n: False for n in names}
+        late = 0
+        for i in range(begin, nxt):
+            row = rows[i]
+            received = float(row['received'])
+            if row['topic'] == 'terminal':
+                if i == end:
+                    for tail in tails.values():
+                        tail.parent_terminal(received)
+                continue
+            stamp, v, w = int(row['stamp_ns']), float(row['v']), float(row['w'])
+            if i > end and received - t_end > window:
+                if v or w:
+                    late += 1
+                    if leg + 1 < len(ends):
+                        break  # the next leg has started
+                continue
+            for name, tail in tails.items():
+                if row['topic'] == 'upstream':
+                    tail.upstream(stamp, v, w, received)
+                elif row['topic'] == name:
+                    if infer and (i < end or (stamp not in tail.upstream_stamps
+                                              and not extra[name])):
+                        if i > end:
+                            extra[name] = True
+                        tail.upstream(stamp, 0. if i > end else v, 0. if i > end else w,
+                                      received if i < end else t_end - 1e-9)
+                    tail.downstream(stamp, v, w, received)
+        last = t_end + window
+        results.append(dict(leg=leg + 1, status=rows[end].get('status', ''), tails={
+            n: dict(tail_nonzero=t.tail, reached_zero=t.done_at is not None,
+                    settled=t.settled(last, 2. / frequency), violations=t.violations)
+            for n, t in tails.items()}, late_after_window=late))
+        begin = end + 1
+    return results
 
 
 def main():
@@ -270,11 +299,13 @@ def main():
     parser.add_argument('--decel-lin', type=float, required=True)
     parser.add_argument('--decel-ang', type=float, required=True)
     parser.add_argument('--frequency', type=float, required=True)
+    parser.add_argument('--window', type=float, default=1.0)
     args = parser.parse_args()
     with open(args.csv, newline='') as source:
         rows = list(csv.DictReader(source))
     print(json.dumps(classify_rows(rows, decel_lin=args.decel_lin, decel_ang=args.decel_ang,
-                                   frequency=args.frequency), ensure_ascii=False))
+                                   frequency=args.frequency, window=args.window),
+                     ensure_ascii=False, indent=1))
 
 
 if __name__ == '__main__':
