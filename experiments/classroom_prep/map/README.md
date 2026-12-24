@@ -33,6 +33,15 @@ python3 -m experiments.classroom_prep.map.draft_points --map "$map_yaml" --draft
 
 지도·플래너 회귀 검사는 `python3 -m pytest -q experiments/classroom_prep/map experiments/path_planner/tests`로 실행한다. Playwright와 Chromium을 갖춘 환경에서는 가로 화면(780×360)에서 다섯 지점 선택, 저장, 재검증도 검사한다.
 
+## A · 시연 후보의 방향별 경로와 관제 표시
+
+`python3 -m experiments.classroom_prep.map.draft_routes "$map_yaml" "$draft" "$dir/routes"`로 저장소 밖의 새 폴더를 만든다. 두 원본의 해시와 다섯 지점을 확인한 뒤 지도 사본과 다음 두 파일을 개인 권한으로 저장한다.
+
+- `scenario.yaml`은 B의 [계획 전용 검사](../../path_planner/README.md)에 넣을 10쌍이다. 양방향 20구간을 각각 계획한다. 시작 방향과 도착 방향은 도 단위로 변환한다. `expect: success`는 검사할 가설이다. 결과는 반드시 저장소 밖의 전용 폴더에 기록한다. 공개 기본 설정은 미확인 셀을 허용하므로 통행 가능 여부는 별도 대조한다.
+- `stops.json`은 E의 `NAV_STOPS_FILE` 표시 형식이다. `revision`은 초안 전용으로 `draft-`로 시작한다. 실측 버전으로 표시하거나 실차 서버에 등록하지 않는다. 원본이나 지점을 수정하면 새 폴더에서 다시 내보낸다.
+
+실측 인수용 `d.json`, `waypoints.yaml`은 생성하지 않는다. 넓은 시연 배치는 계획 전용 검사에서 평가하고, 짧은 왕복만 [격리 BENCH](../real_field/README.md)로 확인한다.
+
 ## D · SIM 지도 파일 확인
 
 [② 고정 보드 우회 지도](../../classroom_sim/2026-12-14/planning/maps/board_detour.yaml)와 [모의 지점](../../classroom_sim/2026-12-14/planning/waypoints.yaml)을 사용한다. 아래 좌표는 SIM 전용이다.

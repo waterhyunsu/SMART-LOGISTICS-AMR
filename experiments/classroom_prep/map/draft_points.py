@@ -56,13 +56,8 @@ def restore(path, draft, xs, ys, mask):
     return points
 
 
-def generate(source, output, previous=None):
-    repo = Path(__file__).resolve().parents[3]
-    resolved = output.resolve()
-    # Other checkouts may have a .git file (linked worktree) or directory.
-    if (output.suffix.lower() != ".html" or resolved.is_relative_to(repo)
-            or any((parent / ".git").exists() for parent in resolved.parents)):
-        raise ValueError("저장소 밖의 새 .html 파일을 지정하세요")
+def load_draft(source, previous=None):
+    """Read only. A draft is never evidence for a field handoff."""
     with open_map(source) as (meta, image, raw, pgm):
         x0, y0, step, ros_step = map_geometry(meta)
         xs = centres(x0, step, ros_step, image.width)
@@ -79,11 +74,21 @@ def generate(source, output, previous=None):
     }
     draft["candidates"] = restore(previous, draft, xs, ys, mask) if previous else {}
     # Keep paths, arbitrary YAML fields and raw comments out of the self-contained page.
-    data = {
+    return {
         "draft": draft, "x": xs, "y": ys, "step": step, "ids": IDS,
         "mask": base64.b64encode(mask).decode("ascii"),
         "example": source.resolve() == EXAMPLE,
     }
+
+
+def generate(source, output, previous=None):
+    repo = Path(__file__).resolve().parents[3]
+    resolved = output.resolve()
+    # Other checkouts may have a .git file (linked worktree) or directory.
+    if (output.suffix.lower() != ".html" or resolved.is_relative_to(repo)
+            or any((parent / ".git").exists() for parent in resolved.parents)):
+        raise ValueError("저장소 밖의 새 .html 파일을 지정하세요")
+    data = load_draft(source, previous)
     template = Path(__file__).with_name("draft_points.html").read_text(encoding="utf-8")
     html = template.replace("/*MAP_DATA*/ null", json.dumps(data, allow_nan=False))
     fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

@@ -68,20 +68,25 @@ def odometry(ns, x=0.):
                            twist=SimpleNamespace(twist=SimpleNamespace(linear=vector, angular=vector)))
 
 
+def initial_observation(stamp, revision, pose):
+    return Observation(
+        stamp=stamp, revision=revision, pose=pose, voltage=11.8,
+        raw_near_hits=0, hw_ready=True, clearance=True, localized=True,
+        navigation_ready=True, continuous_ready=True, brake_verified=True,
+        comm_loss_verified=True, supervised=True, logistics_idle=True,
+        stopped=True, no_active_goal=True, no_pending_dispatch=True, clock_ok=True,
+        odom_gid=b'o' * 16)
+
+
 class Trial:
-    def __init__(self, path):
+    def __init__(self, path, targets=TARGETS):
+        self.points = targets
         self.driver = FakeDriver()
         self.nav = Transport()
         self.now = 10.0
         self.stamp_shift = 0
-        self.data = Observation(
-            stamp=self.now, revision='v', pose=TARGETS['HOME'], voltage=11.8,
-            raw_near_hits=0, hw_ready=True, clearance=True, localized=True,
-            navigation_ready=True, continuous_ready=True, brake_verified=True,
-            comm_loss_verified=True, supervised=True, logistics_idle=True,
-            stopped=True, no_active_goal=True, no_pending_dispatch=True, clock_ok=True,
-            odom_gid=b'o' * 16)
-        self.app = FieldNavigation(path, 'v', TARGETS, self.nav, self.driver,
+        self.data = initial_observation(self.now, 'v', targets['HOME'])
+        self.app = FieldNavigation(path, 'v', targets, self.nav, self.driver,
                                    clock=lambda: self.now, clock_ns=self.ns, bench=True)
         self.tick()
 
@@ -116,7 +121,7 @@ class Trial:
         self.tick()
         assert self.driver.revoked[-1] == self.driver.goal
         assert self.app.get(dest)['state'] == 'NAVIGATING'
-        self.data = replace(self.data, pose=TARGETS[dest])
+        self.data = replace(self.data, pose=self.points[dest])
         self.quiet()
         assert self.app.get(dest)['state'] == 'ARRIVED'
         assert self.driver.goal is None
@@ -487,3 +492,108 @@ def test_halted_tick_retries_failed_stop_without_unlock(t):
     t.tick()
     assert t.nav.canceled and t.nav.sent == [TARGETS['S1']]
     assert t.app.get('S1')['state'] == 'REVIEW'
+
+
+FIVE = dict(TARGETS, S2=(0., .65, 1.), G1=(-.6, .4, -.7), G2=(.1, -.5, -.9))
+
+
+@pytest.mark.parametrize('target', ['S1', 'S2', 'G1', 'G2'])
+def test_one_approved_destination_and_restart_return(tmp_path, target):
+    db = tmp_path/'five.db'
+    t = Trial(db, FIVE)
+    try:
+        assert t.app.context()['waypoints'] == ['S1', 'S2', 'G1', 'G2']
+        t.app.grant(target, target)
+        assert t.app.context()['waypoints'] == [target]
+        other = 'S1' if target != 'S1' else 'G2'
+        with pytest.raises(NavigationError):
+            t.app.submit(target, other, 'v')
+        t.start(target)
+        assert t.app.context()['waypoints'] == []
+        t.finish(target)
+        assert t.nav.sent == [FIVE[target]]
+        assert t.app.context()['waypoints'] == ['HOME']
+        with pytest.raises(NavigationError):
+            t.send(other)
+    finally:
+        t.app.close()
+    u = Trial(db, FIVE)
+    try:
+        u.tick(pose=FIVE[other])
+        with pytest.raises(NavigationError):
+            u.send('HOME')
+        u.data = replace(u.data, pose=FIVE[target])
+        u.tick()
+        assert u.app.submit(target, target, 'v')['state'] == 'ARRIVED'
+        assert not u.nav.sent
+        u.start('HOME')
+        u.finish('HOME')
+        assert u.nav.sent == [FIVE['HOME']]
+        assert u.app.context()['waypoints'] == []
+    finally:
+        u.app.close()
+
+
+@pytest.mark.parametrize('point', [
+    (0., .91, 0.), (0., .16, 1.), (.85, .15, 0.), (.4, .4, 4.),
+])
+def test_all_stops_must_be_distinct_and_in_budget(tmp_path, point):
+    path = tmp_path/'invalid.db'
+    with pytest.raises(ValueError):
+        Trial(path, dict(FIVE, G2=point))
+    assert not path.exists()
+
+
+def test_distance_checked_against_permitted_leg_only(tmp_path):
+    t = Trial(tmp_path/'choice.db', FIVE)
+    try:
+        t.tick(pose=(-.07, 0., 0.))
+        with pytest.raises(NavigationError):
+            t.send('S1')
+        t.start('G2')
+        t.nav.state = 'lost'
+        t.tick()
+        assert t.app.get('G2')['state'] == 'REVIEW'
+        assert not t.app.context()['waypoints']
+    finally:
+        t.app.close()
+
+
+@pytest.mark.parametrize('outcome,state', [('canceled', 'CANCELED'), ('aborted', 'FAILED'),
+                                            ('rejected', 'FAILED')])
+@pytest.mark.parametrize('leg', ['G1', 'HOME'])
+def test_restart_after_failed_leg_cannot_offer_new_destination(tmp_path, outcome, state, leg):
+    db = tmp_path / 'stopped.db'
+    t = Trial(db, FIVE)
+    try:
+        if leg == 'HOME':
+            t.start('G1')
+            t.finish('G1')
+        if outcome == 'rejected':
+            t.send(leg)
+            t.tick()
+        else:
+            t.start(leg)
+        if outcome == 'canceled':
+            t.app.cancel(leg)
+        t.nav.state = outcome
+        t.tick()
+        t.quiet()
+        receipt = t.app.get(leg)
+        assert receipt['state'] == state
+        assert t.app.context()['waypoints'] == []
+    finally:
+        t.app.close()
+
+    # A fresh, otherwise valid HOME observation cannot reopen a failed trial.
+    u = Trial(db, FIVE)
+    try:
+        assert u.app.submit(leg, leg, 'v') == receipt
+        assert not u.app.context()['ready']
+        assert u.app.context()['waypoints'] == []
+        with pytest.raises(NavigationError, match='not_ready'):
+            u.app.grant('new', 'G2')
+        u.tick()
+        assert not u.nav.sent
+    finally:
+        u.app.close()

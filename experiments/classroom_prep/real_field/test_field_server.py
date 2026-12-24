@@ -157,3 +157,20 @@ class TestFieldSession(FieldCase):
                     status = self.session.status()
                     self.assertFalse(status['preview_busy'])
                     self.assertIsNone(status['last_preview'])
+
+
+class FivePointPreview(FieldCase):
+    def test_preview_is_opt_in_and_does_not_dispatch(self):
+        with self.assertRaises(ValueError):
+            self.session.request('G1')
+        session = FieldSession(five_points=True)
+        session.observe(1, 0, True)
+        assert session.status()['temporary_targets'] == ['S1', 'S2', 'G1', 'G2']
+        for key in session.status()['temporary_targets']:
+            request = session.request(key)
+            assert session.take() == request
+            assert session.finish(request, .7, .75)
+            assert session.status()['last_preview']['destination'] == key
+            assert session.status()['motion_authorized'] is False
+        with self.assertRaises(ValueError):
+            session.request('HOME')
