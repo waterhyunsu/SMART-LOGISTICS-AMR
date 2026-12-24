@@ -82,22 +82,38 @@ def find_best_order(
     satisfied=(),
     end=None,
     order_allowed=None,
+    return_to=None,
 ):
+    """Minimize through end, checking any separate return only for feasibility."""
     best = None
+    admissible = False
+    blocked_return = False
     for order in valid_orders(waypoints, prerequisites, satisfied):
         if order_allowed is not None and not order_allowed(order):
             continue
 
+        admissible = True
         try:
             distance = total_distance(order, waypoints, costs, start, end)
         except RouteUnavailable:
             continue
 
+        if return_to is not None:
+            last = end if end is not None else (waypoints[order[-1]] if order else start)
+            if last != return_to:
+                try:
+                    segment_cost(costs, last, return_to)
+                except RouteUnavailable:
+                    blocked_return = True
+                    continue
+
         if best is None or distance < best[1]:
             best = order, distance
 
     if best is None:
-        if order_allowed is not None:
+        if blocked_return:
+            raise RouteUnavailable(f"No reachable route with a separate return to {return_to}")
+        if order_allowed is not None and not admissible:
             raise RouteUnavailable("No reachable route satisfying payload capacity")
         raise RouteUnavailable("No reachable route")
 
