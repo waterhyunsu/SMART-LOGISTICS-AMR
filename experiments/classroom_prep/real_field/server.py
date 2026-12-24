@@ -222,6 +222,9 @@ def serve(session, *, navigation=None):
     """Allocate an ephemeral loopback port and token. No long-running daemon."""
     token = secrets.token_hex(32)
     with socket.socket() as sock:
+        # Linux inherits this on accept. With pre-bound sockets an HTTP
+        # header and its short JSON body can otherwise wait for a delayed ACK.
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.bind(('127.0.0.1', 0))
         config = uvicorn.Config(_app(session, token, navigation=navigation),
                                 access_log=False, log_level='error',

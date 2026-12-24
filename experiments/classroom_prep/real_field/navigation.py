@@ -9,12 +9,14 @@ import math
 import threading
 import time
 from typing import Protocol
+from uuid import uuid4
 
 from mission_manager.navigation_commands import (
     Conditions, NavigationCommands, NavigationError, validate_command, validate_command_id,
 )
 from mission_manager.stop_window import StopWindow
 from .budget_bench import BudgetBench, ROUTE, sample_current
+from .planned_driver import PlannedDriver, Progress
 
 
 def _valid_gid(gid):
@@ -93,6 +95,11 @@ class FieldNavigation:
         if self._replay or type(driver) is BudgetBench:
             if not bench or transport is not driver or set(targets) != set(ROUTE):
                 raise ValueError('expected a single isolated five-stop budget bench')
+        self._mode = 'BENCH' if bench else 'REAL'
+        self._planned = type(driver) is PlannedDriver
+        if self._planned and driver.mode != self._mode:
+            raise ValueError('watchdog mode mismatch')
+        self._needs_plan = self._replay or self._planned
         if not bench:
             if not isinstance(targets, FieldFiles):
                 raise ValueError('REAL needs reconciled field files')
@@ -101,19 +108,21 @@ class FieldNavigation:
         if (not all(_valid_pose(p) for p in self._points.values())
                 or any(math.dist(a[:2], b[:2]) <= .16
                        for a, b in combinations(self._points.values(), 2))
-                or (not self._replay and any(
+                or (not self._needs_plan and any(
                     math.dist(self._points['HOME'][:2], p[:2]) > .90 for p in self._points.values()))):
             raise ValueError('overlapping stops or out-of-budget field pair')
         self._revision = revision
         self._transport, self._driver, self._clock = transport, driver, clock
         self._lock = threading.Lock()
-        self._mode = 'BENCH' if bench else 'REAL'
         self._origin = 'HOME'
         self._choices = ROUTE[1:2] if self._replay else tuple(k for k in self._points if k != 'HOME')
         trial = 'BUDGET' if self._replay else self._mode
         self._obs = self._permit = self._ticket = None
+        self._claiming = False
+        self._claimed_at = None
         self._sent = self._accepted = self._cancel = self._halted = False
         self._revoked = self._stop_pending = False
+        self._early_zero = None
         self._endpoint = False
         self._clock_ns = clock_ns
         self._finished = self._terminal = self._window = None
@@ -137,6 +146,51 @@ class FieldNavigation:
     @property
     def mode(self):
         return self._mode
+
+    def reservation(self):
+        """Immutable local ticket for the ROS loop. Do not await a web reply."""
+        with self._lock:
+            return self._ticket if not self._halted else None
+
+    def reserve_logistics(self, mission_id):
+        """A-only exclusion, never motion permission. Serialize with nav grants."""
+        validate_command_id(mission_id)
+        with self._lock:
+            if (self._ticket or self._ledger.logistics_claim()
+                    or self._permit and self._conditions().approved):
+                raise NavigationError(409, 'owner_busy')
+            if self._origin != 'HOME' or not self._idle_at_origin():
+                raise NavigationError(409, 'not_ready')
+            token = uuid4().hex
+            self._permit = None
+            self._claiming = True
+            try:
+                reason = self._ledger.claim_logistics(mission_id, token)
+            finally:
+                self._claiming = False
+            if reason:
+                raise NavigationError(409, reason)
+            self._claimed_at = self._clock()
+            return token
+
+    def _idle_at_origin(self):
+        return (self._origin in self._points and self._fresh() and self._obs.idle()
+                and self._obs.goal_id is None and self._at(self._origin))
+
+    def finish_logistics(self, mission_id, token, *, reconciled=False):
+        """Require local mission reconciliation and a new idle pose. No HTTP route."""
+        with self._lock:
+            claim = self._ledger.logistics_claim()
+            if (reconciled is not True or not claim or self._ticket or self._origin != 'HOME'
+                    or not self._idle_at_origin()
+                    or claim != {'mission_id': mission_id, 'token': token}):
+                return False
+            if self._claimed_at is None:
+                return self._ledger.confirm_logistics_idle(token)
+            if self._obs.stamp <= self._claimed_at or not self._ledger.release_logistics(token):
+                return False
+            self._claimed_at = None
+            return True
 
     def _queue(self, ticket):
         if self._ticket is not None:
@@ -163,18 +217,17 @@ class FieldNavigation:
                 abs(math.remainder(pose[2] - target[2], math.tau)) <= .10)
 
     def _start_ok(self, target):
-        return (target in self._choices and self._fresh() and self._obs.idle()
-                and self._obs.goal_id is None
-                and self._at(self._origin)
-                and (self._replay or math.dist(self._obs.pose[:2], self._points[target][:2]) <= .90))
+        return (target in self._choices and self._idle_at_origin()
+                and (self._needs_plan or math.dist(self._obs.pose[:2], self._points[target][:2]) <= .90))
 
     def _conditions(self):
         obs = self._obs
         valid = self._fresh()
         grant = self._permit
-        allowed = self._sent or (
+        allowed = self._claiming or self._sent or (
             grant is not None and self._start_ok(grant[1])
-            and 0 <= self._clock() - grant[2] < 2.)
+            and 0 <= self._clock() - grant[2] < 2.
+            and (not self._planned or sample_current(self._clock(), grant[5])))
         return Conditions(map_revision=self._revision, waypoints=tuple(self._points),
                           pose=obs.pose if valid else None, stamp=obs.stamp if valid else None,
                           hardware=valid, navigation=valid, approved=allowed,
@@ -183,19 +236,41 @@ class FieldNavigation:
                           cancel_available=(self._ticket is not None and not self._cancel
                                             and self._terminal is None))
 
-    def grant(self, command_id, waypoint_id, *, plan_id=None, path=None):
+    def _can_prepare(self, waypoint_id):
+        return (not self._ticket and not self._ledger.logistics_claim()
+                and self._start_ok(waypoint_id)
+                and self._ledger.context()['blocked_reason'] not in ('review', 'owner_busy'))
+
+    def can_plan(self, waypoint_id):
+        """Readiness for a local planning action. Does not reserve either slot."""
+        with self._lock:
+            return self._can_prepare(waypoint_id) and not self._conditions().approved
+
+    def grant(self, command_id, waypoint_id, *, plan_id=None, path=None, plan_stamp=None,
+              decided_at=None):
         """Local operator only. A distinct one-use grant is required per leg."""
         validate_command(command_id, waypoint_id, self._revision)
         with self._lock:
-            if (self._ticket or not self._start_ok(waypoint_id)
-                    or self._ledger.context()['blocked_reason'] in ('review', 'owner_busy')):
+            if not self._can_prepare(waypoint_id):
                 raise NavigationError(409, 'not_ready')
-            if self._replay:
+            if self._planned:
+                if (not self._driver.monitor.valid_grant(plan_id, path)
+                        or not sample_current(self._clock(), plan_stamp)):
+                    raise NavigationError(409, 'invalid_plan_binding')
+            elif plan_stamp is not None:
+                raise NavigationError(409, 'invalid_plan_binding')
+            elif self._replay:
                 if not self._driver.valid_grant(plan_id, path):
                     raise NavigationError(409, 'invalid_plan_binding')
             elif plan_id is not None or path is not None:
                 raise NavigationError(409, 'invalid_plan_binding')
-            self._permit = command_id, waypoint_id, self._clock(), plan_id, path
+            now = self._clock()
+            if decided_at is None:
+                decided_at = now
+            elif (not self._planned or type(decided_at) not in (int, float)
+                  or not 0 < decided_at <= now < decided_at + 2.):
+                raise NavigationError(409, 'expired_approval')
+            self._permit = command_id, waypoint_id, decided_at, plan_id, path, plan_stamp
 
     def context(self):
         with self._lock:
@@ -206,6 +281,8 @@ class FieldNavigation:
             elif data['ready'] and self._permit:
                 choices = [self._permit[1]]
             data.update(mode=self._mode, waypoints=choices)
+            if self._ledger.logistics_claim():
+                data.update(ready=False, blocked_reason='owner_busy', waypoints=[])
             if not self._fresh() or data['blocked_reason'] == 'review':
                 data.update(current_pose=None, ready=False)
                 data['waypoints'] = []
@@ -280,14 +357,16 @@ class FieldNavigation:
                 raise RuntimeError('driver reservation not confirmed')
             def admit():
                 if (self._sent or self._cancel or not self._conditions().ready(self._clock())
-                        or (self._replay and not self._driver.current(self._clock()))):
+                        or (self._replay and not self._driver.current(self._clock()))
+                        or (self._planned and not self._driver.current())):
                     return False
                 self._odom_gid, self._status_gid = self._obs.odom_gid, owner
                 self._sent = True
                 return True
 
+            limits = {'leg': self._driver.monitor.budget} if self._planned else {}
             sent = self._transport.send(self._points[ticket.waypoint_id],
-                                        goal_id=gid, admit=admit)
+                                        goal_id=gid, admit=admit, **limits)
             return sent if self._sent else None
 
         if self._ledger.dispatch_queued(ticket, send) != gid:
@@ -364,6 +443,37 @@ class FieldNavigation:
         self._ticket = self._finished = self._window = self._terminal = None
         self._odom_gid = self._status_gid = None
         self._sent = self._accepted = self._cancel = self._revoked = False
+        self._early_zero = None
+
+    def _progress(self, plan, ticket, state):
+        """Never write another heartbeat after a terminal result or revocation."""
+        if (state == 'canceling' and not self._cancel
+                or state == 'pending' and self._accepted
+                or state == 'succeeded' and (
+                    not self._driver.moving or not self._driver.stopped_near(self._obs.pose))):
+            return False
+        if (self._revoked or state not in ('pending', 'active')) and plan is not None:
+            if type(plan) is not Progress or plan.frame.command != (0., 0.):
+                return False
+        if self._revoked:
+            if (self._early_zero is not None and self._terminal is None
+                    and self._clock() - self._early_zero >= 2.):
+                return False
+            return self._driver.observe_stop()
+        if state not in ('pending', 'active'):
+            return True
+        if not self._driver.prepare(plan, ticket, self._obs.pose,
+                                    self._points[ticket.waypoint_id], None):
+            return False
+        if not any(plan.frame.command) and self._driver.moving:
+            # The final zero can precede the action result. Stop immediately
+            # and wait for this UUID only. A transient pause cannot re-arm it.
+            self._driver.revoke(ticket.goal_uuid)
+            self._revoked = True
+            self._early_zero = self._clock()
+            return self._driver.observe_stop()
+        return ((state == 'active' or not any(plan.frame.command))
+                and self._fresh() and self._driver.advance() and self._fresh())
 
     def step(self, observation, *, plan=None):
         """One serialized ROS owner tick. Keep polling even on loss for late cancellation."""
@@ -397,11 +507,21 @@ class FieldNavigation:
                     if (not self._driver.check(plan, ticket, observation.pose,
                                                self._points[ticket.waypoint_id], self._clock())
                             or not self._driver.current(self._clock())
-                            or (not self._sent and self._permit[3:] != (plan.plan_id, plan.path))):
+                            or (not self._sent and self._permit[3:5] != (plan.plan_id, plan.path))):
                         self._hold()
                         return
                 if not self._sent:
                     if self._cancel:
+                        self._hold()
+                    elif self._planned and plan is None:
+                        # An HTTP submission can win the lock between collecting
+                        # observations and step(). Wait only inside the original
+                        # grant for the first measured zero. Nothing is bound.
+                        if not self._conditions().approved:
+                            self._hold()
+                    elif self._planned and not self._driver.prepare(
+                            plan, ticket, observation.pose, self._points[ticket.waypoint_id],
+                            self._permit[3:]):
                         self._hold()
                     else:
                         self._dispatch()
@@ -415,6 +535,9 @@ class FieldNavigation:
                         or observation.odom_gid != self._odom_gid
                         or (self._terminal is not None and state != self._terminal)
                         or observation.goal_id != ticket.goal_uuid):
+                    self._hold()
+                    return
+                if self._planned and not self._progress(plan, ticket, state):
                     self._hold()
                     return
                 if state not in ('pending', 'rejected') and not self._accepted:
@@ -439,4 +562,14 @@ class FieldNavigation:
                 if self._ticket:
                     self._hold()
             finally:
-                self._ledger.close()
+                try:
+                    retire = getattr(self._transport, 'retire', None)
+                    if retire is not None:
+                        retire()
+                finally:
+                    self._ledger.close()
+
+    def halt(self):
+        """Latch on local acquisition failures, before tearing down any servers."""
+        with self._lock:
+            self._hold()

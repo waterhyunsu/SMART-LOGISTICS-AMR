@@ -50,6 +50,14 @@ bool covariance(const std::array<double, N> & c) {
     if (!std::isfinite(c[i]) || (i % stride == 0 && c[i] < 0)) return false;
   return true;
 }
+
+inline void require_imu(const sensor_msgs::msg::Imu & m) {
+  if (m.header.frame_id != "imu_link" || !unit(m.orientation) ||
+      !finite3(m.angular_velocity) || !finite3(m.linear_acceleration) ||
+      !covariance(m.orientation_covariance) || !covariance(m.angular_velocity_covariance) ||
+      !covariance(m.linear_acceleration_covariance))
+    throw std::invalid_argument("invalid IMU");
+}
 }  // namespace detail
 
 // TwistStamped has no action ID. Cross-check the reservation against the
@@ -160,12 +168,7 @@ inline Sample sample(const sensor_msgs::msg::JointState & joints,
         joints.velocity[j] != scale * board.velocity[i])
       throw std::invalid_argument("inconsistent wheel feedback");
   }
-  if (corrected.header.frame_id != "imu_link" || !detail::unit(corrected.orientation) ||
-      !detail::finite3(corrected.angular_velocity) || !detail::finite3(corrected.linear_acceleration) ||
-      !detail::covariance(corrected.orientation_covariance) ||
-      !detail::covariance(corrected.angular_velocity_covariance) ||
-      !detail::covariance(corrected.linear_acceleration_covariance))
-    throw std::invalid_argument("invalid corrected IMU");
+  detail::require_imu(corrected);
 
   const auto & p = odom.pose.pose.position;
   const auto & q = odom.pose.pose.orientation;
@@ -179,4 +182,47 @@ inline Sample sample(const sensor_msgs::msg::JointState & joints,
   return {board.read_at, board.board_ms, wheel_time, imu_time, odom_time, board.ticks,
           board.velocity, p.x, p.y, yaw};
 }
+
+// Capture from the staged Waffle Pi 2.3.7 wrapper immediately after its
+// read_data_set(), on the sole reader thread. The wrapper latches guard_fault
+// on a failed read while leaving the preceding register image in memory.
+class OpenCRFrame {
+  BoardRead board_{};
+  int voltage_cv_{};
+
+public:
+  template<class Device>
+  OpenCRFrame(Device & device, int64_t read_started_ns, int64_t header_ns) {
+    if (device.guard_fault.load() || read_started_ns <= 0 || header_ns <= 0)
+      throw std::invalid_argument("invalid OpenCR read");
+    const auto board_ms = device.template get_data_from_device<uint32_t>(10, 4);
+    voltage_cv_ = device.template get_data_from_device<int32_t>(42, 4);
+    if (device.template get_data_from_device<uint8_t>(18, 1) != 0 ||
+        device.template get_data_from_device<uint8_t>(26, 1) != 0 ||
+        device.template get_data_from_device<uint8_t>(27, 1) != 0 ||
+        device.template get_data_from_device<uint8_t>(59, 1) != 0 ||
+        device.template get_data_from_device<uint8_t>(149, 1) != 1 ||
+        voltage_cv_ < 1120 || voltage_cv_ > 1300)
+      throw std::invalid_argument("OpenCR interlock");
+    board_ = {read_started_ns, board_ms, header_ns,
+              {device.template get_data_from_device<int32_t>(136, 4),
+               device.template get_data_from_device<int32_t>(140, 4)},
+              {device.template get_data_from_device<int32_t>(128, 4),
+               device.template get_data_from_device<int32_t>(132, 4)}, true};
+    if (device.template get_data_from_device<uint32_t>(10, 4) != board_ms ||
+        device.guard_fault.load()) throw std::invalid_argument("inconsistent OpenCR read");
+  }
+
+  // Source identities and independent telemetry health remain mandatory.
+  const BoardRead & board() const {return board_;}
+
+  void match(Input & in, const sensor_msgs::msg::JointState & joints,
+             const sensor_msgs::msg::Imu & corrected, const nav_msgs::msg::Odometry & odom) const {
+    in.board_ok = in.torque_on = in.buttons_clear = false;
+    in.sample.reset();
+    in.sample = sample(joints, corrected, odom, board_);
+    in.voltage_cv = voltage_cv_;
+    in.board_ok = in.torque_on = in.buttons_clear = true;
+  }
+};
 }  // namespace moveit_guard::continuous::ros_input

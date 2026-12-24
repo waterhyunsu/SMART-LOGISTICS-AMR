@@ -1,5 +1,6 @@
 """Jazzy messages and fake futures. No ROS context, node, or device traffic."""
 from concurrent.futures import Future
+from dataclasses import replace
 import math
 from types import SimpleNamespace
 import unittest
@@ -17,8 +18,10 @@ except ModuleNotFoundError as exc:
 
 if __package__:
     from . import nav2_transport as nav
+    from .budget_bench import LegBudget, estimate
 else:
     from experiments.classroom_prep.real_field import nav2_transport as nav
+    from experiments.classroom_prep.real_field.budget_bench import LegBudget, estimate
 
 
 POINT = (.2, -.3, math.pi / 2)
@@ -96,15 +99,87 @@ class Navigation(unittest.TestCase):
         self.client.send_goal_async.return_value = Future()
         self.assertNotEqual(self.transport.send(POINT), GID)
 
+    def test_accept_after_owner_exit_cancels_exactly_once_without_polling(self):
+        self.pending()
+        self.transport.cancel()
+        self.transport.retire()
+        self.transport.retire()
+        self.accept.set_result(self.handle)
+        self.handle.cancel_goal_async.assert_called_once_with()
+        self.handle.get_result_async.assert_not_called()
+        self.lost()
+        self.transport.retire()
+        self.handle.cancel_goal_async.assert_called_once_with()
+
+    def test_accept_queued_before_owner_exit_cancels_once(self):
+        self.pending()
+        self.accept.set_result(self.handle)
+        self.transport.retire()
+        self.lost()
+        self.handle.cancel_goal_async.assert_called_once_with()
+
+    def test_unrelated_late_goal_is_not_canceled(self):
+        self.pending()
+        self.transport.retire()
+        self.handle.goal_id = UUID(uuid=[7]*16)
+        self.accept.set_result(self.handle)
+        self.lost()
+        self.handle.cancel_goal_async.assert_not_called()
+
+    def test_output_change_during_discovery_never_consumes_admission(self):
+        self.free.side_effect = [True, False]
+        admit = Mock(return_value=True)
+        with self.assertRaises(ValueError):
+            self.transport.send(POINT, goal_id=GID, admit=admit)
+        admit.assert_not_called()
+        self.client.send_goal_async.assert_not_called()
+        self.assertIsNone(self.transport.goal_id)
+
     def test_veto_after_costmap_and_graph_check(self):
         def late_veto():
-            self.free.assert_called_once()
+            self.assertEqual(self.free.call_count, 2)
             self.client.server_is_ready.assert_called_once()
             return False
 
         self.assertIsNone(self.transport.send(POINT, goal_id=GID, admit=late_veto))
         self.client.send_goal_async.assert_not_called()
         self.assertIsNone(self.transport.goal_id)
+
+    def _leg(self):
+        return LegBudget(GID, 'a'*32, 'rev', 2., *estimate(2.), self.t-.1)
+
+    def test_long_plan_keeps_original_deadline_across_acceptance(self):
+        leg = self._leg()
+        self.transport.send(POINT, goal_id=GID, admit=lambda: True, leg=leg)
+        self.t += 1.
+        self.accept.set_result(self.handle)
+        self.assertEqual(self.transport.poll(), 'active')
+        self.t = leg.started + 105.
+        self.assertEqual(self.transport.poll(), 'active')
+        self.t = leg.started + leg.duration_s
+        self.lost()
+
+    def test_explicit_transport_limit_is_not_extended(self):
+        leg = self._leg()
+        self.transport = nav.Nav2Transport(self.node, self.free, result_s=105.)
+        self.transport.send(POINT, goal_id=GID, admit=lambda: True, leg=leg)
+        self.accept.set_result(self.handle)
+        self.assertEqual(self.transport.poll(), 'active')
+        self.t = leg.started + 105.
+        self.lost()
+
+    def test_plan_must_match_goal_and_be_fresh_through_admission(self):
+        leg = self._leg()
+        for bad in (replace(leg, goal_id='f'*32), replace(leg, started=self.t-.18),
+                    replace(leg, duration_s=600), replace(leg, distance_m=3.)):
+            with self.assertRaises(ValueError):
+                self.transport.send(POINT, goal_id=GID, admit=lambda: True, leg=bad)
+
+        def slow():
+            self.t += .08
+            return True
+        self.assertIsNone(self.transport.send(POINT, goal_id=GID, admit=slow, leg=leg))
+        self.client.send_goal_async.assert_not_called()
 
     def test_local_invalid_input_never_sends(self):
         for point in (None, (0, 0), (0, 0, 4.), (math.inf, 0, 0), (0, math.nan, 0),

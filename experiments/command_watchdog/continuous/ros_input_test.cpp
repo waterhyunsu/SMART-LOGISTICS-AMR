@@ -1,5 +1,7 @@
 // Construct Jazzy message types in memory only. No ROS initialization.
-#include "ros_input.hpp"
+#include "driver_cycle.hpp"
+#include "feedback_join.hpp"
+#include <atomic>
 #include <iostream>
 
 using namespace moveit_guard::continuous;
@@ -185,11 +187,183 @@ void feedback() {
   corrupt([](auto & m) { m.odom.pose.covariance[1] = nan_value; });
   corrupt([](auto & m) { m.odom.twist.twist.linear.x = nan_value; });
 }
+
+struct RegisterImage {
+  std::array<int32_t, 150> data{};
+  std::atomic<bool> guard_fault{false};
+  bool mixed = false;
+  RegisterImage() {
+    data[10] = 123;
+    data[42] = 1120;
+    data[149] = 1;
+    data[136] = -42;
+    data[140] = 17;
+  }
+  template<class T> T get_data_from_device(uint16_t address, uint16_t width) {
+    CHECK(width == sizeof(T));
+    if (mixed && address == 140) ++data[10];
+    return data.at(address);
+  }
+};
+
+void opencr() {
+  RegisterImage image;
+  input::OpenCRFrame frame(image, 9300, stamp);
+  Input in;
+  Sensors s;
+  frame.match(in, s.joints, s.corrected, s.odom);
+  CHECK(in.board_ok && in.torque_on && in.buttons_clear && in.voltage_cv == 1120);
+  CHECK(in.sample->ticks[0] == -42 && in.sample->ticks[1] == 17);
+  CHECK(!in.telemetry_ok && !in.interlocks_ok && !in.active && !in.manual);
+  s.odom.header.stamp.nanosec++;
+  invalid([&]{frame.match(in, s.joints, s.corrected, s.odom);});
+  CHECK(!in.sample && !in.board_ok);
+  for (int address : {18, 26, 27, 59, 149, 42}) {
+    RegisterImage bad;
+    bad.data[address] = address == 42 ? 1119 : address == 149 ? 0 : 1;
+    invalid([&]{input::OpenCRFrame(bad, 9300, stamp);});
+  }
+  image.mixed = true;
+  invalid([&]{input::OpenCRFrame(image, 9300, stamp);});
+  image.mixed = false;
+  image.guard_fault = true;
+  invalid([&]{input::OpenCRFrame(image, 9300, stamp);});
+}
+
+rmw_gid_t sender(uint8_t index) {
+  rmw_gid_t id{};
+  id.data[sizeof(id.data)-1] = index;
+  return id;
+}
+
+const Binding bound{Goal{1}, Gid(16,'v'),
+  {input::gid(sender(1)), input::gid(sender(2)), input::gid(sender(3)), input::gid(sender(4))},
+  Gid(16,'l'), Gid(16,'n')};
+constexpr int64_t start = 41000, period = 50000000;
+
+struct Reading : Sensors {
+  RegisterImage image;
+  sensor_msgs::msg::Imu raw;
+  int64_t delta;
+  explicit Reading(int n) : delta(n * period) {
+    image.data[10] += 50*n;
+    joints.header.stamp.nanosec += delta;
+    odom.header.stamp = corrected.header.stamp = joints.header.stamp;
+    raw = corrected;
+    raw.angular_velocity.z = .004;  // suppressed by yaw correction at rest
+    corrected.orientation.z = std::sin(-.3);
+    corrected.orientation.w = std::cos(-.3);
+  }
+  void capture(input::FeedbackJoin & q) {
+    q.capture(input::OpenCRFrame(image, start+delta, stamp+delta));
+  }
+  void deliver(input::FeedbackJoin & q) {
+    q.odometry(odom, sender(4));
+    q.joints(joints, sender(2));
+    q.raw(raw, sender(1));
+    q.corrected(corrected, sender(3));
+  }
+};
+
+void joined_reads() {
+  Input in;
+  in.sources = bound;
+  in.unique_sensors = true;
+  input::FeedbackJoin q(bound.sensors);
+  Reading a(0), b(1);
+  a.capture(q);
+  b.capture(q);
+  q.joints(a.joints, sender(2));
+  q.joints(b.joints, sender(2));
+  a.joints.velocity[0] = 3.;  // already captured by value
+  q.raw(a.raw, sender(1));
+  q.odometry(a.odom, sender(4));
+  CHECK(!q.take(start+period, in) && !in.telemetry_ok);
+  q.corrected(a.corrected, sender(3));
+  CHECK(q.take(start+period, in) && in.sample->wheel_stamp == stamp);
+  CHECK(!in.active && !in.manual && !in.command && !in.interlocks_ok);
+  CHECK(!q.take(start+period, in) && !in.sample && !in.board_ok);
+  q.corrected(b.corrected, sender(3));
+  q.odometry(b.odom, sender(4));
+  q.raw(b.raw, sender(1));
+  CHECK(q.take(start+period, in) && in.sample->wheel_stamp == stamp+period);
+  CHECK(!q.take(start+period, in) && !in.sample && !in.voltage_cv);
+
+  const auto reject = [&](auto corrupt) {
+    input::FeedbackJoin stream(bound.sensors);
+    Reading first(0);
+    first.capture(stream);
+    auto frame = in;
+    invalid([&]{corrupt(stream, first, frame);});
+    invalid([&]{stream.take(start, in);});  // restoring good input cannot clear a fault
+    CHECK(!in.telemetry_ok && !in.sample);
+  };
+  reject([](auto & s, auto & m, auto &){m.capture(s);});
+  reject([](auto & s, auto & m, auto &){s.raw(m.raw, sender(3));});
+  reject([](auto & s, auto & m, auto &){m.deliver(s); s.joints(m.joints, sender(2));});
+  reject([&](auto & s, auto &, auto &){b.capture(s); b.deliver(s);});  // skipped one
+  reject([](auto & s, auto &, auto &){for (int i=1; i<=4; ++i) Reading(i).capture(s);});
+  reject([](auto & s, auto &, auto & f){s.take(start+180000000, f);});
+  reject([](auto & s, auto &, auto & f){f.sources.sensors[0] = "gone"; s.take(start, f);});
+  reject([](auto & s, auto & m, auto & f){
+    m.raw.orientation.w = 0; m.deliver(s); s.take(start, f);
+  });
+  reject([](auto & s, auto & m, auto & f){
+    m.corrected.angular_velocity.x = .01; m.deliver(s); s.take(start, f);
+  });
+  reject([](auto & s, auto & m, auto & f){
+    m.raw.orientation.x = std::sin(.1); m.raw.orientation.w = std::cos(.1);
+    m.deliver(s); s.take(start, f);
+  });
+  auto same = bound.sensors;
+  same[2] = same[0];
+  invalid([&]{input::FeedbackJoin invalid_pair(same);});
+}
+
+struct ZeroOnly {
+  std::atomic<bool> guard_fault{false};
+  unsigned zeros = 0;
+  template<class Select> bool write_guarded(Select select) {
+    uint8_t bytes[24]{};
+    select(bytes);
+    for (auto byte : bytes) CHECK(!byte);
+    ++zeros;
+    return true;
+  }
+};
+
+void stopped_join() {
+  input::FeedbackJoin q(bound.sensors);
+  ZeroOnly memory;
+  DriverCycle driver(bound, LegPlan{bound.goal, Goal{2}, "fixture", 1.2});
+  driver.revoke();  // never armed
+  for (int n=0; n<5; ++n) {
+    Reading r(n);
+    r.capture(q);
+    r.deliver(q);
+    const moveit_guard::Time now{start+r.delta+5000000, stamp+r.delta+5000000};
+    Input in;
+    in.sources = bound;
+    in.unique_sensors = true;
+    CHECK(q.take(now.mono, in));
+    in.publishers = 1;
+    in.watchdog_ok = in.interlocks_ok = in.localized = in.clearance_ok = true;
+    in.scan = Scan{stamp+r.delta, true, 0};
+    CHECK(!driver.poll(memory, [&]{return in;}, [&]{return now;}));
+    const auto report = driver.stop_report(now);
+    CHECK(report.last_read_at == start+r.delta);
+    CHECK(report.state == (n == 4 ? StopState::confirmed : StopState::pending));
+  }
+  CHECK(memory.zeros == 5 && !memory.guard_fault);
+}
 }  // namespace
 
 int main() {
   commands();
   scans();
   feedback();
+  opencr();
+  joined_reads();
+  stopped_join();
   std::cout << "Jazzy in-memory stamped velocity, scan and matched feedback checks passed.\n";
 }

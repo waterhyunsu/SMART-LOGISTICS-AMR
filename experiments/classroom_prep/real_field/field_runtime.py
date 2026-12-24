@@ -1,0 +1,326 @@
+"""Assemble the REAL server in an already supervised, serialized ROS owner.
+
+There is intentionally no default watchdog, approval source or live launcher.
+Only this local executor receives authenticated C/D measurements. The web
+thread can prepare, submit an approved proposal, observe or request a stop.
+"""
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+import math
+from pathlib import Path
+import time
+from uuid import uuid4
+
+from .budget_bench import estimate
+from .field_clearance import SweptClearance
+from .field_inputs import read_action_path, read_grid, read_path
+from .field_replay import ClockWindow
+from .field_sensors import LiveSensors
+from .navigation import FieldNavigation, Observation, _valid_gid
+from .nav2_transport import Nav2Transport
+from .plan_request import PlanRequest
+from .planned_driver import PlannedDriver, Progress
+from .progress import PlanUpdate, ProgressFrame
+from .server import FieldSession, serve
+from .web_control import FieldConsole
+
+
+@dataclass(frozen=True)
+class Issued:
+    """Local watchdog telemetry in owner time, never a velocity request."""
+    goal_id: str
+    seq: int
+    stamp: float
+    velocity: tuple
+
+
+@dataclass(frozen=True)
+class Probe:
+    seq: int
+    wall_ns: int
+    steady_ns: int
+
+
+def _now():
+    return time.monotonic_ns()/1e9
+
+
+def _times():
+    # Include preemption between these reads in the charged age.
+    steady = time.monotonic_ns()
+    return time.time_ns(), steady
+
+
+class FieldRuntime:
+    """One lifetime per owner. A fault stops the session, including in callbacks."""
+
+    def __init__(self, node, watchdog, files, revision, ledger, *, radius_m,
+                 sensor_gids, grid_gid, planner_gid, planner_status_gid=None):
+        if (watchdog.mode != 'REAL' or not _valid_gid(grid_gid) or not _valid_gid(planner_gid)
+                or grid_gid == planner_gid or node.get_parameter('use_sim_time').value is not False
+                or node.get_clock().ros_time_is_active or node.count_publishers('/clock')):
+            raise ValueError('expected non-simulated field dependencies')
+        self.revision = revision
+        self._sensors = LiveSensors(sensor_gids)
+        self._link = ClockWindow()
+        self._planner_gid, self._grid_gid = planner_gid, grid_gid
+        self._targets = files.load(revision)
+        self._area = SweptClearance(files, revision, radius_m=radius_m, clock=_now)
+        self._planner = (PlanRequest(node, planner_status_gid, clock=_now)
+                         if planner_status_gid is not None else None)
+        self._preview = self._planning = self._confirmation = self._last_planned = None
+        self._driver = PlannedDriver(watchdog, self._area, clock=_now)
+        self._node, self._output_gid = node, None
+        transport = Nav2Transport(node, self._target_clear)
+        self.owner = FieldNavigation(ledger, revision, files, transport, self._driver,
+                                     clock=_now, clock_ns=time.time_ns)
+        self._console = self._probe = self._permit = self._plan = self._pose = None
+        self._sequence = 0
+
+    def _output_ok(self):
+        """Veto a second route to the base. Per-message provenance is still required."""
+        try:
+            publisher, = self._node.get_publishers_info_by_topic('/cmd_vel')
+            gid = bytes(publisher.endpoint_gid)
+            if (publisher.node_name != 'collision_monitor'
+                    or publisher.topic_type != 'geometry_msgs/msg/TwistStamped'
+                    or not _valid_gid(gid)):
+                return False
+        except Exception:
+            return False
+        if self._output_gid is None:
+            self._output_gid = gid
+        return self._output_gid == gid
+
+    def _target_clear(self, x, y):
+        return self._output_ok() and self._area((x, y), (x, y))
+
+    def _fault(self):
+        self.owner.halt()
+        raise ValueError('invalid field input, session held')
+
+    def begin_probe(self):
+        if self._probe is not None:
+            self._fault()
+        self._sequence += 1
+        self._probe = Probe(self._sequence, *_times())
+        return self._probe
+
+    def end_probe(self, echo, t2_ns, t3_ns):
+        """The caller authenticates the peer before delivering its echoed challenge."""
+        wall, steady = _times()
+        probe, self._probe = self._probe, None
+        if (type(echo) is not Probe or echo != probe
+                or not self._link.observe(probe.seq, probe.wall_ns, t2_ns, t3_ns, wall,
+                                          probe.steady_ns, steady)):
+            self._fault()
+
+    def sensor(self, topic, message, gid, sequence):
+        if not self._sensors.observe(topic, message, gid, sequence, *_times()):
+            self._fault()
+        paired = self._sensors.paired_message()
+        if paired is not None:
+            self.owner.odometry(*paired)
+
+    def paired_ready(self):
+        """Run step once per complete board tuple, irrespective of callback order."""
+        return self._sensors.paired_ready()
+
+    def grid(self, message, gid, *, revision, layer):
+        try:
+            snapshot = read_grid(message, gid, self._grid_gid, *_times(),
+                                 revision=revision, layer=layer)
+            if not self._area.update(snapshot):
+                raise ValueError('invalid or stale occupancy')
+        except Exception:
+            self.owner.halt()
+            raise
+
+    def pending(self):
+        return self._console.pending()
+
+    def begin_plan(self, proposal):
+        """Compute only. Never grant permission from a planner response."""
+        if self._preview and self._preview[0] != self.pending():
+            self._preview = None
+        if (self._planner is None or self._planning or self._preview or proposal is None
+                or self._last_planned == proposal
+                or proposal != self.pending() or not self.owner.can_plan(proposal.waypoint_id)
+                or not self._area.current()):
+            raise ValueError('unavailable or busy planner')
+        self._planning = self._last_planned = proposal
+        try:
+            return self._planner.begin(proposal, self._targets[proposal.waypoint_id])
+        except Exception:
+            self._retire_planner()
+            raise
+
+    def _retire_planner(self):
+        self._planning = self._preview = self._confirmation = None
+        try:
+            self.owner.halt()
+        finally:
+            self._planner.abort()
+
+    def poll_plan(self):
+        if self._confirmation:
+            raise RuntimeError('poll the locally approved recheck instead')
+        return self._poll()
+
+    def _poll(self):
+        if self._planning is None:
+            return None
+        try:
+            if (self._planning != self.pending() or not self._area.current()
+                    or not self.owner.can_plan(self._planning.waypoint_id)):
+                raise ValueError('planning inputs changed')
+            result = self._planner.poll()
+            if result is None:
+                return None
+            if result.proposal != self._planning:
+                raise ValueError('proposal changed')
+            path, stamp = read_action_path(result.path, *_times())
+        except Exception:
+            self._retire_planner()
+            raise
+        self._preview = self._planning, path, stamp
+        self._planning = None
+        return path, stamp
+
+    def approve_after_recheck(self, proposal):
+        """Local decision on a reviewed path. Allow only one matching fresh result."""
+        if (not self._preview or self._planning or self._confirmation
+                or proposal != self._preview[0] or proposal != self.pending()
+                or not self.owner.can_plan(proposal.waypoint_id) or not self._area.current()):
+            raise ValueError('no current proposal to verify')
+        self._confirmation = _now(), self._preview[1]
+        self._planning, self._preview = proposal, None
+        try:
+            return self._planner.recheck(proposal)
+        except Exception:
+            self._retire_planner()
+            raise
+
+    def poll_recheck(self):
+        """Consume the decision once. A mismatch never submits a goal."""
+        if self._confirmation is None:
+            return None
+        when, approved_path = self._confirmation
+        result = self._poll()
+        if result is None:
+            return None
+        self._confirmation = None
+        proposal, path, stamp = self._preview
+        self._preview = None
+        if path != approved_path or not 0 <= _now() - when < 2.:
+            raise ValueError('changed or expired approval, discard and request again')
+        return self._submit(proposal, path, stamp, when)
+
+    def approve(self, proposal, message=None, gid=None):
+        """Local operator action for the specific previewed request and its fresh path."""
+        if (proposal is None or self.owner.reservation() or not self._pose
+                or self.pending() != proposal or not self.owner.can_plan(proposal.waypoint_id)):
+            raise ValueError('expected a current local proposal and position')
+        if self._planner is None:
+            # External planner owner already associated this topic with the proposal.
+            path, stamp = read_path(message, gid, self._planner_gid, *_times())
+        else:
+            if message is not None or gid is not None or not self._preview or self._preview[0] != proposal:
+                raise ValueError('expected the original planner result')
+            _, path, stamp = self._preview
+            self._preview = None
+        return self._submit(proposal, path, stamp, _now())
+
+    def _submit(self, proposal, path, stamp, when):
+        target = self._targets[proposal.waypoint_id][:2]
+        points = (self._pose[:2], *path, target)
+        if (not self._output_ok() or math.dist(points[0], path[0]) > .08
+                or math.dist(path[-1], target) > .08
+                or not all(self._area(a, b) for a, b in zip(points, points[1:]))):
+            raise ValueError('path not verified')
+        estimate(sum(math.dist(a, b) for a, b in zip(points, points[1:])))
+        plan_id = uuid4().hex
+        # The owner must continue polling while the HTTP response is in flight.
+        future = self._console.grant_and_submit(
+            proposal, self.owner.grant, plan_id=plan_id, path=path, plan_stamp=stamp,
+            decided_at=when)
+        self._permit = proposal.command_id, plan_id, stamp, path
+        self._plan = None
+        return future
+
+    def _progress(self, ticket, issued, replan):
+        if (type(issued) is not Issued or not self._permit
+                or self._permit[0] != ticket.command_id or issued.goal_id != ticket.goal_uuid):
+            self._fault()
+        _, key, stamp, path = self._permit
+        update = None
+        if self._plan is None:
+            if replan is not None:
+                self._fault()
+            update = PlanUpdate(ticket.goal_uuid, key, self.revision, stamp, path)
+        elif replan is not None:
+            # A topic name alone cannot attribute a global plan to a goal.
+            goal_id, message, gid = replan
+            if goal_id != ticket.goal_uuid:
+                self._fault()
+            path, stamp = read_path(message, gid, self._planner_gid, *_times())
+            update = PlanUpdate(goal_id, key, self.revision, stamp, path)
+        self._plan = update or self._plan
+        odom = self._sensors.odometry()
+        if odom is None:
+            self._fault()
+        return Progress(ProgressFrame(ticket.goal_uuid, key, self.revision, self._plan.stamp,
+                                      *odom, issued.seq, issued.stamp, issued.velocity,
+                                      self._pose[:2]), update)
+
+    def step(self, observation, *, issued=None, replan=None):
+        """One paired frame per cycle. No interpolation over lost sensor or driver data."""
+        try:
+            if type(observation) is not Observation:
+                self._fault()
+            wall, steady = _times()
+            obs = self._sensors.restrict(observation, wall, steady)
+            obs = self._link.restrict_robot(obs, wall, steady)
+            obs = self._link.restrict(obs, wall, steady)
+            if not self._output_ok():
+                obs = replace(obs, navigation_ready=False)
+            if not self._area.current():
+                obs = replace(obs, clearance=False)
+            self._pose = obs.pose
+            ticket = self.owner.reservation()
+            progress = None
+            if issued is not None or replan is not None:
+                if ticket is None or not obs.valid(_now(), self.revision):
+                    self._fault()
+                progress = self._progress(ticket, issued, replan)
+            self.owner.step(obs, plan=progress)
+        except Exception:
+            self.owner.halt()
+            raise
+
+
+@contextmanager
+def control_session(node, watchdog, files, revision, *, directory, radius_m,
+                    sensor_gids, grid_gid, planner_gid, planner_status_gid=None, e_navigation=None):
+    """Yield the local owner and the operator login. Never log the login."""
+    root = Path(directory)
+    if (not root.is_dir() or root.is_symlink() or root.stat().st_mode & 0o077
+            or any((p/'.git').exists() for p in (root.resolve(), *root.resolve().parents))):
+        raise ValueError('use a private directory outside git')
+    runtime = FieldRuntime(node, watchdog, files, revision, root/'owner.db',
+                           radius_m=radius_m, sensor_gids=sensor_gids,
+                           grid_gid=grid_gid, planner_gid=planner_gid,
+                           planner_status_gid=planner_status_gid)
+    try:
+        with serve(FieldSession(), navigation=runtime.owner) as link, FieldConsole(
+                *link, mode='REAL', revision=revision, database=root/'operator.db',
+                e_navigation=e_navigation) as console, console.serve() as login:
+            runtime._console = console
+            try:
+                yield runtime, login
+            finally:
+                runtime.owner.halt()
+                if runtime._planner is not None:
+                    runtime._planner.abort()
+    finally:
+        runtime.owner.close()
