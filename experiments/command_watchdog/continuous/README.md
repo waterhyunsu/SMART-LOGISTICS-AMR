@@ -35,7 +35,7 @@ Jazzy 환경의 이 디렉터리에서 Bash로 실행한다.
 ```bash
 set -e
 work=$(mktemp -d)
-for part in session driver_cycle ros_input; do
+for part in session driver_cycle ros_input route_budget; do
   g++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all \
     -I/opt/ros/jazzy/include/{action_msgs,unique_identifier_msgs,geometry_msgs,nav_msgs,sensor_msgs,std_msgs,builtin_interfaces,rmw,rcutils,rosidl_runtime_cpp,rosidl_runtime_c,rosidl_typesupport_interface} \
     "${part}_test.cpp" -o "$work/$part"
@@ -50,5 +50,13 @@ A의 BENCH에서 같은 목표와 상태 발행자에 대한 정지 결과를 �
 ```
 
 **안쪽 바퀴가 느린 급회전** — 바퀴 간격 0.287m와 속도 레지스터 최근접 정수 반올림을 가정한 합성 시험에서, 전진 0.01m/s와 각속도 ±0.07rad/s의 조합은 안쪽 바퀴 속도의 절댓값이 0.000045m/s라 레지스터가 0이었다. 양방향 모두 500ms에 정지했다. 같은 조건에서 ±0.06과 ±0.08rad/s는 500ms까지 동작이 유지됐다. 실제 펌웨어의 변환과 바퀴 동작은 C·D가 확인해야 한다. 한쪽 바퀴가 멈췄을 때의 차단 기준은 유지했다.
+
+## 장거리 구간 예산을 비교하는 메모리 시험
+
+[route_budget_test.cpp](route_budget_test.cpp)는 합성 경로 5구간(합계 11.60m)을 각기 다른 목표로 계산한다. 위에서 빌드한 `"$work/route_budget"`에 계획 경로 길이(m) 다섯 개를 순서대로 전달하면 로컬 비교도 가능하다. 입력·결과는 비공개로 유지한다. 구간당 0.16m 초과 5m 이하의 유한값만 분석한다. 상한은 이 예제에서 비교할 범위다.
+
+- 구간 시작 시 계획 길이의 110%와 0.90m 중 큰 값을 고정한다. 우회량이 5cm를 넘은 SIM 사례를 고려한 비교 가설이며 주행 도중 늘리지 않는다. 0.90m 초과분을 0.03m/s로 나눈 뒤 초 단위로 올림해 기존 105초에 더한다. 최대 속도로 직진하는 단순 추정이며 지연·회전·감속이 있는 실차 소요 시간은 미확인이다.
+- 50ms 간격 합성 입력으로 `Session`과 같은 명령 적분·오도메트리 누적 거리 중 큰 값에 다음 100ms 이동분을 예약한다. 방향을 바꾸는 우회 초과, 고정 오도메트리, 중단과 목표 교체, 과도한 거리 거절을 검사한다.
+- 예산 산식과 입력 인수는 이 시험 파일에만 있다. 실제 `Session`의 0.90m·105초·6.65rad, v5의 1초 제한은 유지한다. 경로를 임의 분할하거나 정지·재승인을 생략하지 않는다. 이 시험은 Nav2나 드라이버를 실행하지 않으며 통과 결과는 현장 허용값으로 사용할 수 없다.
 
 합성 시각 및 응답을 사용한다. 실제 목표 도착, 무선·직렬 장애 시 제동, 감시 프로세스 정지, 기구 여유는 실물 검증 전이다.

@@ -1,16 +1,18 @@
 """Run a fixed synthetic goal with an optional separate HOME leg. The only output endpoint is a local Gazebo bridge."""
 import argparse
+import gc
 import json
 from math import atan2, cos, hypot, isfinite, remainder, sin, tau
 import os
 from pathlib import Path
 import signal
+import threading
 import subprocess
 from time import monotonic
 from uuid import uuid4
 
 from .isolation import require_isolation
-from .session import Session, World, ZERO, milliseconds, within_limits
+from .session import CircuitSession, Session, World, ZERO, milliseconds, within_limits
 
 WORLD = Path(__file__).with_name('world.launch.py')
 GOAL = (1.15, .42)
@@ -143,7 +145,7 @@ def arrival_error(position, heading, target, yaw, round_trip):
     return distance, angle
 
 
-def verify(node, process, interrupt, round_trip=False):
+def verify(node, process, interrupt, round_trip=False, circuit=None):
     if interrupt and round_trip:
         raise ValueError('interrupted sessions cannot have a return leg')
     import rclpy
@@ -153,12 +155,12 @@ def verify(node, process, interrupt, round_trip=False):
     from lifecycle_msgs.srv import GetState
     from nav2_msgs.action import NavigateToPose
     from nav2_msgs.srv import ManageLifecycleNodes
-    from nav_msgs.msg import Odometry
+    from nav_msgs.msg import Odometry, Path as NavPath
     from rclpy.action import ActionClient
     from rclpy.qos import qos_profile_action_status_default, qos_profile_sensor_data
     from sensor_msgs.msg import Imu, LaserScan
 
-    session = Session()
+    session = CircuitSession() if circuit else Session()
     paths = Paths()
     output = node.create_publisher(Twist, OUTPUT, 1)
     client = ActionClient(node, NavigateToPose, '/navigate_to_pose')
@@ -251,11 +253,15 @@ def verify(node, process, interrupt, round_trip=False):
             raise RuntimeError('invalid world orientation')
         world_yaw = atan2(2 * (q.w*q.z + q.x*q.y), 1 - 2 * (q.y*q.y + q.z*q.z))
         p, v = msg.pose.pose.position, msg.twist.twist
+        if circuit:
+            circuit.record(seconds(msg.header.stamp), p.x, p.y, world_yaw, v.linear.x)
         world.record(monotonic(), seconds(msg.header.stamp), p.x, p.y,
                      hypot(v.linear.x, v.linear.y), abs(v.angular.z))
 
     for topic, kind in (('imu', Imu), ('odom', Odometry), ('scan', LaserScan)):
         node.create_subscription(kind, '/' + topic, watch(topic), qos_profile_sensor_data)
+    if circuit:
+        node.create_subscription(NavPath, '/plan', circuit.plan, 5)
     node.create_subscription(Odometry, TRACK, measure, qos_profile_sensor_data)
     node.create_subscription(GoalStatusArray, PATH_STATUS, paths.record,
                              qos_profile_action_status_default)
@@ -264,6 +270,9 @@ def verify(node, process, interrupt, round_trip=False):
     def wait(predicate, timeout, label):
         deadline = monotonic() + timeout
         while not predicate():
+            if circuit and circuit.stop.is_set():
+                zero()
+                raise RuntimeError('dashboard stop')
             if process.poll() is not None or monotonic() >= deadline:
                 raise RuntimeError(f'{label} timeout, stop={session.reason}, '
                                    f'streams={list(session.samples)}, writes={len(writes)}')
@@ -310,7 +319,7 @@ def verify(node, process, interrupt, round_trip=False):
             raise RuntimeError('invalid or repeated NavigateToPose goal ID')
         goal_ids.add(identifier)
         result = handle.get_result_async()
-        wait(lambda: result.done() or session.reason, 28, 'motion')
+        wait(lambda: result.done() or session.reason, session.goal_timeout + 3, 'motion')
         stopped_at = monotonic()
         session.stop('result')
         session.stopped = 0
@@ -368,7 +377,28 @@ def verify(node, process, interrupt, round_trip=False):
         states(State.PRIMARY_STATE_ACTIVE)
         wait(manager.service_is_ready, 5, 'manager')
         origin = endpoints(node)
-        if round_trip:
+        if circuit:
+            circuit.state['status'] = 'READY'
+            wait(circuit.start.is_set, 120, 'dashboard start')
+            circuit.state['status'] = 'RUNNING'
+            for index, name in enumerate(circuit.state['route'][1:], 1):
+                phase = name
+                # Collect cyclic ROS objects while stationary, before fresh samples.
+                gc.collect()
+                session = CircuitSession()
+                writes, lost, rejected = [], [], []
+                since = monotonic()
+                wait(lambda: monotonic()-since >= .5 and settled(since), 5, name+' readiness')
+                x, y, yaw = circuit.points[name]
+                print('SIM leg', name, flush=True)
+                circuit.legs[name] = run_leg((x, y), yaw)
+                circuit.legs[name]['end_sample'] = len(circuit.track)
+                circuit.state['index'] = index
+                circuit.save()
+                print('SIM arrived', name, circuit.legs[name]['goal_error_m'], flush=True)
+            report = dict(mode='SIM', legs=circuit.legs)
+            circuit.state['status'] = 'DONE'
+        elif round_trip:
             # Side-facing S1 avoids two near half-turns on the return leg.
             phase = 'S1'
             report = run_leg(SHORT_GOAL, tau / 4)
@@ -416,7 +446,18 @@ def main():
     mode.add_argument('--round-trip', action='store_true',
                       help='after a confirmed stop, send a new synthetic HOME goal')
     parser.add_argument('--log', type=Path, required=True)
+    mode.add_argument('--circuit', nargs=3, type=Path, metavar=('MAP', 'DRAFT', 'PRIVATE_DIR'))
+    parser.add_argument('--obstacle', type=float, nargs=5, metavar=('X', 'Y', 'DX', 'DY', 'HEIGHT'))
     args = parser.parse_args()
+    if args.obstacle and not args.circuit:
+        parser.error('obstacle needs a circuit')
+    circuit = None
+    if args.circuit:
+        from .circuit import Circuit
+        if args.log.resolve().parent != args.circuit[2].resolve():
+            parser.error('keep the circuit log in the private output directory')
+        circuit = Circuit(*args.circuit, args.obstacle)
+        args.round_trip = True
     os.environ['GZ_PARTITION'] = 'guard_sim_' + uuid4().hex
     require_isolation()
     rclpy.init(args=[])
@@ -429,10 +470,25 @@ def main():
                 raise RuntimeError('simulation domain is already occupied')
         with args.log.open('x') as log:
             env = dict(os.environ, MOVEIT_GUARD_ROUND_TRIP='1' if args.round_trip else '0')
+            env.pop('MOVEIT_CIRCUIT_CONFIG', None)
+            if circuit:
+                env['MOVEIT_CIRCUIT_CONFIG'] = str(circuit.config.resolve())
             p = subprocess.Popen(['ros2', 'launch', str(WORLD)], stdout=log, stderr=log,
                                  env=env, start_new_session=True)
             try:
-                evidence = verify(node, p, args.interrupt, args.round_trip)
+                server = circuit.serve() if circuit else None
+                try:
+                    evidence = verify(node, p, args.interrupt, args.round_trip, circuit)
+                except Exception as exc:
+                    if circuit:
+                        circuit.state.update(status='FAILED', reason=str(exc))
+                    raise
+                finally:
+                    if circuit:
+                        circuit.save()
+                        threading.Event().wait(2.)
+                        server.shutdown()
+                        server.server_close()
             finally:
                 if p.poll() is None:
                     p.send_signal(signal.SIGINT)

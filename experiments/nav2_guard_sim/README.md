@@ -78,3 +78,24 @@ python3 -m experiments.nav2_guard_sim.trial --round-trip --log "$work/round.log"
 실행기는 매번 임의의 Gazebo 파티션을 만들고 처음 3초간 다른 ROS 노드가 보이면 거부한다. `use_sim_time`만으로 격리하지 않는다. VM의 처리 여유를 위해 물리 엔진의 실시간 배율 목표를 0.8로 설정했다. 지연으로 검사에 실패하면 로그와 부하를 먼저 확인한다.
 
 **적용 범위**는 공개 SIM 한 구간의 속도 전달과 정지·잠금이다. 공통 Nav2 설정, 기존 MPPI 비교 결과, 펌웨어, 기본 브링업을 바꾸지 않는다. 실제 적용에는 C·D의 기체별 구동·통신·제동 검토와 별도 실험이 필요하다. 실차 연속 주행 승인이나 실기 제동 시간의 근거로 사용하지 않는다.
+
+## 비공개 지도에서 5개 지점 순환
+
+`--circuit`은 별도 로컬 SIM 화면에서 한 번 출발시켜 HOME → S1 → S2 → G1 → G2 → HOME을 검증한다. A의 Gazebo 전용 화면이며 E의 운영 화면, 물류 상태 처리, 실차 승인 경로와 분리되어 있다. 저장소 밖에 원본 지도와 [후보 JSON](../classroom_prep/map/README.md)을 준비한다. 위와 동일하게 Jazzy를 불러온 후 저장소 루트에서 실행한다.
+
+```bash
+umask 077
+unset ROS_STATIC_PEERS ROS_DISCOVERY_SERVER ROS_LOCALHOST_ONLY GZ_RELAY FASTRTPS_DEFAULT_PROFILES_FILE FASTDDS_DEFAULT_PROFILES_FILE FASTDDS_ENVIRONMENT_FILE ROS_SUPER_CLIENT
+export ROS_DOMAIN_ID=72 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST RMW_IMPLEMENTATION=rmw_fastrtps_cpp SKIP_DEFAULT_XML=1 GZ_IP=127.0.0.1
+export PYTHONPATH="$PWD:$PYTHONPATH"
+# MAP, DRAFT는 비공개 입력 파일, OUT은 아직 없는 새 디렉터리의 절대경로
+export ROS_LOG_DIR="$OUT/log" ROS_HOME="$OUT/ros"
+python3 -m experiments.nav2_guard_sim.trial --log "$OUT/stack.log" --circuit "$MAP" "$DRAFT" "$OUT"
+# 종료 코드 0 확인 후 분석
+python3 -m experiments.nav2_guard_sim.audit_circuit "$OUT/result.json"
+```
+
+- 출력되는 루프백 URL을 같은 VM의 브라우저에서 열고 출발 대기 후 120초 이내에 주행 시작을 누른다. 화면은 고정된 순서의 시작과 중단만 받는다. 페이지를 닫으면 주행이 자동으로 취소되지 않는다. 정지 버튼은 시험 전체를 중단한다. 완료 화면 후 종료 로그와 프로세스 종료 코드까지 대조한다. 지도 복사본, 경로, 화면, 로그는 공개하지 않는다.
+- 박스를 시험하려면 위 실행에 `--obstacle X Y 폭 깊이 높이`를 추가한다. 중심 X·Y 및 세 변은 지도 축 기준 m다. 점유 셀만 벽으로 만들고 박스는 Gazebo에만 둔다. 미확인 영역은 NavFn에서 금지한다. AMCL로 위치를 추정하고 NavFn Dijkstra가 전역 경로를 갱신한다. RPP는 지역 비용 지도에서 충돌을 검사하며 경로를 추종한다. RPP가 독자적으로 우회 경로를 탐색하는 실험은 아니다.
+- 연속 구간에만 목표당 75초를 적용한다. 30Hz 제어, 60Hz 평활화·오도메트리, 물리 갱신 간격 5ms와 목표 실시간 배율 1.0, AMCL 빔 건너뛰기와 정차 허용값 0.018m·0.04rad를 사용한다. 최종 판정은 Gazebo 월드의 별도 관측으로 0.08m·0.10rad 이내여야 한다. 기존 두 시계의 명령 만료와 정지·하위 목표 종료 검사는 유지한다.
+- 분석기는 월드 표본의 누적 이동과 회전량, 표본별 거리/0.03과 회전량/0.10 중 큰 값을 합한 낙관적 소요 시간을 계산한다. 이 값도 105초 이상이면 거리 제한만 바꿔서는 같은 동선을 재현할 수 없다. 박스 거리는 표본의 기체 중심과 박스 사이 거리다. 외곽·배선 여유나 실제 제동 거리를 의미하지 않는다. 실행 가능한 설정이나 승인을 생성하지 않는다.

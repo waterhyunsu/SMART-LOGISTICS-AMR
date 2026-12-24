@@ -60,6 +60,18 @@ enum class State { locked, approved, ready, driving, ended };
 enum class Reason { none, clock, watchdog, ack, identity, sensor, obstacle, interlock,
                     approval, command, timeout, distance, turn, stop, stall };
 
+namespace detail {
+// Shared arithmetic only. No driver or session can select a larger travel limit.
+struct Travel {
+  double observed = 0, issued = 0;
+  void odometry(double dx, double dy) { observed += std::hypot(dx, dy); }
+  void integrate(double speed_mps, double seconds) { issued += speed_mps * seconds; }
+  bool exhausted(double limit_m, double reserved_m = 0) const {
+    return std::max(observed, issued) + reserved_m >= limit_m;
+  }
+};
+}  // namespace detail
+
 class Session {
   friend class DriverCycle;
   static constexpr int64_t ms = 1000000;
@@ -89,7 +101,8 @@ class Session {
   uint64_t sequence_ = 0;
   unsigned zeros_ = 0;
   Command output_{};
-  double path_ = 0, turn_ = 0, issued_path_ = 0, issued_turn_ = 0;
+  detail::Travel travel_;
+  double turn_ = 0, issued_turn_ = 0;
 
   static bool valid(const Gid & g) {
     return (g.size() == 16 || g.size() == 24) &&
@@ -119,7 +132,7 @@ class Session {
         !wheel_.advance(t.mono, t.wall, s.wheel_stamp) ||
         !std::isfinite(s.x) || !std::isfinite(s.y) || !(std::abs(s.yaw) <= pi)) return false;
     if (last_.read_at) {
-      path_ += std::hypot(s.x-last_.x, s.y-last_.y);
+      travel_.odometry(s.x-last_.x, s.y-last_.y);
       turn_ += std::abs(std::remainder(s.yaw-last_.yaw, 2*pi));
     }
     if (state_ == State::driving) {
@@ -135,7 +148,7 @@ class Session {
         }
       }
     } else if (state_ != State::ended) {
-      if (s.velocity[0] || s.velocity[1] || path_ > .002 || turn_ > .01) return false;
+      if (s.velocity[0] || s.velocity[1] || travel_.observed > .002 || turn_ > .01) return false;
       // The first baseline has no confirmed prior zero and cannot count.
       if (sequence_ && !stop_.wheels(s.read_at, t.mono, true, s.ticks)) return false;
     }
@@ -210,7 +223,7 @@ private:
   Command stopped_tick(Time t) {
     // Count the last motion interval and coast-down, without reserving
     // another motion period. A late stop cannot undo an overrun.
-    if (std::max(path_, issued_path_) >= travel_m) return end(Reason::distance);
+    if (travel_.exhausted(travel_m)) return end(Reason::distance);
     if (std::max(turn_, issued_turn_) >= turn_rad) return end(Reason::turn);
     previous_ = t;
     ++sequence_;
@@ -244,7 +257,7 @@ private:
     if (sequence_) {
       if (state_ != State::driving && state_ != State::ended) stop_.zero_ack(in.ack_at);
       const double dt = (t.mono-previous_.mono)*1e-9;
-      issued_path_ += output_.linear*.01*dt;
+      travel_.integrate(output_.linear*.01, dt);
       issued_turn_ += std::abs(output_.angular)*.01*dt;
     }
     if (!in.telemetry_ok || (last_.read_at && !fresh(t.mono, last_.read_at, 180*ms)) ||
@@ -275,7 +288,7 @@ private:
       if (result == Reason::stop) return stopped_tick(t);
       if (result != Reason::none) return end(result);
     }
-    if (std::max(path_, issued_path_) + output_.linear*.01*(period*1e-9) >= travel_m)
+    if (travel_.exhausted(travel_m, output_.linear*.01*(period*1e-9)))
       return end(Reason::distance);
     if (std::max(turn_, issued_turn_) + std::abs(output_.angular)*.01*(period*1e-9) >= turn_rad)
       return end(Reason::turn);

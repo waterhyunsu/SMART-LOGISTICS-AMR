@@ -1,4 +1,5 @@
 """Private simulation chain. The only wheel input is the Gazebo-only relay."""
+import json
 import os
 from pathlib import Path
 from runpy import run_path
@@ -70,6 +71,17 @@ def generate_launch_description():
     observer = ET.SubElement(model, 'plugin', filename='gz-sim-odometry-publisher-system',
                              name='gz::sim::systems::OdometryPublisher')
     ET.SubElement(observer, 'odom_topic').text = '/guard_sim/world'
+    params = yaml.safe_load((nav / 'params/nav2_params.yaml').read_text())
+    round_trip = os.environ.get('MOVEIT_GUARD_ROUND_TRIP') == '1'
+    parameters(params, folder, round_trip=round_trip)
+    map_path = AIRPORT / 'assets/airport.yaml'
+    if os.environ.get('MOVEIT_CIRCUIT_CONFIG'):
+        from experiments.nav2_guard_sim.circuit import build_world
+        config = Path(os.environ['MOVEIT_CIRCUIT_CONFIG'])
+        sdf.find('world/physics/real_time_factor').text = '1.0'
+        sdf.find('world/physics/max_step_size').text = '0.005'
+        build_world(sdf, model, params, json.loads(config.read_text()))
+        map_path = config.with_name('map.yaml')
     sdf.find('world').append(model)
     ET.ElementTree(sdf).write(folder / 'trial.sdf', encoding='utf-8')
 
@@ -81,13 +93,10 @@ def generate_launch_description():
     bridge.append(dict(topic_name='/guard_sim/world', ros_type_name='nav_msgs/msg/Odometry',
                        gz_type_name='gz.msgs.Odometry', direction='GZ_TO_ROS'))
     (folder / 'bridge.yaml').write_text(yaml.safe_dump(bridge))
-    params = yaml.safe_load((nav / 'params/nav2_params.yaml').read_text())
-    round_trip = os.environ.get('MOVEIT_GUARD_ROUND_TRIP') == '1'
-    (folder / 'trial.yaml').write_text(yaml.safe_dump(
-        parameters(params, folder, round_trip=round_trip)))
+    (folder / 'trial.yaml').write_text(yaml.safe_dump(params))
     bringup = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(nav / 'launch/bringup_launch.py')),
-        launch_arguments={'map': str(AIRPORT / 'assets/airport.yaml'), 'use_sim_time': 'true',
+        launch_arguments={'map': str(map_path), 'use_sim_time': 'true',
                           'use_composition': 'False', 'params_file': str(folder / 'trial.yaml')}.items())
     return LaunchDescription([
         RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=lambda _: temp.cleanup())])),

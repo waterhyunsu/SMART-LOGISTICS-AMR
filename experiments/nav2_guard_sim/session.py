@@ -48,6 +48,8 @@ class World:
 class Session:
     """Use elapsed seconds on BOTH clocks. A fault permanently ends this trial."""
 
+    goal_timeout = GOAL_TIMEOUT
+
     def __init__(self):
         self.samples = {}
         self.stopped = 0
@@ -99,7 +101,7 @@ class Session:
         """Cap the idle wait only. A running callback may take longer."""
         if not self.started or self.reason:
             return .01
-        remaining = [.01, self.started[0] + GOAL_TIMEOUT - wall, self.started[1] + GOAL_TIMEOUT - sim]
+        remaining = [.01, self.started[0] + self.goal_timeout - wall, self.started[1] + self.goal_timeout - sim]
         for topic, age in MAX_AGE.items():
             if topic not in self.samples:
                 return 0.
@@ -124,7 +126,7 @@ class Session:
             self.stop(missing, phase=phase,
                       sample_wall_ms=milliseconds(wall - pair[0]) if pair else None,
                       sample_sim_ms=milliseconds(sim - pair[1]) if pair else None)
-        if wall - self.started[0] >= GOAL_TIMEOUT or sim - self.started[1] >= GOAL_TIMEOUT:
+        if wall - self.started[0] >= self.goal_timeout or sim - self.started[1] >= self.goal_timeout:
             self.stop('goal timeout', phase=phase)
         if self.last_command:
             deadline, stamp = self.last_command
@@ -160,3 +162,8 @@ class Session:
         self.duplicates_at_accept = self.duplicates
         self.last_command = wall + COMMAND_LEASE - max(0., sim - stamp), stamp
         return pair
+
+
+class CircuitSession(Session):
+    # Bounded separately from the short public SIM probe. No hardware interface.
+    goal_timeout = 75.

@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MOVEIT · SIM 주행 관제</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#102035; color:#f1f6ff; font:15px system-ui,sans-serif; font-variant-numeric:tabular-nums }
+header,main { margin:auto; width:min(96%,1450px); display:flex; gap:16px }
+header { align-items:center; height:68px }
+strong { font-size:21px; font-style:italic; letter-spacing:.05em }
+header b { color:#68f0ce; border:1px solid #3c8e82; padding:3px 9px; border-radius:6px }
+#status { margin-left:auto; color:#65f1cb }
+[data-status="FAILED"] #status,[data-status="OFFLINE"] #status { color:#ffad98 }
+main { height:calc(100dvh - 88px); min-height:410px }
+section,aside { background:#1b3049; border:1px solid #334861; border-radius:16px; padding:18px; display:flex; flex-direction:column }
+section { flex:1; min-width:0; padding:12px }
+#view { flex:1; min-height:0; position:relative; border-radius:10px; background:#dee6ee }
+canvas { position:absolute; width:100%; height:100% }
+footer { display:flex; flex-wrap:wrap; justify-content:center; gap:5px 16px; font-size:13px; padding-top:10px }
+footer span::before { content:''; display:inline-block; width:16px; margin-right:6px; vertical-align:middle; border-top:3px solid #44dec0 }
+footer span:nth-child(2)::before { border-top:3px dashed #b29aff }
+footer span:nth-child(3)::before { border-color:#ff934c }
+aside { width:clamp(300px,29vw,390px); justify-content:space-between; gap:12px }
+h1 { margin:0; font-size:21px }
+h1 small { float:right; color:#6de8d0 }
+ol { display:grid; grid-template-columns:repeat(5,1fr); gap:4px; list-style:none; padding:0; margin:10px 0 0 }
+li { border-top:4px solid #506581; padding-top:8px; text-align:center; color:#b4c4d9; font-size:14px }
+li.past { border-color:#3bbba4; color:#6de8d0 }
+li.next { border-color:#ffb76d; color:#ffcc93; font-weight:700 }
+dl { margin:0; display:grid; grid-template-columns:auto 1fr; gap:12px; align-items:center }
+dt,#reason,footer { color:#c4d1e3 }
+dd { margin:0; text-align:right; font-weight:600; font-size:19px }
+#reason { font-size:14px; overflow-wrap:anywhere; max-height:5em; overflow:auto; margin:0 }
+nav { display:flex; gap:8px }
+button { background:#54e2c4; border:0; border-radius:9px; font:bold 16px system-ui; color:#0c2434; flex:1; min-height:50px; cursor:pointer }
+#stop { background:#ff957d }
+button:disabled { opacity:.38; cursor:default }
+@media(max-height:550px) {
+  header { height:42px }
+  main { height:calc(100dvh - 50px); min-height:252px; gap:8px }
+  section,aside { padding:8px; border-radius:10px }
+  aside { width:254px; gap:5px }
+  h1,dd { font-size:16px }
+  ol { margin-top:6px }
+  li { padding-top:3px; font-size:12px }
+  dl { gap:4px; font-size:13px }
+  button { min-height:42px; font-size:14px }
+  #reason,footer { font-size:12px; max-height:3em }
+  footer { padding-top:5px; gap:4px 8px }
+}
+@media(max-width:590px) {
+  header { font-size:12px; gap:8px }
+  main { flex-direction:column; height:auto }
+  section { flex:auto; height:48dvh }
+  aside { width:100%; margin-bottom:8px }
+}
+</style>
+<body data-status="OFFLINE">
+<header><strong>MOVEIT</strong><b>SIM</b>주행 관제<span id="status" role="status">연결 중</span></header>
+<main>
+  <section aria-label="주행 경로">
+    <div id="view"><canvas aria-label="지도 위의 목적지, 기체 방향, 이동 기록과 현재 계획"></canvas></div>
+    <footer><span>주행 궤적</span><span>Nav2 계획</span><span>장애물</span></footer>
+  </section>
+  <aside>
+    <div>
+      <h1>HOME 출발 <small id="progress">0 / 5</small></h1>
+      <ol id="route" aria-label="방문 순서"></ol>
+    </div>
+    <dl>
+      <dt>다음 목적지</dt><dd id="goal">—</dd>
+      <dt>현재 속도</dt><dd id="speed">—</dd>
+      <dt>현재 계획 거리</dt><dd id="length">—</dd>
+      <dt>누적 주행 거리</dt><dd id="distance">—</dd>
+    </dl>
+    <p id="reason" role="status">시뮬레이터 연결 중</p>
+    <nav><button id="start" disabled>주행 시작</button><button id="stop" disabled>정지</button></nav>
+  </aside>
+</main>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d');
+const map = new Image();
+const labels = {BOOT:'준비 중', READY:'출발 대기', RUNNING:'주행 중', DONE:'복귀 완료', FAILED:'주행 중단'};
+let latest = null, started = false, stopping = false, error = '';
+
+function draw() {
+  const w = canvas.clientWidth, h = canvas.clientHeight, ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.round(w * ratio);
+  canvas.height = Math.round(h * ratio);
+  if (!latest || !map.naturalWidth) return;
+  ctx.scale(ratio, ratio);
+  const s = latest, scale = Math.min(w / map.naturalWidth, h / map.naturalHeight);
+  const width = map.naturalWidth * scale, height = map.naturalHeight * scale;
+  const left = (w - width) / 2, top = (h - height) / 2, ppm = scale / s.resolution;
+  const pixel = ([x,y]) => [left + (x - s.origin[0]) * ppm, top + height - (y - s.origin[1]) * ppm];
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(map, left, top, width, height);
+  if (s.obstacle) {
+    const [x,y] = pixel(s.obstacle), a = ppm * s.obstacle[2], b = ppm * s.obstacle[3];
+    ctx.fillStyle = '#ec6919aa';
+    ctx.strokeStyle = '#bf4d0b';
+    ctx.lineWidth = 2;
+    ctx.fillRect(x-a/2, y-b/2, a, b);
+    ctx.strokeRect(x-a/2, y-b/2, a, b);
+  }
+  function line(points, color, dash) {
+    ctx.beginPath();
+    points.forEach((p,i) => i ? ctx.lineTo(...pixel(p)) : ctx.moveTo(...pixel(p)));
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = color;
+    ctx.setLineDash(dash);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  line(s.trail, '#008677', []);
+  line(s.plan, '#723cc6', [7,5]);
+  const small = h < 350;
+  ctx.font = small ? 'bold 11px system-ui' : 'bold 14px system-ui';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const [id,point] of Object.entries(s.points)) {
+    const [x,y] = pixel(point);
+    ctx.fillStyle = id === s.route[s.index+1] ? '#ad500c' : '#173458';
+    ctx.beginPath();
+    ctx.arc(x, y, 5, 0, Math.PI*2);
+    ctx.fill();
+    const a = ctx.measureText(id).width / 2 + 5, b = small ? 8 : 10;
+    const lx = Math.max(a, Math.min(w-a,x)), ly = y < 2*b+12 ? y+b+11 : y-b-11;
+    ctx.fillRect(lx-a,ly-b,2*a,2*b);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(id, lx, ly);
+  }
+  if (s.pose) {
+    ctx.translate(...pixel(s.pose));
+    ctx.rotate(-s.pose[2]);
+    ctx.beginPath();
+    ctx.moveTo(12,0); ctx.lineTo(-8,-8); ctx.lineTo(-5,0); ctx.lineTo(-8,8); ctx.closePath();
+    ctx.fillStyle = '#0070ed';
+    ctx.strokeStyle = 'white';
+    ctx.lineWidth = 2;
+    ctx.fill(); ctx.stroke();
+  }
+}
+
+function render() {
+  const s = latest;
+  document.body.dataset.status = s ? s.status : 'OFFLINE';
+  el('status').textContent = s ? labels[s.status] : '연결 끊김';
+  el('start').disabled = started || stopping || s?.status !== 'READY' || !map.naturalWidth;
+  el('stop').disabled = !started || stopping || ['FAILED','DONE'].includes(s?.status);
+  el('reason').textContent = error || (s ? s.reason || 'Gazebo 시뮬레이션 전용' : '수신 중단 · 상태 확인 필요');
+  draw();
+  if (!s) {
+    for (const key of ['goal','speed','length','distance','progress']) el(key).textContent = '—';
+    el('route').replaceChildren();
+    return;
+  }
+  el('progress').textContent = s.index + ' / ' + (s.route.length - 1);
+  el('route').replaceChildren(...s.route.slice(1).map((id,i) => {
+    const li = document.createElement('li');
+    li.textContent = id;
+    li.className = i < s.index ? 'past' : i === s.index ? 'next' : '';
+    return li;
+  }));
+  el('goal').textContent = s.route[s.index+1] || '—';
+  el('speed').textContent = Number.isFinite(s.speed) ? s.speed.toFixed(2) + ' m/s' : '—';
+  el('distance').textContent = s.distance.toFixed(2) + ' m';
+  const length = s.plan.reduce((sum,[x,y],i,p) =>
+    i ? sum + Math.hypot(x-p[i-1][0],y-p[i-1][1]) : 0, 0);
+  el('length').textContent = s.plan.length > 1 ? length.toFixed(2) + ' m' : '—';
+}
+async function poll() {
+  try {
+    const res = await fetch('/state', {cache:'no-store', signal:AbortSignal.timeout(1500)});
+    const state = await res.json();
+    if (!res.ok || state.mode !== 'SIM' || !Object.hasOwn(labels,state.status)) throw Error();
+    latest = state;
+    if (state.status === 'RUNNING') started = true;
+    render();
+  } catch {
+    latest = null;
+    render();
+  } finally {
+    setTimeout(poll,400);
+  }
+}
+async function command(id) {
+  if (el(id).disabled) return;
+  if (id === 'start') started = true;
+  else stopping = true;
+  error = '';
+  render();
+  try {
+    const res = await fetch('/'+id, {method:'POST', headers:{'X-Moveit-Sim':'1'},
+                                    signal:AbortSignal.timeout(3000)});
+    if (!res.ok) {
+      if (id === 'start') started = false;
+      else stopping = false;
+      error = '요청 거절 · 상태 확인 필요';
+    }
+  } catch {
+    if (id === 'stop') stopping = false;
+    error = '응답 미확인 · 자동 재시도하지 않음';
+  } finally {
+    render();
+  }
+}
+el('start').onclick = () => command('start');
+el('stop').onclick = () => command('stop');
+new ResizeObserver(draw).observe(canvas);
+map.onload = render;
+map.onerror = () => { error = '지도를 불러올 수 없음'; render(); };
+map.src = '/map.png';
+poll();
+</script>
+</body>
+</html>
