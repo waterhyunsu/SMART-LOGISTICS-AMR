@@ -72,11 +72,6 @@ def build_world(sdf, robot, params, config):
     for item in world.findall('model'):
         if item.get('name') != 'floor':
             world.remove(item)
-    # This test consumes only 2D scans. Avoid rendering an unused depth image
-    # on the same CPU as the laser, TF and command watchdog.
-    for link in robot.findall('link'):
-        for sensor in link.findall("sensor[@type='depth']"):
-            link.remove(sensor)
     robot.find("plugin[@name='gz::sim::systems::DiffDrive']/odom_publish_frequency").text = '100'
     robot.find(".//sensor[@type='imu']/update_rate").text = '100'
     x, y, yaw = config['home']

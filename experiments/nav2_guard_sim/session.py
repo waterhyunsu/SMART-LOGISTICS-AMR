@@ -3,7 +3,7 @@ from math import hypot, isfinite
 
 
 ZERO = (0., 0.)
-# The packaged model publishes odometry at 30 Hz and laser scans at 5 Hz.
+# Our public world uses 50 Hz odometry and the classroom 100 Hz. Scans are 5 Hz.
 MAX_AGE = {'odom': .18, 'imu': .25, 'scan': .50}
 COMMAND_LEASE = .2
 FIRST_COMMAND_TIMEOUT = 5.

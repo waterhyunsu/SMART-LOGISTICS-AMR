@@ -65,9 +65,19 @@ def generate_launch_description():
     temp = TemporaryDirectory(prefix='guard-gazebo-')
     folder = Path(temp.name)
     sdf = ET.fromstring(xacro.process_file(str(AIRPORT / 'assets/airport.sdf.xacro')).toxml())
-    sdf.find('world/physics/real_time_factor').text = '0.8'
+    # Keep physics, odometry, IMU and the 20 Hz public controller on integer
+    # ticks. The classroom circuit overrides the step and odometry below.
+    sdf.find('world/physics/real_time_factor').text = '1.0'
+    sdf.find('world/physics/max_step_size').text = '0.005'
     model = ET.fromstring(xacro.process_file(str(tb / 'urdf/gz_waffle.sdf.xacro')).toxml()).find('model')
+    # This test consumes only 2D scans. Avoid rendering an unused depth image
+    # on the same CPU as the laser, TF and command watchdog.
+    for link in model.findall('link'):
+        for sensor in link.findall("sensor[@type='depth']"):
+            link.remove(sensor)
     model.find("plugin[@name='gz::sim::systems::DiffDrive']/topic").text = '/guard_sim/wheels'
+    model.find("plugin[@name='gz::sim::systems::DiffDrive']/odom_publish_frequency").text = '50'
+    model.find(".//sensor[@type='imu']/update_rate").text = '100'
     observer = ET.SubElement(model, 'plugin', filename='gz-sim-odometry-publisher-system',
                              name='gz::sim::systems::OdometryPublisher')
     ET.SubElement(observer, 'odom_topic').text = '/guard_sim/world'
@@ -79,7 +89,6 @@ def generate_launch_description():
         from experiments.nav2_guard_sim.circuit import build_world, keep_valid_final_path
         config = Path(os.environ['MOVEIT_CIRCUIT_CONFIG'])
         keep_valid_final_path(params['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml'])
-        sdf.find('world/physics/real_time_factor').text = '1.0'
         sdf.find('world/physics/max_step_size').text = '0.010'
         build_world(sdf, model, params, json.loads(config.read_text()))
         map_path = config.with_name('map.yaml')
@@ -99,13 +108,16 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(str(nav / 'launch/bringup_launch.py')),
         launch_arguments={'map': str(map_path), 'use_sim_time': 'true',
                           'use_composition': 'False', 'params_file': str(folder / 'trial.yaml')}.items())
-    # In circuit mode the parent owns Gazebo so it can drain the ROS bridge
-    # before stopping the server. Publish the completed SDF atomically.
+    # All trials drain ROS before stopping their own Gazebo server. Direct
+    # launch still owns both processes. Publish a complete file without overwrite.
     simulation = []
-    if os.environ.get('MOVEIT_CIRCUIT_CONFIG'):
-        staging = config.with_name('trial.sdf.tmp')
-        staging.write_bytes((folder/'trial.sdf').read_bytes())
-        staging.rename(config.with_name('trial.sdf'))
+    if output_dir := os.environ.get('MOVEIT_GUARD_WORLD_DIR'):
+        target = Path(output_dir) / 'trial.sdf'
+        staging = target.with_suffix('.sdf.tmp')
+        with staging.open('xb') as stream:
+            stream.write((folder / 'trial.sdf').read_bytes())
+        target.hardlink_to(staging)
+        staging.unlink()
     else:
         simulation.append(ExecuteProcess(
             cmd=['gz', 'sim', '-s', '-r', '--headless-rendering', str(folder / 'trial.sdf')]))
