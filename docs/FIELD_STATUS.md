@@ -71,6 +71,7 @@ Python 3.13 환경에서 ROS 2·Gazebo 없이 검토했다. 실차·공용 PC �
 | 항목 | 결과 | 다음 확인 |
 |---|---|---|
 | 종료 중 비영 6건 | **[SIM 확인 · 공용 PC 1회]** velocity_smoother OPEN_LOOP 감속 꼬리다. 종료 뒤 같은 헤더 시각으로 0.135→0.010 m/s의 6틱이 이어졌고, 그다음 정확히 0이 됐다. 그 앞 1건은 종료 1.8 ms 뒤 도착한, 취소 전에 출발한 명령이다. 가속·재출발은 없었다. | 왕복 시험 기록 비교. 실차 Nav2에서 같은 분류를 반복. 같은 실행의 `[ERROR]`는 종료 시 SIGTERM 전환이다(A 확인). |
+| 종료 후 명령 (12/24 공용 PC 3회 추가) | 정상 도착 꼬리 10틱, 왕복 S1 10틱·HOME 9틱, 취소 6틱. 모두 0에 도달했고 위반·재출발 0건이다. 성공 뒤 꼬리는 정차 회전 감속이다. 메시지별 GID는 이 rclpy에서 얻지 못했다 [미확인]. | 실차 Nav2에서 `stop_observer`로 같은 판정 |
 | 복구 직후 1건 | 입력 무시 구간에도 Nav2가 정상 생성한 새 명령을 거절한 것이다. 지연 송신 근거로 보지 않는다. | 실차에서는 단절 중 생성 명령을 기체 감시기가 막는지 C·A와 확인 |
 | D 종료 근거 | `amr_navigation/stop_evidence.py` 추가. 하위 목표 8종 종료, 상위 비영 금지, 꼬리 규칙(시각·감소·방향·틱 수·0 도달·0.1 s 정적)이 모두 맞을 때만 `no_active_goal`·`no_pending_dispatch`가 참이다. 오프라인 테스트 통과 | 실제 노드 연결과 SIM 재현 [미확인] |
 | 실차 Nav2 설정 | `config/nav2_real_overrides.yaml` + 생성기 `real_params.py` [초안-팀합의필요]. 5개 노드 TwistStamped, 출력 `cmd_vel`, GridBased·use_astar=false, 정차 0.05 m/0.08 rad, PoseProgressChecker, 후진 금지, SIM 상한 이하. 위반 시 생성 거부 | A 승인, C 드라이버의 곡선 주행 허용 여부 대조 |
