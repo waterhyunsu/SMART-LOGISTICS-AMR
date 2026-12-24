@@ -1,16 +1,15 @@
-"""BENCH only: one admitted leg, one local monotonic clock, no ROS or I/O.
+"""One admitted leg, one local monotonic clock, no ROS or I/O.
 
 The caller supplies every odometry sample and issued command in consecutive
 paired frames. map_xy is localized at odom_stamp. A map plan may update much
 more slowly, but every frame must identify the exact plan currently in use.
-Pass the returned PlanSample (including None on failure) to FieldNavigation.
-BudgetBench owns segment clearance, limits and the initial grant check.
+LegMonitor checks segment clearance and limits on the derived PlanSample.
 """
 from dataclasses import dataclass
 import math
 import re
 
-from .budget_bench import BudgetBench, PlanSample, _number, _ns, sample_current
+from .budget_bench import LegMonitor, PlanSample, _number, _ns, sample_current
 
 
 @dataclass(frozen=True)
@@ -79,8 +78,8 @@ class ProgressObserver:
     """Produce plan-bound budget inputs. A missed frame invalidates this leg."""
 
     def __init__(self, goal_id, plan_id, revision, granted_path, target_xy):
-        if (not BudgetBench.valid_grant(goal_id, granted_path)
-                or not BudgetBench.valid_grant(plan_id, granted_path)
+        if (not LegMonitor.valid_grant(goal_id, granted_path)
+                or not LegMonitor.valid_grant(plan_id, granted_path)
                 or type(revision) is not str or not re.fullmatch('[A-Za-z0-9_-]{1,128}', revision)
                 or not _vector(target_xy, 2)):
             raise ValueError('invalid progress binding')
@@ -119,7 +118,7 @@ class ProgressObserver:
         if update is not None:
             if (type(update) is not PlanUpdate or not self._matches(update)
                     or not sample_current(now, update.stamp)
-                    or not BudgetBench.valid_grant(update.plan_id, update.path)
+                    or not LegMonitor.valid_grant(update.plan_id, update.path)
                     or math.dist(update.path[0], frame.map_xy) > .08
                     or math.dist(update.path[-1], self._target) > .08
                     or (self._plan and _ns(update.stamp) <= _ns(self._plan.stamp))):

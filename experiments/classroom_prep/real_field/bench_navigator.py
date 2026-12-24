@@ -153,7 +153,7 @@ def _transition(node, client, transition_id):
 
 
 @contextmanager
-def bench(*, child=None):
+def bench(*, child=None, preview=None):
     """Enter before rclpy.init. Spin only the exposed client node in the caller."""
     with tempfile.TemporaryDirectory(prefix='moveit_nav_probe_') as home, _isolate(home):
         import rclpy
@@ -178,7 +178,8 @@ def bench(*, child=None):
         rclpy.init(args=[])
         try:
             client = rclpy.create_node('bench_client', namespace=namespace, cli_args=[
-                '--ros-args', '-r', '/navigate_to_pose:=navigate_to_pose'])
+                '--ros-args', '-r', '/navigate_to_pose:=navigate_to_pose',
+                '-r', '/compute_path_to_pose:=compute_path_to_pose'])
             for _ in range(12):
                 rclpy.spin_once(client, timeout_sec=.05)
             if set(client.get_node_names_and_namespaces()) != {('bench_client', namespace)}:
@@ -188,6 +189,10 @@ def bench(*, child=None):
             def capture(handle):
                 pose = handle.request.goal
                 result = ComputePathToPose.Result()
+                if preview is not None and handle.request.planner_id == 'GridBased':
+                    result.path = preview(handle.request, planner.get_clock().now().to_msg())
+                    handle.succeed()
+                    return result
                 if handle.request.planner_id != 'CaptureOnly' or pose.header.frame_id != 'map':
                     handle.abort()
                     return result
@@ -225,6 +230,9 @@ def bench(*, child=None):
                 '-p', 'navigate_to_pose.plugin:=nav2_bt_navigator::NavigateToPoseNavigator',
                 '-p', 'error_code_names:=[compute_path_error_code,follow_path_error_code]',
                 '-p', f'default_nav_to_pose_bt_xml:={path}',
+                # Allow the synthetic FollowPath server to drain a cancellation
+                # within A's original 2 s deadline, as in the guarded SIM.
+                '-p', 'default_cancel_timeout:=500',
                 '-p', 'wait_for_service_timeout:=2500', '--log-level', 'warn'],
                 cwd=home, stdin=subprocess.DEVNULL, start_new_session=True)
             life = client.create_client(ChangeState, 'bt_navigator/change_state')

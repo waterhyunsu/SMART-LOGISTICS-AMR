@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 ACTION = '/navigate_to_pose'
 _IN_FLIGHT = ('pending', 'active', 'canceling')
+_DEFAULT = object()
 
 
 def _done(future):
@@ -23,10 +24,13 @@ def _done(future):
 class Nav2Transport:
     """Use send, cancel and poll serially from the ROS owner, never from HTTP."""
 
-    def __init__(self, node, free_cell, *, accept_s=2., result_s=105., cancel_s=2.):
+    def __init__(self, node, free_cell, *, accept_s=2., result_s=_DEFAULT, cancel_s=2.):
         from rclpy.action import ActionClient
         from nav2_msgs.action import NavigateToPose
 
+        self._plan_deadline = result_s is _DEFAULT
+        if self._plan_deadline:
+            result_s = 105.
         if not callable(free_cell) or not all(
                 type(s) in (float, int) and math.isfinite(s) and s > 0
                 for s in (accept_s, result_s, cancel_s)):
@@ -80,7 +84,7 @@ class Nav2Transport:
             self._owner = owner
         return owner == self._owner
 
-    def send(self, target, *, goal_id=None, admit=None):
+    def send(self, target, *, goal_id=None, admit=None, leg=None):
         """Reserve the attempt before the first possibly ambiguous network call."""
         from nav2_msgs.action import NavigateToPose
         from unique_identifier_msgs.msg import UUID as GoalID
@@ -105,17 +109,33 @@ class Nav2Transport:
             raise RuntimeError('invalid field clock')
         goal = NavigateToPose.Goal(pose=_pose(point, stamp))
         uid = GoalID(uuid=list(bytes.fromhex(gid)))
+        # A plan-bound transport shares the original owner deadline. Replans,
+        # slow dispatch or a later acceptance cannot renew it. Keep explicitly
+        # shorter transport settings and both acknowledgement deadlines.
+        end = None
+        if leg is not None:
+            from .budget_bench import LegBudget, estimate, sample_current
+            if (type(leg) is not LegBudget or leg.goal_id != gid or admit is None
+                    or (leg.distance_m, leg.duration_s) != estimate(leg.planned_m)
+                    or not sample_current(time.monotonic(), leg.started)):
+                raise ValueError('missing or invalid plan-bound deadline')
+            end = leg.started + (leg.duration_s if self._plan_deadline
+                                 else min(self._result_s, leg.duration_s))
         # Map validation and DDS graph discovery can outlive the observation.
         # A new ROS stamp must never renew the operator's previous approval.
+        if self._free(*point[:2]) is not True:
+            raise ValueError('target or command path changed during discovery')
         if admit is not None and admit() is not True:
+            return None
+        start = time.monotonic()
+        if leg is not None and (not sample_current(start, leg.started) or start >= end):
             return None
         self._seen.add(gid)
         self._goal_id = gid
         self._handle = self._accept = self._result = self._ack = None
         self._cancel_sent = self._ack_ok = False
         self._state, self._reason = 'pending', ''
-        start = time.monotonic()
-        self._end = start + self._result_s
+        self._end = start + self._result_s if end is None else end
         self._deadline = min(start + self._accept_s, self._end)
         try:
             self._accept = self._client.send_goal_async(goal, goal_uuid=uid)
@@ -150,6 +170,38 @@ class Nav2Transport:
             self._deadline = min(self._deadline, time.monotonic() + self._cancel_s)
             self._state = 'canceling'
             self._cancel_once()
+
+    def retire(self):
+        """Final owner call. Fence the client and catch acceptance after shutdown.
+
+        Leave the executor alive to process callbacks. Sending a cancellation
+        never clears a review lock or constitutes evidence of termination.
+        """
+        if self._state not in _IN_FLIGHT and self._state != 'lost':
+            return
+        self._lose('owner_closed')
+        # poll() is serialized with retirement. Transfer a pending acceptance
+        # to the callback exactly once so no later poll can consume it too.
+        future, self._accept = self._accept, None
+        if future is None:
+            return
+        expected = self._goal_id
+
+        def cancel_late(reply):
+            try:
+                handle = reply.result()
+                if (handle.accepted is True and self._goal_id == expected
+                        and bytes(handle.goal_id.uuid).hex() == expected):
+                    self._handle = handle
+                    self._cancel_once()
+            except Exception:
+                # An ambiguous acceptance stays lost. No wildcard retries.
+                return
+
+        if future.done():
+            cancel_late(future)
+        else:
+            future.add_done_callback(cancel_late)
 
     def _accepted(self):
         if not _done(self._accept):
