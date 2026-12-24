@@ -1,6 +1,8 @@
 // Exercise the same synchronous selection boundary without opening any device.
 #include "driver_cycle.hpp"
 #include <iostream>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -19,7 +21,8 @@ struct TestPort {
   std::vector<Command> sent;
   Time now{5000*ms, 9000*ms};
   bool lost = false;
-  int64_t wait = 0, send_time = ms;
+  int64_t wait = 0, send_time = ms, wall_jump = 0;
+  DriverCycle * revoke_in_flight = nullptr;
   void advance(int64_t dt) { now.mono += dt; now.wall += dt; }
 
   template<class Choose>
@@ -33,16 +36,23 @@ struct TestPort {
     std::memcpy(&c.angular, data+20, 4);
     for (int i=4; i<20; ++i) CHECK(!data[i]);
     sent.push_back(c);
+    if (revoke_in_flight) revoke_in_flight->revoke();
     advance(send_time);
+    now.wall += wall_jump;
     return !lost;
   }
 };
+const LegPlan planned{binding.goal, Goal{8}, "synthetic_revision", 4.5};
 struct Trial {
+  explicit Trial(const LegPlan & plan) : bound(binding), leg(plan), driver(bound, plan) {}
+  explicit Trial(const Binding & sources = binding) : bound(sources), driver(bound) {}
+  const Binding bound;
+  const std::optional<LegPlan> leg;
   TestPort port;
-  DriverCycle driver{binding};
+  DriverCycle driver;
   Input input(double v = 0) {
     Input in;
-    in.sources = binding;
+    in.sources = bound;
     in.publishers = 1;
     in.active = in.unique_sensors = in.watchdog_ok = true;
     in.interlocks_ok = in.clearance_ok = in.localized = true;
@@ -50,12 +60,14 @@ struct Trial {
     in.voltage_cv = 1200;
     auto now = port.now;
     const auto stamp = now.wall-ms;
+    if (leg) in.plan=PlanSample{bound.goal,leg->plan_id,leg->revision,now.mono-ms,
+                               leg->planned_m};
     const bool stopped = driver.state()!=State::driving;
     const int tick = stopped ? 0 : static_cast<int>(port.sent.size());
     in.sample = Sample{now.mono-ms, static_cast<uint32_t>(now.mono/ms),
                        stamp,stamp,stamp,{tick,tick},{!stopped,!stopped},0.,0.,0.};
     in.scan = Scan{stamp,true,0};
-    in.command = Twist{binding.goal,binding.sender,binding.navigator,stamp,v};
+    in.command = Twist{bound.goal,bound.sender,bound.navigator,stamp,v};
     in.ack = 999; in.ack_at = -9;  // untrusted producer cannot supply acknowledgements
     return in;
   }
@@ -67,11 +79,24 @@ struct Trial {
   void start() {
     for(int i=0;i<5;++i) CHECK(step(input()));
     auto in = input();
-    in.manual = Approval{binding.goal,port.now.mono-ms};
+    in.manual = Approval{bound.goal,port.now.mono-ms,leg ? leg->plan_id : Goal{}};
     CHECK(step(in));
     CHECK(step(input()));
     CHECK(step(input(.02)));
     CHECK(port.sent.back().linear == 2);
+  }
+  Input silence() {
+    auto in = input();
+    in.command.reset();
+    in.active = false;
+    return in;
+  }
+  StopReport report() const { return driver.stop_report(port.now); }
+  void drain(int n) {
+    for (int i=0; i<n; ++i) {
+      CHECK(!step(silence()));
+      CHECK(!port.sent.back().linear && !port.sent.back().angular);
+    }
   }
   void locked() {
     CHECK(driver.state()==State::ended);
@@ -80,9 +105,243 @@ struct Trial {
     CHECK(!port.sent.back().linear);
   }
 };
+
+StopReport clean_stop(Trial & t) {
+  t.start();
+  CHECK(t.report().state == StopState::pending);
+  t.driver.revoke();
+  for (int i=0; i<4; ++i) {
+    t.drain(1);
+    CHECK(t.report().state == StopState::pending);
+    CHECK(t.report().zero_ack_at == 5401*ms);
+  }
+  t.drain(1);
+  const auto report = t.report();
+  CHECK(report.state == StopState::confirmed);
+  CHECK(report.goal == t.bound.goal && report.navigator == t.bound.navigator);
+  CHECK(report.zero_ack_at == 5401*ms && report.last_read_at == 5599*ms);
+  CHECK(report.checked_at == 5601*ms);
+  return report;
 }
 
-int main() {
+void planned_leg_writes() {
+  { Trial t(planned); t.start();
+    for (int i=0; i<3000; ++i) {
+      auto in=t.input(.03);
+      in.plan->remaining_m=std::max(0.,planned.planned_m-i*.0015);
+      CHECK(t.step(in));
+      CHECK(t.port.sent.back().linear==3);
+    }
+    t.driver.revoke();
+    t.drain(5);
+    CHECK(t.report().state==StopState::confirmed); }
+  { Trial t(planned); t.start();
+    auto in=t.input(.03); in.plan->remaining_m=4.949;
+    CHECK(!t.step(in)); t.locked();
+    CHECK(t.driver.reason()==Reason::distance); }
+  // The old observation was 149 ms old at selection. Even a fresh plan
+  // must not hide an expired lease while the prior command could still run.
+  for (bool revoke : {false, true}) {
+    Trial t(planned); t.start();
+    const auto stamp=t.port.now.mono-51*ms;
+    for (int i=0; i<2; ++i) {
+      auto in=t.input(.03); in.plan->stamp=stamp+(i+1)*ms;
+      CHECK(t.step(in));
+    }
+    t.port.send_time=31*ms;
+    if (revoke) t.driver.revoke();
+    CHECK(!t.step(revoke ? t.silence() : t.input(.03)));
+    CHECK(t.port.guard_fault && t.driver.reason()==Reason::plan);
+    CHECK(t.report().state==StopState::fault);
+    t.locked();
+  }
+}
+void previous_command_must_survive_write() {
+  enum class Next { revoke, zero, replace };
+  struct Timing { int write_ms, wall_jump_ms; bool expired; };
+  for (auto next : {Next::revoke, Next::zero, Next::replace}) {
+    for (auto timing : {Timing{48,0,false}, Timing{49,0,true}, Timing{50,0,true},
+                        Timing{48,1,true}, Timing{49,-1,true}}) {
+      Trial t; t.start();
+      for (int i=0; i<2; ++i) {
+        auto in=t.input(); in.command.reset(); CHECK(t.step(in));
+      }
+      // Old command is 151 ms old. Either clock alone may reach 200 ms
+      // during a write whose ACK gap is still strictly below 100 ms.
+      t.port.send_time=timing.write_ms*ms;
+      t.port.wall_jump=timing.wall_jump_ms*ms;
+      if (next==Next::revoke) t.driver.revoke();
+      const bool ok=t.step(next==Next::revoke ? t.silence() :
+                           t.input(next==Next::zero ? 0 : .03));
+      CHECK(ok==(next==Next::replace && !timing.expired));
+      t.port.send_time=ms; t.port.wall_jump=0;
+      t.driver.revoke();
+      t.drain(5);
+      if (timing.expired) {
+        CHECK(t.report().state==StopState::fault && !t.report().zero_ack_at);
+        CHECK(t.driver.reason()==Reason::timeout);
+      } else CHECK(t.report().state==StopState::confirmed);
+    }
+  }
+}
+
+void stalled_wheel_during_zero_write() {
+  for (int delay : {49,50}) {
+    Trial t; t.start();
+    for (int i=0; i<8; ++i) {
+      auto in=t.input(.02);
+      in.sample->velocity[1]=0; in.sample->ticks[1]=0;
+      CHECK(t.step(in));
+    }
+    // Right wheel has no motion feedback after 450 ms. Zero must be
+    // acknowledged before its 500 ms deadline, even after revocation.
+    t.driver.revoke(); t.port.send_time=delay*ms;
+    t.drain(1); t.port.send_time=ms; t.drain(4);
+    if (delay==49) CHECK(t.report().state==StopState::confirmed);
+    else {
+      CHECK(t.report().state==StopState::fault && !t.report().zero_ack_at);
+      CHECK(t.driver.reason()==Reason::stall);
+    }
+  }
+}
+
+void stop_tests() {
+  previous_command_must_survive_write();
+  stalled_wheel_during_zero_write();
+  { Trial t; clean_stop(t);
+    t.drain(5); CHECK(t.report().state == StopState::confirmed);
+    t.port.advance(50*ms);  // exactly 100 ms since the last decision
+    CHECK(t.report().state == StopState::fault);
+    t.drain(5); CHECK(t.report().state == StopState::fault); }
+  { Trial t; clean_stop(t);
+    // Independent ticks with no fresh feedback cannot renew a report.
+    for (int i=0; i<2; ++i) {
+      auto in=t.silence(); in.sample.reset();
+      CHECK(!t.step(in));
+    }
+    t.port.advance(28*ms);
+    CHECK(t.report().state == StopState::confirmed);  // 179 ms
+    t.port.advance(ms); CHECK(t.report().state == StopState::fault);
+    t.drain(1); CHECK(t.report().state == StopState::fault); }
+  { Trial t; clean_stop(t);
+    for (int i=0; i<8; ++i) {
+      auto in=t.silence(); in.scan.reset();
+      CHECK(!t.step(in));
+    }
+    CHECK(t.report().state == StopState::confirmed);
+    auto in=t.silence(); in.scan.reset();
+    CHECK(!t.step(in)); CHECK(t.report().state == StopState::fault); }
+  { Trial t; t.start();
+    CHECK(!t.step(t.input()));  // explicit zero is also a one-way stop
+    t.drain(4); CHECK(t.report().state == StopState::confirmed); }
+  { Trial t; t.start(); t.driver.revoke();
+    t.drain(1);
+    auto late = t.silence(); late.sample->read_at=t.report().zero_ack_at;
+    CHECK(!t.step(late));  // began before zero was confirmed
+    t.drain(3); CHECK(t.report().state == StopState::pending);
+    t.drain(1); CHECK(t.report().state == StopState::confirmed); }
+  { Trial t; t.start(); t.driver.revoke(); t.drain(4);
+    auto in=t.silence(); in.sample->velocity[0]=1;
+    CHECK(!t.step(in)); t.drain(3); CHECK(t.report().state == StopState::pending);
+    t.drain(1); CHECK(t.report().state == StopState::confirmed); }
+  { Trial t; t.start(); t.driver.revoke(); t.drain(1);
+    for (int i=0; i<4; ++i) {
+      auto in=t.silence(); in.sample->ticks[1]=i;
+      CHECK(!t.step(in));
+    }
+    CHECK(t.report().state == StopState::pending); }
+  { Trial t; t.start(); t.driver.revoke(); t.port.lost=true;
+    t.drain(1); t.port.lost=false; t.drain(5);
+    CHECK(!t.report().zero_ack_at && t.report().state == StopState::fault); }
+  { Trial t; t.start(); t.port.revoke_in_flight=&t.driver;
+    CHECK(!t.step(t.input(.03))); CHECK(t.port.guard_fault); t.locked();
+    CHECK(t.report().state == StopState::fault); }
+  { Trial t; t.start(); auto in=t.input(.02); in.scan->raw_near_hits=1;
+    CHECK(!t.step(in)); t.drain(5); CHECK(t.report().state == StopState::fault); }
+
+  { Trial t; t.start();
+    // Command expiry and revoke on the same tick cannot create a clean stop.
+    for (int i=0; i<3; ++i) {
+      auto in=t.input(.02); in.command.reset(); CHECK(t.step(in));
+    }
+    t.driver.revoke(); t.drain(5);
+    CHECK(t.report().state == StopState::fault); }
+  { Trial t; t.start(); auto in=t.input(); in.sample->x=.91;
+    CHECK(!t.step(in)); t.drain(5);
+    CHECK(t.report().state == StopState::fault); }
+  { Trial t; clean_stop(t);
+    auto in=t.silence(); in.sample->x=.91;
+    CHECK(!t.step(in)); CHECK(t.report().state == StopState::fault); }
+  for (int fault=0; fault<9; ++fault) {
+    Trial t; clean_stop(t);
+    auto in=t.silence();
+    if (fault==0) in.command=t.input(.01).command;
+    if (fault==1) in.command=t.input().command;
+    if (fault==2) in.sources.goal[0]++;
+    if (fault==3) in.sources.navigator[0]++;
+    if (fault==4) in.sample->velocity[1]++;
+    if (fault==5) in.sample->ticks[0]+=3;
+    if (fault==6) in.sample->board_ms-=50;
+    if (fault==7) in.watchdog_ok=false;
+    if (fault==8) in.manual=Approval{binding.goal,t.port.now.mono-ms};
+    CHECK(!t.step(in)); t.drain(5);
+    CHECK(t.report().state == StopState::fault);
+  }
+}
+
+// Synthetic exchange for the server-side BENCH. Never accepts a device path.
+std::string decode(const std::string & hex) {
+  const std::string digits="0123456789abcdef";
+  CHECK((hex.size()==32 || hex.size()==48) &&
+        hex.find_first_not_of(digits)==std::string::npos &&
+        hex.find_first_not_of('0')!=std::string::npos);
+  std::string out;
+  for (size_t i=0; i<hex.size(); i+=2)
+    out += static_cast<char>(digits.find(hex[i])*16 + digits.find(hex[i+1]));
+  return out;
+}
+
+template<class Bytes>
+std::string encode(const Bytes & bytes) {
+  std::ostringstream out;
+  out << std::hex << std::setfill('0');
+  for (unsigned char octet : bytes) out << std::setw(2) << unsigned(octet);
+  return out.str();
+}
+}
+
+int main(int argc, char **argv) {
+  if (argc != 1) {
+    if (argc != 4 || std::string(argv[1]) != "--stop-report") return 2;
+    Binding b = binding;
+    try {
+      const auto goal=decode(argv[2]);
+      if (goal.size()!=b.goal.size()) return 2;
+      std::copy(goal.begin(), goal.end(), b.goal.begin());
+      b.navigator=decode(argv[3]);
+    } catch (const std::runtime_error &) { return 2; }
+    Trial t(b);
+    const auto r=clean_stop(t);
+    const char * state = r.state == StopState::confirmed ? "confirmed" :
+                         r.state == StopState::pending ? "pending" : "fault";
+    std::cout << "{\"goal_id\":\"" << encode(r.goal) << "\",\"status_gid\":\""
+              << encode(r.navigator) << "\",\"state\":\"" << state
+              << "\",\"zero_ack_at\":" << r.zero_ack_at
+              << ",\"last_read_at\":" << r.last_read_at << ",\"checked_at\":" << r.checked_at << "}\n";
+    return 0;
+  }
+  stop_tests();
+  planned_leg_writes();
+  { Trial t; t.start(); t.port.send_time=50*ms;
+    CHECK(t.step(t.input(.03))); CHECK(!t.port.guard_fault); }  // 99 ms ACK gap
+  { Trial t; t.start(); t.port.send_time=51*ms;
+    // Each write took <100 ms, but acknowledgements are 100 ms apart.
+    CHECK(!t.step(t.input(.03))); CHECK(t.port.guard_fault); t.locked();
+    CHECK(t.driver.reason() == Reason::ack); }
+  { Trial t; t.start(); t.port.wall_jump=31*ms;
+    CHECK(!t.step(t.input(.03))); CHECK(t.port.guard_fault); t.locked();
+    CHECK(t.driver.reason() == Reason::clock); }
+
   { Trial t; t.start();
     for(int i=0; i<60; ++i) CHECK(t.step(t.input(i%2 ? .01 : .02)));
     t.driver.revoke(); CHECK(!t.step(t.input(.02))); t.locked(); }

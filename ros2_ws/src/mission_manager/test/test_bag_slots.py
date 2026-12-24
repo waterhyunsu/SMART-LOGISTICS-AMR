@@ -190,6 +190,41 @@ def test_recovery_requires_fresh_observation_after_arrival(tmp_path):
         assert node.slot_status()['handoff_ready']
 
 
+@pytest.mark.parametrize('alarm', [False, True])
+def test_restored_unload_wait_is_not_a_new_arrival(tmp_path, monkeypatch, alarm):
+    now = 10.
+    monkeypatch.setattr('mission_manager.node.monotonic', lambda: now)
+    path = tmp_path / 'db'
+    with monitored(path) as node:
+        node.observe_slots(False, False)
+        for step, sample in [('a-p', (True, False)), ('b-p', (True, True))]:
+            node.claim_next_goal()
+            node.arrive(step)
+            node.observe_slots(*sample)
+            assert node.handoff(step, node.state.mission_id, step) == 'accepted'
+        assert node.claim_next_goal().step_id == 'a-d'
+        if alarm:
+            node.observe_slots(False, True)
+        assert node.arrive('a-d')
+    with monitored(path) as node:
+        now = 11.
+        assert node.state.waiting and node.state.recovery_required
+        check = node.begin_recovery_check()
+        assert node.handle_recovery_observation(check, NavigationObservation.ARRIVED)
+        now = 11.1
+        # Unloaded at 10.9, after arrival and before the recovery check.
+        node.observe_slots(False, True, age=.2)
+        assert not node.slot_status()['handoff_ready']
+        assert node.state.slot_alarm is alarm
+        node.observe_slots(True, True, age=.15)
+        assert node.state.slot_alarm is alarm
+        node.observe_slots(False, True)
+        status = node.slot_status()
+        assert status['handoff_ready'] is (not alarm)
+        expected = 'rejected' if alarm else 'accepted'
+        assert node.handoff('fresh', node.state.mission_id, 'a-d') == expected
+
+
 def test_corrupt_slot_map_rejected(tmp_path):
     import json
     path = tmp_path / 'db'
@@ -203,7 +238,10 @@ def test_corrupt_slot_map_rejected(tmp_path):
         PersistentMission(path, 'm', monitor_bag_slots=True)
 
 
-def test_loss_during_travel_survives_restart_at_delivery(tmp_path):
+@pytest.mark.parametrize('timing', ['on_time', 'late', 'late_write_error'])
+def test_loss_during_travel_survives_restart_at_delivery(tmp_path, monkeypatch, timing):
+    now = 10.
+    monkeypatch.setattr('mission_manager.node.monotonic', lambda: now)
     path = tmp_path / 'db'
     with monitored(path) as node:
         node.observe_slots(False, False)
@@ -213,9 +251,25 @@ def test_loss_during_travel_survives_restart_at_delivery(tmp_path):
             node.observe_slots(*sample)
             assert node.handoff(step, node.state.mission_id, step) == 'accepted'
         assert node.claim_next_goal().step_id == 'a-d'
-        node.observe_slots(False, True)
+        now = 10.4
+        if timing == 'on_time':
+            node.observe_slots(False, True)
+            assert node.slot_status()['alarm']
+        now = 10.5
+        assert node.arrive('a-d')
+        now = 10.6
+        if timing == 'late_write_error':
+            node.state.db.execute('PRAGMA query_only=ON')
+            with pytest.raises(sqlite3.OperationalError):
+                node.observe_slots(False, True, age=.2)
+            node.state.db.execute('PRAGMA query_only=OFF')
+        elif timing == 'late':
+            node.observe_slots(False, True, age=.2)  # same 10.4 loss, delivered after arrival
         assert node.slot_status()['alarm']
-        node.arrive('a-d')
+        node.observe_slots(True, True, age=.15)  # pre-arrival data cannot release the alarm
+        node.observe_slots(False, True, age=.05)
+        assert node.state.slot_alarm and not node.slot_status()['handoff_ready']
+        assert node.handoff('early', node.state.mission_id, 'a-d') == 'rejected'
     with monitored(path) as node:
         node.state.reconcile('a-d', arrived=True)
         node.observe_slots(False, True)

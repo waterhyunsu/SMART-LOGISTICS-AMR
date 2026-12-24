@@ -30,7 +30,8 @@ class InputConflict(ValueError):
 
 
 class WebMission:
-    def __init__(self, manager, navigation, revision, waypoints, *, stop_available=None, commands=None):
+    def __init__(self, manager, navigation, revision, waypoints, *, stop_available=None,
+                 commands=None, costs=None):
         # The paired MOCK binds both routes to the same ledger. The dedicated
         # airport SIM gateway exposes no standalone navigation routes.
         self.commands = commands
@@ -48,6 +49,9 @@ class WebMission:
         self.next_recovery_lookup = 0.0
         if 'HOME' not in waypoints or manager.state.cost_revision not in (None, revision):
             raise ValueError('cost snapshot must contain HOME and match the stored mission')
+        self._has_snapshot = costs is not None
+        if self._has_snapshot:
+            manager.bind_cost_snapshot(revision, costs)
 
     def check_mission(self, mission_id):
         if mission_id != self.manager.state.mission_id:
@@ -85,14 +89,10 @@ class WebMission:
         state = self.manager.state
         if state.current:
             return state.steps[state.current].waypoint_id
-        if not state.completed:
-            return 'HOME'
-        # The web gateway completes steps exclusively through the append-only
-        # handoff ledger. JSON round trips preserve its insertion order.
-        for step, outcome in reversed(state.handoff_results.values()):
-            if outcome == 'accepted':
-                return state.steps[step].waypoint_id
-        raise InputConflict('last confirmed waypoint unavailable')
+        waypoint = self.manager.last_waypoint()
+        if waypoint is None:
+            raise InputConflict('last confirmed waypoint unavailable')
+        return waypoint
 
     def ready(self):
         return ((self.stop_available is None or self.stop_available())
@@ -128,6 +128,9 @@ class WebMission:
             if self.manager.request is None:
                 self.manager.request_plan(self._start(), self.revision)
             reason = 'waiting for an approved plan'
+        elif (self._has_snapshot and not state.waiting and self.manager.candidate is None
+              and not self.manager.active_route_reachable()):
+            reason = 'no directed path for the route including HOME'
         else:
             # Readiness may have expired while persisting the UUID. A fresh run
             # can release only the exact ticket still held locally before send.
@@ -209,6 +212,8 @@ class WebMission:
         try:
             goal = self.manager.current_goal() or self.manager.claim_next_goal()
             if goal is None:
+                if self._has_snapshot and self.manager.plan_status == 'rejected':
+                    self.authorized = False
                 return
             # Readiness and ownership may change during either SQLite commit.
             if not self._dispatch_ready():
@@ -318,7 +323,7 @@ def make_app(bridge):
 
 
 async def serve(manager, snapshot_path, port, *, sim_bag_stop=False):
-    revision, waypoints, _ = load_snapshot(snapshot_path)
+    revision, waypoints, costs = load_snapshot(snapshot_path)
     stop = available = None
     if sim_bag_stop:
         from unique_identifier_msgs.msg import UUID
@@ -331,7 +336,7 @@ async def serve(manager, snapshot_path, port, *, sim_bag_stop=False):
             return pub.get_subscription_count() == 1
 
     bridge = WebMission(manager, NavigationServices(manager, request_stop=stop),
-                        revision, waypoints, stop_available=available)
+                        revision, waypoints, stop_available=available, costs=costs)
     executor = SingleThreadedExecutor(context=manager.context)
     executor.add_node(manager)
     manager.create_timer(0.1, bridge.advance)

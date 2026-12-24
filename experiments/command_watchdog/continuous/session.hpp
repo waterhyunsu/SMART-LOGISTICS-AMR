@@ -2,11 +2,11 @@
 #pragma once
 #include "../feedback_guard.hpp"
 #include "../stream_window.hpp"
+#include "leg_budget.hpp"
 #include <optional>
 #include <utility>
 
 namespace moveit_guard::continuous {
-using Goal = std::array<uint8_t, 16>;
 using Gid = std::string;  // complete binary rmw_gid_t data, including zero bytes
 struct Binding {
   Goal goal{};
@@ -27,6 +27,7 @@ struct Twist {
 struct Approval {
   Goal goal{};
   int64_t requested = 0;  // local monotonic ns
+  Goal plan_id{};  // required only for the separate planned-leg trial
 };
 struct Sample {
   int64_t read_at = 0;  // monotonic ns, beginning of the board read
@@ -54,32 +55,58 @@ struct Input {
   std::optional<Scan> scan;
   std::optional<Twist> command;
   std::optional<Approval> manual;
+  std::optional<PlanSample> plan;
 };
 
 enum class State { locked, approved, ready, driving, ended };
 enum class Reason { none, clock, watchdog, ack, identity, sensor, obstacle, interlock,
-                    approval, command, timeout, distance, turn, stop, stall };
+                    approval, command, timeout, distance, turn, stop, stall, plan };
+
+namespace detail {
+// Charge the larger of issued travel and observed travel, including coast-down.
+struct Travel {
+  double observed = 0, issued = 0;
+  void odometry(double dx, double dy) { observed += std::hypot(dx, dy); }
+  void integrate(double speed_mps, double seconds) { issued += speed_mps * seconds; }
+  bool exhausted(double limit_m, double reserved_m = 0) const {
+    return std::max(observed, issued) + reserved_m >= limit_m;
+  }
+};
+}  // namespace detail
 
 class Session {
+  friend class DriverCycle;
   static constexpr int64_t ms = 1000000;
   static constexpr int64_t period = 100*ms;
   // Trial budgets per leg. Reserve one watchdog period before each return.
-  static constexpr int64_t duration = 105000*ms;
-  static constexpr double travel_m = .90, turn_rad = 6.65, pi = 3.141592653589793;
+  static constexpr double turn_rad = 6.65, pi = 3.141592653589793;
+  const std::optional<LegPlan> plan_;
+  const LegBudget budget_{.90, 105};
+  int64_t plan_stamp_ = 0;
   const Binding expected_;
   State state_ = State::locked;
   Reason reason_ = Reason::none;
   StopEvidence stop_;
   StreamWindow wheel_ = StreamWindow::wheels(), scan_ = StreamWindow::scan();
   Sample last_{};
-  Time origin_{}, previous_{}, approved_{}, received_{};
-  int64_t last_stamp_ = 0, zero_ready_ = 0;
+  struct CommandLease {
+    Time received{};
+    int64_t stamp = 0;
+    bool current(Time t) const {
+      return t.wall-stamp < 200*ms &&
+             t.mono-received.mono < 200*ms-(received.wall-stamp);
+    }
+  };
+  CommandLease command_{};
+  Time origin_{}, previous_{}, approved_{};
+  int64_t zero_ready_ = 0;
   std::array<int64_t,2> motion_at_{};
   std::array<int32_t,2> motion_ticks_{};
   uint64_t sequence_ = 0;
   unsigned zeros_ = 0;
   Command output_{};
-  double path_ = 0, turn_ = 0, issued_path_ = 0, issued_turn_ = 0;
+  detail::Travel travel_;
+  double turn_ = 0, issued_turn_ = 0;
 
   static bool valid(const Gid & g) {
     return (g.size() == 16 || g.size() == 24) &&
@@ -88,13 +115,34 @@ class Session {
   static bool fresh(int64_t now, int64_t then, int64_t age) {
     return then > 0 && then <= now && now - then < age;
   }
-  static bool clocks(Time t, Time base) {
-    return t.mono > base.mono && t.wall > base.wall &&
+  static bool consistent(Time t, Time base) {
+    return t.mono >= base.mono && t.wall >= base.wall &&
            std::abs((t.wall-base.wall)-(t.mono-base.mono)) <= 30*ms;
+  }
+  bool plan_current(Time t, int64_t stamp) const {
+    return !plan_ || fresh(t.mono, stamp, 180*ms);
+  }
+  Reason check_plan(Time t, const Input & in) {
+    if (!plan_) return in.plan ? Reason::plan : Reason::none;
+    if (!in.plan || (plan_stamp_ && !plan_current(t, plan_stamp_))) return Reason::plan;
+    const auto & sample = *in.plan;
+    if (sample.goal_id != expected_.goal || sample.plan_id != plan_->plan_id ||
+        sample.revision != plan_->revision || !plan_current(t, sample.stamp) ||
+        sample.stamp <= plan_stamp_ ||
+        (!plan_stamp_ && sample.remaining_m != plan_->planned_m) ||
+        !(sample.remaining_m >= 0 && sample.remaining_m <= 5.)) return Reason::plan;
+    // A replan cannot enlarge the initial grant. Reserve 100 ms at full speed.
+    if (std::max(travel_.issued, travel_.observed) + sample.remaining_m + .003 >= budget_.distance_m)
+      return Reason::distance;
+    if (std::max(turn_, issued_turn_) + .01 >= turn_rad) return Reason::turn;
+    const double elapsed = (t.mono-origin_.mono)*1e-9;
+    if (elapsed + sample.remaining_m/.03 + .10 >= budget_.duration_s) return Reason::timeout;
+    plan_stamp_ = sample.stamp;
+    return Reason::none;
   }
   bool identity(const Input & in) const {
     const auto & actual = in.sources;
-    return in.active && in.publishers == 1 && in.unique_sensors &&
+    return in.publishers == 1 && in.unique_sensors &&
       actual.goal != Goal{} && actual.goal == expected_.goal &&
       valid(actual.sender) && actual.sender == expected_.sender &&
       valid(actual.laser) && actual.laser == expected_.laser &&
@@ -109,7 +157,7 @@ class Session {
         !wheel_.advance(t.mono, t.wall, s.wheel_stamp) ||
         !std::isfinite(s.x) || !std::isfinite(s.y) || !(std::abs(s.yaw) <= pi)) return false;
     if (last_.read_at) {
-      path_ += std::hypot(s.x-last_.x, s.y-last_.y);
+      travel_.odometry(s.x-last_.x, s.y-last_.y);
       turn_ += std::abs(std::remainder(s.yaw-last_.yaw, 2*pi));
     }
     if (state_ == State::driving) {
@@ -124,8 +172,8 @@ class Session {
           motion_ticks_[i] = s.ticks[i];
         }
       }
-    } else {
-      if (s.velocity[0] || s.velocity[1] || path_ > .002 || turn_ > .01) return false;
+    } else if (state_ != State::ended) {
+      if (s.velocity[0] || s.velocity[1] || travel_.observed > .002 || turn_ > .01) return false;
       // The first baseline has no confirmed prior zero and cannot count.
       if (sequence_ && !stop_.wheels(s.read_at, t.mono, true, s.ticks)) return false;
     }
@@ -135,14 +183,13 @@ class Session {
   Reason consume(Time t, const Twist & cmd) {
     if (cmd.goal != expected_.goal || cmd.sender != expected_.sender ||
         cmd.navigator != expected_.navigator) return Reason::identity;
-    if (!fresh(t.wall, cmd.stamp, 150*ms) || cmd.stamp <= last_stamp_ ||
+    if (!fresh(t.wall, cmd.stamp, 150*ms) || cmd.stamp <= command_.stamp ||
         cmd.linear_y != 0 || cmd.linear_z != 0 || cmd.angular_x != 0 || cmd.angular_y != 0 ||
         !std::isfinite(cmd.linear) || !std::isfinite(cmd.angular) ||
         cmd.linear < 0 || cmd.linear > .03 || std::abs(cmd.angular) > .10 ||
         (cmd.linear != 0 && cmd.linear < .01) ||
         (cmd.angular != 0 && std::abs(cmd.angular) < .01)) return Reason::command;
-    last_stamp_ = cmd.stamp;
-    received_ = t;
+    command_ = {t, cmd.stamp};
     if (cmd.linear == 0 && cmd.angular == 0) {
       if (state_ == State::driving) return Reason::stop;
       if (zeros_ < 3 && ++zeros_ == 3) zero_ready_ = t.mono;
@@ -168,6 +215,12 @@ class Session {
 
 public:
   explicit Session(Binding expected) : expected_(std::move(expected)) {}
+  // Explicit offline variant. Invalid inputs latch instead of falling back.
+  Session(Binding expected, LegPlan plan)
+    : plan_(std::move(plan)), budget_(estimate_leg(*plan_).value_or(LegBudget{})),
+      expected_(std::move(expected)) {
+    if (!budget_.duration_s || plan_->goal_id != expected_.goal) end(Reason::plan);
+  }
   Session(const Session &) = delete;
   Session & operator=(const Session &) = delete;
   State state() const { return state_; }
@@ -177,24 +230,49 @@ public:
   // Recheck the original command and sensor deadlines at write completion.
   // A late ACK cannot renew a command selected just before expiration.
   bool output_current(Time t) const {
-    return state_ == State::driving && t.mono >= previous_.mono && t.wall >= previous_.wall &&
-        t.wall-last_stamp_ < 200*ms &&
-        t.mono-received_.mono < 200*ms-(received_.wall-last_stamp_) &&
-        fresh(t.mono, last_.read_at, 180*ms) && wheel_.current(t.mono, t.wall) &&
-        scan_.current(t.mono, t.wall) &&
-        t.mono-std::min(motion_at_[0], motion_at_[1]) < 500*ms;
+    return state_ == State::driving && observations_current(t) &&
+        command_.current(t) && motion_current(t) && plan_current(t, plan_stamp_);
   }
 
   // Single owner. The caller must poll independently of any command callbacks.
   // Do not queue outputs. A nonzero decision is valid only for this poll.
   Command step(Time t, const Input & in) {
-    if (state_ == State::ended) return {};
+    return state_ == State::ended ? Command{} : advance(t, in, false);
+  }
+
+private:
+  bool motion_current(Time t) const {
+    return t.mono-std::min(motion_at_[0], motion_at_[1]) < 500*ms;
+  }
+
+  bool observations_current(Time t) const {
+    return consistent(t, previous_) && consistent(t, origin_) && t.mono-previous_.mono < period &&
+        fresh(t.mono, last_.read_at, 180*ms) && wheel_.current(t.mono, t.wall) &&
+        scan_.current(t.mono, t.wall);
+  }
+
+  Command stopped_tick(Time t) {
+    // Count the last motion interval and coast-down, without reserving
+    // another motion period. A late stop cannot undo an overrun.
+    if (travel_.exhausted(budget_.distance_m)) return end(Reason::distance);
+    if (std::max(turn_, issued_turn_) >= turn_rad) return end(Reason::turn);
+    previous_ = t;
+    ++sequence_;
+    return end(Reason::stop);
+  }
+
+  // Only the watchdog continues to consume stop telemetry after
+  // revocation. A terminal fault must never turn into a normal stop.
+  Command advance(Time t, const Input & in, bool revoked) {
+    if (state_ == State::ended && (!revoked || reason_ != Reason::stop)) return {};
+    if (revoked && (in.command || in.manual)) return end(Reason::command);
     if (t.mono <= 0 || t.wall <= 0) return end(Reason::clock);
     if (!sequence_) origin_ = t;
-    if (sequence_ && (!clocks(t, origin_) || !clocks(t, previous_))) return end(Reason::clock);
+    if (sequence_ && (t.mono <= previous_.mono || t.wall <= previous_.wall ||
+        !consistent(t, origin_) || !consistent(t, previous_))) return end(Reason::clock);
     if (!in.watchdog_ok || (sequence_ && t.mono-previous_.mono >= period))
       return end(Reason::watchdog);
-    if (!identity(in)) return end(Reason::identity);
+    if ((!revoked && !in.active) || !identity(in)) return end(Reason::identity);
     if (!in.interlocks_ok || !in.localized || !in.torque_on || !in.buttons_clear ||
         !in.board_ok || in.voltage_cv < 1120 || in.voltage_cv > 1300)
       return end(Reason::interlock);
@@ -205,12 +283,12 @@ public:
       return end(Reason::ack);
     // Check before consuming a late report. Neither an updated setpoint nor
     // an arriving wheel sample may renew an already expired motion interval.
-    if (state_ == State::driving && t.mono-std::min(motion_at_[0], motion_at_[1]) >= 500*ms)
+    if (state_ == State::driving && !motion_current(t))
       return end(Reason::stall);
     if (sequence_) {
-      if (state_ != State::driving) stop_.zero_ack(in.ack_at);
+      if (state_ != State::driving && state_ != State::ended) stop_.zero_ack(in.ack_at);
       const double dt = (t.mono-previous_.mono)*1e-9;
-      issued_path_ += output_.linear*.01*dt;
+      travel_.integrate(output_.linear*.01, dt);
       issued_turn_ += std::abs(output_.angular)*.01*dt;
     }
     if (!in.telemetry_ok || (last_.read_at && !fresh(t.mono, last_.read_at, 180*ms)) ||
@@ -218,17 +296,22 @@ public:
         (in.scan && !scan_.advance(t.mono, t.wall, in.scan->stamp)) ||
         !scan_.current(t.mono, t.wall)) return end(Reason::sensor);
 
+    if (state_ == State::ended) return stopped_tick(t);
     // Do not let a replacement sample or a clock adjustment renew an expired lease.
-    if (last_stamp_ && (t.wall-last_stamp_ >= 200*ms ||
-        t.mono-received_.mono >= 200*ms-(received_.wall-last_stamp_))) return end(Reason::timeout);
+    if (command_.stamp && !command_.current(t)) return end(Reason::timeout);
     if ((!approved_.mono && t.mono-origin_.mono >= 5000*ms) ||
-        (approved_.mono && (t.mono-approved_.mono >= duration-period ||
+        (approved_.mono && (t.mono-approved_.mono >= budget_.duration_s*1000*ms-period ||
          (state_ != State::driving && t.mono-approved_.mono >= 750*ms))))
       return end(Reason::timeout);
+
+    if (revoked) return stopped_tick(t);
+    const auto plan_result = check_plan(t, in);
+    if (plan_result != Reason::none) return end(plan_result);
 
     if (in.manual) {
       const auto & p = *in.manual;
       if (state_ != State::locked || p.goal != expected_.goal ||
+          p.plan_id != (plan_ ? plan_->plan_id : Goal{}) ||
           !fresh(t.mono, p.requested, period) || !zero_ready_ ||
           p.requested < zero_ready_ || !stop_.ready(p.requested)) return end(Reason::approval);
       approved_ = {p.requested, t.wall};
@@ -236,9 +319,10 @@ public:
     }
     if (in.command) {
       const auto result = consume(t, *in.command);
+      if (result == Reason::stop) return stopped_tick(t);
       if (result != Reason::none) return end(result);
     }
-    if (std::max(path_, issued_path_) + output_.linear*.01*(period*1e-9) >= travel_m)
+    if (travel_.exhausted(budget_.distance_m, output_.linear*.01*(period*1e-9)))
       return end(Reason::distance);
     if (std::max(turn_, issued_turn_) + std::abs(output_.angular)*.01*(period*1e-9) >= turn_rad)
       return end(Reason::turn);
