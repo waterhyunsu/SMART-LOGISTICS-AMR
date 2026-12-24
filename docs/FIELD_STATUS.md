@@ -75,6 +75,7 @@ Python 3.13 환경에서 ROS 2·Gazebo 없이 검토했다. 실차·공용 PC �
 | 복구 직후 1건 | 입력 무시 구간에도 Nav2가 정상 생성한 새 명령을 거절한 것이다. 지연 송신 근거로 보지 않는다. | 실차에서는 단절 중 생성 명령을 기체 감시기가 막는지 C·A와 확인 |
 | D 종료 근거 | `amr_navigation/stop_evidence.py` 추가. 하위 목표 8종 종료, 상위 비영 금지, 꼬리 규칙(시각·감소·방향·틱 수·0 도달·0.1 s 정적)이 모두 맞을 때만 `no_active_goal`·`no_pending_dispatch`가 참이다. 오프라인 테스트 통과 | 실제 노드 연결과 SIM 재현 [미확인] |
 | 실차 Nav2 설정 | `config/nav2_real_overrides.yaml` + 생성기 `real_params.py` [초안-팀합의필요]. 5개 노드 TwistStamped, 출력 `cmd_vel`, GridBased·use_astar=false, 정차 0.05 m/0.08 rad, PoseProgressChecker, 후진 금지, SIM 상한 이하. 위반 시 생성 거부 | A 승인, C 드라이버의 곡선 주행 허용 여부 대조 |
+| BENCH·real_field 재현 (12/24 공용 PC) | `bench_navigator` exit=0: S1·HOME ARRIVED, S1 취소 CANCELED, 목표 UUID 3개 모두 다름, 속도 발행자 0. `pytest real_field` 126 passed. FastAPI는 개인 venv에만 설치 | ABORTED 시나리오와 실차 연결은 남음 |
 | 정지 판정 잡음 | 12/21 보정 전 실차 `/odom` 51표본 중 34개가 StopWindow 각속도 기준 0.001 rad/s 이상, 연속 정지 최대 3표본 | 출발 전 보정된 `/odom` 기동 여부를 점검 항목에 추가 |
 | 목적지 등록 | A 지정 → 위치 추정만 실행(주행 노드 0) → AMCL 5회 평균·공분산 확인 → 비공개 waypoints → check_map d.json 절차 작성. 실측 좌표는 입력하지 않았다. | A의 지점 지정 후 현장 승인 |
 

@@ -122,7 +122,20 @@ Jazzy velocity_smoother의 동작(소스 기준):
   - 목표마다 `tail_nonzero`, `reached_zero`, `violations`, `late_after_window`를 출력한다.
   - 마지막 목표가 `tail_nonzero=6`, `reached_zero=true`, `violations=[]`, `late_after_window=0`이면 2-2 가설이 맞는 것이다.
   - `violations`나 `late_after_window`가 0이 아니면 그 행이 실제 지연 송신 후보다.
-- **아직 못 한 검증:** 정상 도착, 취소, 재승인, 결과 유실, 종료 후 지연 명령, S1 뒤 별도 HOME 복귀를 D 코드와 연결해 Gazebo에서 보는 것. ROS 환경에서 다시 해야 한다. **[미확인]**
+- **12/24 공용 PC 실행 결과** (Ubuntu 24.04 x86_64, Jazzy, 도메인 76 격리, 기체 미연결):
+
+| 시험 | 결과 |
+|---|---|
+| Gazebo `sim_trace` 정상 도착·왕복·취소 | trial 검증 통과. 종료 뒤 꼬리 분류 위반 0건(2-2절 표). 최종 판정은 종료 지연 `[ERROR]` 때문에 실패로 표시됨 |
+| A BENCH `bench_navigator` | `exit=0`. S1 ARRIVED, 별도 HOME ARRIVED, S1 도중 취소 CANCELED. 목표 UUID 3개가 서로 달랐고 속도 발행자 0개 |
+| `pytest experiments/classroom_prep/real_field` | 126 passed. 재승인, 결과 유실 검토 잠금, 중복 취소, 늦은 하위 목표 포함. FastAPI·Uvicorn·httpx는 `~/d_work/venv`에만 설치했고 시스템 설정은 바꾸지 않았다 |
+
+- **아직 못 한 검증**
+  - 실패(ABORTED) 시나리오: SIM에 장애물 주입이 없다. A와 상의가 필요하다.
+  - 메시지별 발행자 GID: rclpy에서 얻지 못했다.
+  - `stop_observer`를 실제 노드에 연결해 실행하는 것.
+  - 실차 시험 전부.
+  - 모두 **[미확인]**이다.
 
 ## 5. 도착 설정 검토와 실차 설정안
 
