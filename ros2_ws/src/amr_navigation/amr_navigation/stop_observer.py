@@ -14,7 +14,7 @@ Message types are imported lazily so the logic can be tested without ROS.
 """
 from time import monotonic
 
-from .stop_evidence import StopEvidence, TERMINAL
+from .stop_evidence import StopEvidence, TERMINAL, _valid_gid
 
 CHILDREN = {'follow_path': 'follow_path', 'spin': 'spin', 'backup': 'backup',
             'drive_on_heading': 'drive_on_heading', 'assisted_teleop': 'assisted_teleop',
@@ -28,8 +28,8 @@ def publisher_gid(info):
     if gid is None and isinstance(info, dict):
         gid = info.get('publisher_gid')
     try:
-        return bytes(gid) if gid is not None else b''
-    except (TypeError, ValueError):
+        return bytes(gid) if gid is not None and not isinstance(gid, int) else b''
+    except (TypeError, ValueError, OverflowError):
         return b''
 
 
@@ -64,19 +64,22 @@ class Nav2StopObserver:
 
     def bind(self, goal_hex):
         """Start fresh evidence for one 32-hex goal. Earlier records never carry over."""
-        if not isinstance(goal_hex, str) or len(goal_hex) != 32:
-            raise ValueError('32-digit hex goal id required')
-        self._goal = bytes.fromhex(goal_hex)
-        self.evidence = StopEvidence(goal_hex, downstream=tuple(DOWNSTREAM.values()),
-                                     **self._limits)
+        evidence = StopEvidence(goal_hex, downstream=tuple(DOWNSTREAM.values()), **self._limits)
+        goal = bytes.fromhex(goal_hex)
+        if self._goal == goal:
+            raise ValueError('already bound to this goal')
+        self.evidence, self._goal = evidence, goal
+        self._parent_gid = None
+        self._parent_status = None
+        self.problems.clear()
 
     def odom_gid(self):
         """The single /odom publisher GID, or b'' so that A's start check fails closed."""
         pubs = self._node.get_publishers_info_by_topic(self._node.resolve_topic_name('odom'))
         if len(pubs) != 1:
             return b''
-        gid = bytes(pubs[0].endpoint_gid)
-        return gid if any(gid) else b''
+        gid = publisher_gid({'publisher_gid': pubs[0].endpoint_gid})
+        return gid if _valid_gid(gid) else b''
 
     def report(self, *, local_queue_empty):
         if self.evidence is None:
@@ -88,37 +91,59 @@ class Nav2StopObserver:
             result['no_active_goal'] = result['no_pending_dispatch'] = False
         return result
 
-    # --- callbacks: rclpy passes MessageInfo as the second argument ---
-    def _parent(self, msg, info=None):
+    # Jazzy selects a one-argument callback if info has a default value.
+    # Require both arguments, then fail closed on missing MessageInfo GIDs.
+    def _parent(self, msg, info):
         if self.evidence is None:
             return
+        gid = publisher_gid(info)
+        if not _valid_gid(gid) or self._parent_gid not in (None, gid):
+            self.problems.append('invalid or changed parent publisher')
+            return
+        self._parent_gid = gid
         for entry in msg.status_list:
-            if bytes(entry.goal_info.goal_id.uuid) == self._goal and entry.status in TERMINAL:
-                self.evidence.parent_terminal(self._clock())
+            if bytes(entry.goal_info.goal_id.uuid) != self._goal:
+                continue
+            status = entry.status
+            if type(status) is not int or status not in range(1, 7):
+                self.problems.append('invalid parent status')
+            elif self._parent_status in TERMINAL and status != self._parent_status:
+                self.problems.append('terminal parent changed')
+            elif status in TERMINAL:
+                if self._parent_status is None:
+                    self.problems.append('no active parent observed before terminal')
+                self.evidence.parent_terminal(self._clock(), publisher_gid=gid)
+            self._parent_status = status
 
     def _child(self, name):
-        def record(msg, info=None):
+        def record(msg, info):
             if self.evidence is None:
                 return
-            goals = [(bytes(e.goal_info.goal_id.uuid), int(e.status)) for e in msg.status_list]
+            goals = [(bytes(e.goal_info.goal_id.uuid), e.status) for e in msg.status_list]
+            if self._parent_status is None and any(status not in TERMINAL for _, status in goals):
+                self.problems.append('child active before bound parent observed')
             self.evidence.children.record(name, publisher_gid(info), goals)
         return record
 
-    def _upstream(self, msg, info=None):
+    def _upstream(self, msg, info):
         if self.evidence is not None:
             t = msg.twist
-            self.evidence.upstream(_stamp_ns(msg.header), t.linear.x, t.angular.z, self._clock())
+            self.evidence.upstream(_stamp_ns(msg.header), t.linear.x, t.angular.z, self._clock(),
+                                   publisher_gid=publisher_gid(info))
             if any((t.linear.y, t.linear.z, t.angular.x, t.angular.y)):
                 self.problems.append('unexpected velocity axes upstream')
 
     def _downstream(self, name):
-        def record(msg, info=None):
+        def record(msg, info):
             if self.evidence is not None:
                 t = msg.twist
                 self.evidence.downstream(name, _stamp_ns(msg.header), t.linear.x, t.angular.z,
-                                         self._clock())
+                                         self._clock(), publisher_gid=publisher_gid(info))
+                if any((t.linear.y, t.linear.z, t.angular.x, t.angular.y)):
+                    self.problems.append(f'unexpected velocity axes {name}')
         return record
 
-    def _odom(self, msg, info=None):
+    def _odom(self, msg, info):
         if self._on_odom is not None:
-            self._on_odom(msg, publisher_gid(info))
+            gid = publisher_gid(info)
+            self._on_odom(msg, gid if _valid_gid(gid) else b'')

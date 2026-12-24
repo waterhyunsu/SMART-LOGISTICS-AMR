@@ -35,14 +35,14 @@
 
 | 종료(CANCELED) 이후 | 헤더 시각 | v, w | 판정 |
 |---|---|---|---|
-| +1.8 ms | 새 시각 | 0.16, 0.093 | 취소 전에 이미 나간 마지막 명령. 상태 토픽과 명령 토픽은 서로 순서가 보장되지 않는다 |
+| +1.8 ms | 새 시각 | 0.16, 0.093 | 취소 전 송신 중이었는지는 [미확인]. 상태 토픽과 명령 토픽은 서로 순서가 보장되지 않는다 |
 | +41 ms | 새 시각(제어기 0 수신) | 0.135, 0.043 | 꼬리 1틱. v −0.025, w −0.05 |
 | +93~311 ms | **같은 시각 5회** | 0.110 → 0.010, 0 | 꼬리 2~6틱. 0.025씩 감소 |
 | +361 ms | 새 시각 | 0, 0 | 정확히 0 도달 |
 
 - 같은 시각으로 감소한 꼬리는 6틱이다. A 기록의 "종료 중 6건"과 같다.
 - 가속, 방향 전환, 0 도달 뒤 재출발은 없었다. 분류 결과는 위반 0건, `late_after_window` 0이다.
-- 같은 실행에서 trial은 Nav2 종료 시 각 노드가 SIGINT 뒤 5초 안에 끝나지 않아 SIGTERM으로 넘어간 `[ERROR]` 줄 때문에 최종 실패를 보고했다. 검증 함수는 통과한 뒤였다. 공용 PC의 종료 지연이며 주행 판정과 별개다. **[A 확인 필요]**
+- 같은 실행에서 trial은 Nav2 종료 시 각 노드가 SIGINT 뒤 5초 안에 끝나지 않아 SIGTERM으로 넘어간 `[ERROR]` 줄 때문에 최종 실패를 보고했다. 검증 함수는 통과한 뒤였다. 종료 오류가 있는 실행의 전체 판정은 실패로 유지한다. 개별 프로세스별 원인은 [미확인]이다.
 
 **12/24 추가 3회 (같은 공용 PC, `sim_trace`):**
 
@@ -55,7 +55,7 @@
 
 - 성공 뒤 꼬리는 정차 방향 회전 0.5 rad/s가 0.05씩 줄어드는 9틱이다. 종료 직전에 출발한 명령이 붙으면 10틱이 된다. 약 0.5 s 안에 0에 닿고 재출발은 없다.
 - 세 실행 모두 trial 검증은 통과했다. 마지막 실패는 종료 시 SIGTERM 전환 `[ERROR]` 때문이다. 그 밖의 `[ERROR]`는 없었다.
-- 메시지별 발행자 GID: 이 PC의 rclpy 콜백에서 `publisher_gid`를 얻지 못했다(`publishers: 0`). **[미확인]** 대신 trial이 명령마다 전체 발행·구독 경로와 GID를 재검사해 통과했다.
+- 메시지별 발행자 GID: 이 PC의 rclpy 콜백에서 `publisher_gid`를 얻지 못했다(`publishers: 0`). **[미확인]** 그래프의 발행·구독 경로 검사는 개별 메시지의 송신자를 증명하지 않는다.
 
 아래는 원래 가설과 근거다.
 Jazzy velocity_smoother의 동작(소스 기준):
@@ -73,14 +73,14 @@ Jazzy velocity_smoother의 동작(소스 기준):
 
 - 관측된 6건과 정확히 맞는다. guard_trial이 바퀴만 0으로 만든 동안 smoother는 0.16을 내고 있다고 믿고 있었다.
 - 취소 뒤 controller의 0을 받으면서 꼬리가 시작된다. `run_leg`가 끝난 뒤(`handle=None`)에 도착한 꼬리는 `shutdown_nonzero_rejected`로 집계된다.
-- 왕복 시험에서 종료 꼬리가 0건인 것도 맞아떨어진다. 성공 도착 직전 출력은 최소 접근 속도라서 작다.
+- 추가 왕복 관측에서도 회전 감속 중 비영 입력이 남았다. 종료 단계별로 집계 범위가 다르다.
 
-**판별 기준:** 다음 셋이 모두 맞으면 꼬리이고, 하나라도 다르면 새 명령 또는 지연 송신이다.
+**판별 기준:** 다음 셋을 대조한다. 근거가 빠지면 감속으로 확정하지 않는다.
 1. 발행자가 velocity_smoother(또는 그 출력을 넘긴 collision_monitor)다.
 2. 헤더 시각이 이미 본 상위(`/cmd_vel_nav`) 명령 시각과 같고, 그보다 새롭지 않다.
 3. 크기가 매 틱 줄고, 방향이 그대로이며, 감속 한도로 계산한 틱 수 안에 정확히 0에 닿는다.
 
-**실차 영향:** 꼬리는 줄어드는 값이라 재출발은 아니다. 하지만 종료 뒤 0이 아닌 값이 들어오는 건 맞으므로 **전달하지 않는 것이 원칙**이다. 기체 감시기는 종료 이후 계속 0을 유지한다. D는 꼬리가 끝나 정확히 0에 닿았다는 근거를 A에 넘긴다.
+**실차 영향:** 꼬리는 줄어드는 값이라 재출발은 아니다. 하지만 종료 뒤 0이 아닌 값이 들어오는 건 맞으므로 **전달하지 않는 것이 원칙**이다. 기체 감시기는 종료 이후 계속 0을 유지해야 한다. 실제 연동은 [미확인]이다. D는 꼬리가 끝나 정확히 0에 닿았다는 근거를 A에 넘긴다.
 
 **대안 [초안-팀합의필요]:**
 - smoother를 `CLOSED_LOOP`(odom 기준)로 바꾸면 이미 멈춘 기체에서는 꼬리가 0틱에 가깝다. 대신 odom 지연·잡음에 따른 출발 응답 변화가 생긴다. 별도 SIM 비교 후 결정한다.
@@ -92,8 +92,9 @@ Jazzy velocity_smoother의 동작(소스 기준):
 - `children.record(action, status_gid, [(goal_id, status)])`: FollowPath, spin, backup, drive_on_heading, assisted_teleop, wait, dock/undock 상태를 입력한다.
   - 상태 발행자 GID는 처음 본 값으로 고정한다.
   - 부모 종료 뒤 새 하위 목표가 생기거나 종료된 목표 상태가 바뀌면 위반이다.
-- `upstream(stamp_ns, v, w, received)`: `/cmd_vel_nav`. 부모 종료 뒤 0이 아닌 값이 오면 위반이다.
-- `downstream(name, ...)`: `/cmd_vel_smoothed`, `/cmd_vel`. 2절 규칙으로 꼬리와 새 명령을 나눈다.
+- `upstream(stamp_ns, v, w, received, publisher_gid=gid)`: `/cmd_vel_nav`. 부모 종료 뒤 0이 아닌 값이 오면 위반이다.
+- `downstream(name, ..., publisher_gid=gid)`: `/cmd_vel_smoothed`, `/cmd_vel`. 2절 규칙으로 꼬리와 새 명령을 나눈다.
+- `parent_terminal(received, publisher_gid=gid)`는 바인딩한 부모의 활성과 종료를 순서대로 관측한 뒤 호출한다. FollowPath 활성 상태도 실제로 관측해야 한다. 각 경로의 GID 누락·변경은 잠금을 유지한다.
 - `report(now, local_queue_empty=...)` → A의 `Observation` 값:
   - `no_active_goal`: 부모 종료, 모든 하위 목표 종료, 위반 0일 때만 참이다.
   - `no_pending_dispatch`: 여기에 더해 꼬리가 정확히 0에 닿은 뒤 2주기(0.1 s) 동안 비영 입력 0건이고, D 로컬 송신 대기열이 비어 있어야 참이다.
@@ -120,7 +121,7 @@ Jazzy velocity_smoother의 동작(소스 기준):
   python3 -m amr_navigation.stop_evidence "$work/loss.csv" --decel-lin 0.5 --decel-ang 1.0 --frequency 20
   ```
   - 목표마다 `tail_nonzero`, `reached_zero`, `violations`, `late_after_window`를 출력한다.
-  - 마지막 목표가 `tail_nonzero=6`, `reached_zero=true`, `violations=[]`, `late_after_window=0`이면 2-2 가설이 맞는 것이다.
+  - 검사 입력만 기록하면 감속 형태와 0 도달만 확인한다. 상위 명령이나 개별 GID가 없으면 `settled=false`다. 다음 목표의 입력은 목표 UUID와 함께 구별한다.
   - `violations`나 `late_after_window`가 0이 아니면 그 행이 실제 지연 송신 후보다.
 - **12/24 공용 PC 실행 결과** (Ubuntu 24.04 x86_64, Jazzy, 도메인 76 격리, 기체 미연결):
 
@@ -130,26 +131,34 @@ Jazzy velocity_smoother의 동작(소스 기준):
 | A BENCH `bench_navigator` | `exit=0`. S1 ARRIVED, 별도 HOME ARRIVED, S1 도중 취소 CANCELED. 목표 UUID 3개가 서로 달랐고 속도 발행자 0개 |
 | `pytest experiments/classroom_prep/real_field` | 126 passed. 재승인, 결과 유실 검토 잠금, 중복 취소, 늦은 하위 목표 포함. FastAPI·Uvicorn·httpx는 `~/d_work/venv`에만 설치했고 시스템 설정은 바꾸지 않았다 |
 
-- **아직 못 한 검증**
+- **D 초안 당시 미확인 항목**
   - 실패(ABORTED) 시나리오: SIM에 장애물 주입이 없다. A와 상의가 필요하다.
   - 메시지별 발행자 GID: rclpy에서 얻지 못했다.
   - `stop_observer`를 실제 노드에 연결해 실행하는 것.
   - 실차 시험 전부.
   - 모두 **[미확인]**이다.
 
+**A 인수 검증 (UTM ARM64, Jazzy)**
+
+- `sim_trace`에서 두 인자 콜백으로 메시지 정보를 받고, 기존 단일 인자와 순회 시험용 두 인자 함수를 각각 한 번만 호출한다. 수신 정보에 GID가 없는 환경에서는 값을 비워 둔다.
+- 격리 Gazebo 취소 1회에서 종료 후 비영 7건과 0 도달을 관측했다. 취소와 정상 종료를 모두 확인했고 공용 PC의 종료 오류는 이 실행에서 재현되지 않았다. 상위 명령과 메시지 GID가 없어 송신자 판정은 [미확인]이다. `trial.verify` 성공 뒤에도 종료 오류가 나면 전체 실행은 실패다.
+- 설치된 Jazzy 기본 파일에 중첩 코스트맵까지 적용해 15개 설정을 읽었다. 도킹 리매핑과 현장 적용은 별도 확인 대상이다.
+
 ## 5. 도착 설정 검토와 실차 설정안
 
 | 항목 | SIM 왕복 [SIM] | 실차 초안 [초안-팀합의필요] | 이유 |
 |---|---|---|---|
-| 진행 판정 | PoseProgressChecker 0.5 m·10 s·0.5 rad | 같음 | 정차 방향 맞추기 위한 제자리 회전을 정체로 보지 않는다 |
+| 진행 판정 | PoseProgressChecker 0.5 m·10 s·0.5 rad | 0.08 m·10 s·0.5 rad | 정차 방향 맞추기 위한 제자리 회전을 정체로 보지 않는다 |
 | 정차 허용 | 0.04 m / 0.05 rad | **0.05 m / 0.08 rad** | A 수용 기준 0.08 m/0.10 rad 안에서 AMCL 오차 여유를 둔다. 너무 좁으면 바퀴 양자화(FIELD_STATUS 급회전 사례) 때문에 목표 근처에서 반복 회전할 위험이 있다 |
-| RPP | 0.16 m/s, 회전 0.5 rad/s, stateful | 0.12 m/s, 회전 0.4 rad/s, stateful, 후진 금지 | SIM 감시 상한보다 낮게 둔다. C의 v5 정책(단일 직진 또는 회전, 1초 제한)이 곡선 주행을 허용하지 않으면 적용할 수 없다 **[미확인]** |
-| smoother | OPEN_LOOP, 0.2 s 타임아웃 | 같음, 상한 0.12/0.40 | 2절 꼬리 분류를 그대로 쓴다 |
+| RPP | 0.16 m/s, 회전 0.5 rad/s, stateful | 0.03 m/s, 회전 0.10 rad/s, stateful, 후진 금지 | SIM 감시 상한보다 낮게 둔다. C의 v5 정책(단일 직진 또는 회전, 1초 제한)이 곡선 주행을 허용하지 않으면 적용할 수 없다 **[미확인]** |
+| smoother | OPEN_LOOP, 0.2 s 타임아웃 | 같음, 상한 0.03/0.10 | 2절 꼬리 분류를 그대로 쓴다 |
 | 출력 경로 | collision_monitor → `/guard_sim/checked` | collision_monitor → `cmd_vel`, 5개 노드 TwistStamped | 기체 `enable_stamped_cmd_vel=True` [실기] |
-| 플래너 | GridBased NavFn, use_astar=false | 같음 | B 선정 기준 |
+| 플래너 | GridBased NavFn, use_astar=false | 동일, 미탐색 셀 금지·목표 허용 반경 0 | B 선정 기준 |
 | 차체 반경 | 0.22 m | 0.22 m **[미확인]** | 상판 장착 후 실제 외곽으로 교체 |
 
-**생성:** 실차용 파라미터 파일은 저장소 밖에 만든다. 생성기는 stamped·use_sim_time·플래너·속도 상한·출력 토픽·후진 금지 중 하나라도 어긋나면 파일을 만들지 않는다.
+**적용 조건** — 도킹 서버의 `cmd_vel → cmd_vel_nav` 리매핑은 런치에서 별도로 적용하고, 감시기를 우회하는 경로가 없는지 확인한다. 설정 파일만으로는 출발할 수 없다.
+
+**생성** — 실차용 파라미터 파일은 저장소 밖에 만든다. 생성기는 stamped·use_sim_time·플래너·속도 상한·출력 토픽·후진 금지 중 하나라도 어긋나면 파일을 만들지 않는다.
 ```bash
 python3 -m amr_navigation.real_params /opt/ros/jazzy/share/nav2_bringup/params/nav2_params.yaml ~/moveit_private/nav2_real.yaml
 ```
@@ -178,7 +187,7 @@ python3 -m amr_navigation.real_params /opt/ros/jazzy/share/nav2_bringup/params/n
    for i in 1 2 3 4 5; do timeout 3s ros2 topic echo /amcl_pose --once --field pose; done
    ```
    - 위치 공분산 x·y가 각각 0.0025(약 5 cm) 이하일 때만 쓴다. yaw는 `atan2(2(wz+xy), 1-2(y²+z²))`로 구한다.
-   - 다섯 번 값의 평균을 기록하고, 흩어짐이 2 cm 또는 0.03 rad을 넘으면 다시 잰다.
+   - 다섯 번의 위치 평균과 yaw 원형 평균을 기록하고, 흩어짐이 2 cm 또는 0.03 rad을 넘으면 다시 잰다.
    - 기체 둘레와 벽·나르고 구역 사이 여유, 회전에 필요한 공간도 같이 적는다.
 5. **파일 작성:** 저장소 밖 비공개 폴더에서 `waypoints.template.txt`를 복사해 HOME·S1·S2·G1·G2를 채운다. 못 잰 지점은 `null`로 둔다.
 6. **독립 검사 (저장소 루트에서)**

@@ -10,6 +10,7 @@ It adds no node, publisher or subscriber on the velocity path, so the trial's
 own endpoint checks are unchanged. The CSV feeds ``amr_navigation.stop_evidence``.
 """
 import csv
+from inspect import signature
 import sys
 from time import monotonic
 
@@ -22,15 +23,18 @@ def publisher_hex(info):
     if gid is None and isinstance(info, dict):
         gid = info.get('publisher_gid')
     try:
-        return bytes(gid).hex() if gid is not None else ''
-    except (TypeError, ValueError):
+        if not isinstance(gid, (bytes, bytearray, list, tuple, memoryview)):
+            return ''
+        data = bytes(gid)
+        return data.hex() if len(data) in (16, 24) and any(data) else ''
+    except (TypeError, ValueError, OverflowError):
         return ''
 
 
 def install(trial, rows):
     original = trial.verify
 
-    def traced(node, process, interrupt, round_trip=False):
+    def traced(node, *verify_args, **verify_kwargs):
         from action_msgs.msg import GoalStatusArray
         from rclpy.qos import qos_profile_action_status_default
         create = node.create_subscription
@@ -51,18 +55,28 @@ def install(trial, rows):
             if topic != trial.INPUT:
                 return create(kind, topic, callback, *args, **kwargs)
 
-            def observe(msg, info=None):
+            # Jazzy selects the one-argument callback if info has a default.
+            # Older trials only take msg. Never retry on a callback TypeError.
+            try:
+                signature(callback).bind(object(), object())
+                with_info = True
+            except TypeError:
+                with_info = False
+
+            def observe(msg, info):
                 s = msg.header.stamp
                 rows.append(dict(topic='checked', received=monotonic(),
                                  stamp_ns=s.sec * 1_000_000_000 + s.nanosec,
                                  v=msg.twist.linear.x, w=msg.twist.angular.z, status='',
                                  publisher=publisher_hex(info)))
-                return callback(msg)
+                return callback(msg, info) if with_info else callback(msg)
             return create(kind, topic, observe, *args, **kwargs)
 
         node.create_subscription = wrapped_create
         try:
-            return original(node, process, interrupt, round_trip)
+            result = original(node, *verify_args, **verify_kwargs)
+            print('trial.verify passed, awaiting launch shutdown and final checks', file=sys.stderr)
+            return result
         finally:
             node.create_subscription = create
 

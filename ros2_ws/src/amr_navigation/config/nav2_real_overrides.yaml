@@ -1,8 +1,7 @@
 # [초안-팀합의필요] D 실차용 Nav2 덮어쓰기 값 (classroom REAL)
 #
 # - 설치된 nav2_bringup params/nav2_params.yaml 위에만 덮어쓴다 (real_params.py).
-# - nav2_guard_sim의 SIM 값을 복사한 파일이 아니다. 속도 상한은 SIM 감시 상한
-#   (0.16 m/s, 0.60 rad/s)을 넘지 않게만 두었고, C의 구동 제한이 항상 우선한다.
+# - 연속주행 메모리 시험 상한(0.03 m/s, 0.10 rad/s)을 적용한다. 현장 v5는 그대로다.
 # - 아직 실차에 적용하지 않았다. 적용 전 A 승인, C의 드라이버 정책과 대조가 필요하다.
 # - 지도·지점 좌표, 장비 주소는 넣지 않는다.
 
@@ -15,13 +14,18 @@ nodes:
   controller_server:
     enable_stamped_cmd_vel: true
     controller_frequency: 20.0
+    controller_plugins: [FollowPath]
+    progress_checker_plugins: [progress_checker]
+    goal_checker_plugins: [general_goal_checker]
     progress_checker:
       # 회전도 진행으로 센다. 정차 방향을 맞추는 제자리 회전이 정체로 판정되지 않게.
       plugin: nav2_controller::PoseProgressChecker
-      required_movement_radius: 0.5
+      # 0.03 m/s로 10초간 이동 가능한 최대 거리는 0.30 m다. 실측 후 조정한다.
+      required_movement_radius: 0.08
       required_movement_angle: 0.5
       movement_time_allowance: 10.0
     general_goal_checker:
+      plugin: nav2_controller::SimpleGoalChecker
       # SIM 왕복용 0.04 m / 0.05 rad보다 넓게 시작한다. A의 도착 수용 기준
       # 0.08 m / 0.10 rad 안에서 AMCL 오차 여유를 남기는 값. [미확인] 실측 후 조정.
       stateful: true
@@ -29,24 +33,26 @@ nodes:
       yaw_goal_tolerance: 0.08
     FollowPath:
       plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
-      desired_linear_vel: 0.12
-      rotate_to_heading_angular_vel: 0.4
+      desired_linear_vel: 0.03
+      rotate_to_heading_angular_vel: 0.10
       use_rotate_to_heading: true
       allow_reversing: false
       use_collision_detection: true
-      regulated_linear_scaling_min_speed: 0.05
-      min_approach_linear_velocity: 0.03
+      regulated_linear_scaling_min_speed: 0.02
+      min_approach_linear_velocity: 0.01
       stateful: true
   behavior_server:
     enable_stamped_cmd_vel: true
+    max_rotational_vel: 0.10
+    min_rotational_vel: 0.05
   velocity_smoother:
     enable_stamped_cmd_vel: true
     smoothing_frequency: 20.0
     # OPEN_LOOP은 취소 뒤 자기 직전 출력에서부터 감속하므로 0이 아닌 꼬리가 남는다.
     # D의 stop_evidence가 이 꼬리를 분류한다. CLOSED_LOOP 전환은 별도 비교 후 결정.
     feedback: OPEN_LOOP
-    max_velocity: [0.12, 0.0, 0.40]
-    min_velocity: [0.0, 0.0, -0.40]
+    max_velocity: [0.03, 0.0, 0.10]
+    min_velocity: [0.0, 0.0, -0.10]
     max_accel: [0.5, 0.0, 1.0]
     max_decel: [-0.5, 0.0, -1.0]
     velocity_timeout: 0.2
@@ -57,13 +63,19 @@ nodes:
     cmd_vel_out_topic: cmd_vel
   docking_server:
     enable_stamped_cmd_vel: true
+    dock_backwards: false
+    controller:
+      v_linear_min: 0.01
+      v_linear_max: 0.03
+      v_angular_max: 0.10
+      use_collision_detection: true
   planner_server:
     planner_plugins: [GridBased]
     GridBased:
       plugin: nav2_navfn_planner::NavfnPlanner
       use_astar: false
-      tolerance: 0.5
-      allow_unknown: true
+      tolerance: 0.0
+      allow_unknown: false
   amcl:
     base_frame_id: base_footprint
     odom_frame_id: odom
@@ -76,8 +88,8 @@ nodes:
   local_costmap:
     robot_radius: 0.22  # [미확인] 상판 장착 후 실제 외곽으로 교체
   global_costmap:
+    track_unknown_space: true
     robot_radius: 0.22  # [미확인]
 
-# 이 노드들은 실차에서 'cmd_vel' 외의 이름을 쓰면 안 된다.
-remaps:
-  docking_server: {cmd_vel: cmd_vel_nav}
+# 파라미터 생성기로 토픽 리매핑을 적용할 수 없다.
+# launch에서 docking_server의 cmd_vel → cmd_vel_nav 적용과 실제 연결을 따로 검증해야 한다.

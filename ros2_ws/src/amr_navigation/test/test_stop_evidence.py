@@ -118,16 +118,16 @@ def test_report_needs_every_positive_proof():
                             downstream=('smoothed', 'checked'))
     child = uuid.uuid4().bytes
     evidence.children.record('follow_path', GID, [(child, 2)])
-    evidence.upstream(9, .16, 0., 0.)
+    evidence.upstream(9, .16, 0., 0., publisher_gid=GID)
     for name in ('smoothed', 'checked'):
-        evidence.downstream(name, 9, .16, 0., .01)
+        evidence.downstream(name, 9, .16, 0., .01, publisher_gid=GID)
     first = evidence.report(.02, local_queue_empty=True)
     assert not first['no_active_goal'] and not first['no_pending_dispatch']
-    evidence.parent_terminal(.02)
-    evidence.upstream(10, 0., 0., .03)
+    evidence.parent_terminal(.02, publisher_gid=GID)
+    evidence.upstream(10, 0., 0., .03, publisher_gid=GID)
     for stamp, v, w, t in ramp(.16, 0., 10, .03):
         for name in ('smoothed', 'checked'):
-            evidence.downstream(name, stamp, v, w, t)
+            evidence.downstream(name, stamp, v, w, t, publisher_gid=GID)
     pending = evidence.report(1., local_queue_empty=True)
     assert not pending['no_active_goal'] and '1 child goal(s) active' in pending['reasons']
     evidence.children.record('follow_path', GID, [(child, 5)])
@@ -156,6 +156,9 @@ def test_offline_log_classification():
             dict(topic='upstream', received=.03, stamp_ns=10, v=0., w=0.)]
     rows += [dict(topic='checked', received=t, stamp_ns=s, v=v, w=w)
              for s, v, w, t in ramp(.16, 0., 10, .03)]
+    rows.append(dict(topic='checked', received=.49, stamp_ns=11, v=0., w=0.))
+    for row in rows:
+        row['publisher'] = GID.hex()
     leg = classify_rows(rows, decel_lin=DECEL_LIN, decel_ang=DECEL_ANG, frequency=HZ)[0]
     assert leg['tails']['checked'] == dict(tail_nonzero=6, reached_zero=True, settled=True,
                                            violations=[])
@@ -181,7 +184,8 @@ def test_trace_without_upstream_two_legs():
     rows += [dict(topic='checked', received=t, stamp_ns=s, v=v, w=w)
              for s, v, w, t in ramp(.16, 0., 200, 2.3)]
     first, second = classify_rows(rows, decel_lin=DECEL_LIN, decel_ang=DECEL_ANG, frequency=HZ)
-    assert first['tails']['checked']['tail_nonzero'] == 9 and not first['tails']['checked']['violations']
+    assert first['tails']['checked']['tail_nonzero'] == 9
+    assert not first['tails']['checked']['violations']
     assert first['late_after_window'] == 1  # the next leg's first command ends leg 1
     assert second['tails']['checked']['tail_nonzero'] == 6 and second['late_after_window'] == 0
     assert not second['tails']['checked']['violations']
@@ -204,8 +208,89 @@ def test_field_trace_12_24_interrupt():
             r(571.962143575, 7719000000, 0., 0.)]
     leg, = classify_rows(rows, decel_lin=DECEL_LIN, decel_ang=DECEL_ANG, frequency=HZ)
     tail = leg['tails']['checked']
-    assert tail['violations'] == [] and tail['reached_zero'] and tail['settled']
+    assert tail['violations'] == [] and tail['reached_zero'] and not tail['settled']
+    assert not leg['upstream_observed'] and leg['publisher_missing']
     assert tail['tail_nonzero'] == 7  # one in-flight command + six same-stamp ramp ticks
     rows.insert(-1, r(571.93, 7600000000, .05, .2))  # a growing new command is never a tail
     bad, = classify_rows(rows, decel_lin=DECEL_LIN, decel_ang=DECEL_ANG, frequency=HZ)
     assert bad['tails']['checked']['violations']
+
+
+@pytest.mark.parametrize('state', [None, 4, 5, 6, 0, 7, True])
+def test_missing_or_retained_child_is_not_a_live_follow_path(state):
+    evidence = StopEvidence(GOAL, decel_lin=.5, decel_ang=1., frequency=20.)
+    if state is not None:
+        evidence.children.record('follow_path', GID, [(uuid.uuid4().bytes, state)])
+    evidence.upstream(9, .01, 0., .0, publisher_gid=GID)
+    evidence.downstream('smoothed', 9, .01, 0., .0, publisher_gid=GID)
+    evidence.parent_terminal(.01, publisher_gid=GID)
+    evidence.downstream('smoothed', 9, 0., 0., .06, publisher_gid=GID)
+    report = evidence.report(.25, local_queue_empty=True)
+    assert not report['no_active_goal'] and not report['no_pending_dispatch']
+
+
+@pytest.mark.parametrize('case', ['late', 'plateau', 'regress', 'no_upstream', 'no_previous'])
+def test_tail_needs_timely_observations_and_decay(case):
+    tail = CommandTail(.5, 1., 20.)
+    if case != 'no_upstream':
+        tail.upstream(9, .16, 0., .0)
+    if case != 'no_previous':
+        tail.downstream(9, .16, 0., .01)
+    tail.parent_terminal(.02)
+    if case == 'plateau':
+        tail.downstream(9, .16, 0., .07)
+        tail.downstream(9, .16, 0., .12)
+    tail.downstream(9, 0., 0., {'late': 6., 'regress': .01}.get(case, .17))
+    assert tail.violations and not tail.settled(8., .1)
+
+
+@pytest.mark.parametrize('case', ['truncated', 'publisher_change', 'missing', 'infer'])
+def test_incomplete_csv_never_settles(case):
+    from amr_navigation.stop_evidence import classify_rows
+    rows = [dict(topic='upstream', received=.0, stamp_ns=9, v=.05, w=0.),
+            dict(topic='checked', received=.01, stamp_ns=9, v=.05, w=0.),
+            dict(topic='terminal', received=.02, status=5),
+            dict(topic='checked', received=.07, stamp_ns=9, v=.025, w=0.),
+            dict(topic='checked', received=.12, stamp_ns=9, v=0., w=0.),
+            dict(topic='checked', received=.23, stamp_ns=9, v=0., w=0.)]
+    for row in rows:
+        row['publisher'] = GID.hex()
+    if case == 'truncated':
+        rows.pop()
+    elif case == 'publisher_change':
+        rows[-1]['publisher'] = uuid.uuid4().hex
+    elif case == 'missing':
+        rows[-1]['publisher'] = ''
+    elif case == 'infer':
+        rows.pop(0)
+    leg, = classify_rows(rows, decel_lin=.5, decel_ang=1., frequency=20.)
+    assert not leg['tails']['checked']['settled']
+    assert leg['publisher_changed'] == (case == 'publisher_change')
+
+
+def test_inference_rejects_new_stamp_every_tick():
+    from amr_navigation.stop_evidence import classify_rows
+    rows = [dict(topic='checked', received=.01, stamp_ns=9, v=.16, w=0.),
+            dict(topic='terminal', received=.02, status=5)]
+    rows += [dict(topic='checked', received=t, stamp_ns=10 + i, v=v, w=w)
+             for i, (_, v, w, t) in enumerate(ramp(.16, 0., 10, .03))]
+    leg, = classify_rows(rows, decel_lin=.5, decel_ang=1., frequency=20.)
+    assert 'stamp changed during ramp' in leg['tails']['checked']['violations']
+
+
+@pytest.mark.parametrize('case', ['old_zero', 'different_upstream_stamp', 'old_upstream'])
+def test_stale_command_is_not_stop_evidence(case):
+    tail = CommandTail(.5, 1., 20.)
+    tail.upstream(9, .01, 0., .0)
+    tail.downstream(10 if case == 'different_upstream_stamp' else 9, .01, 0., .01)
+    tail.parent_terminal(.02)
+    if case == 'old_upstream':
+        tail.upstream(8, 0., 0., .03)
+    tail.downstream(8 if case == 'old_zero' else 10, 0., 0., .07)
+    assert tail.violations and not tail.settled(.2, .1)
+
+
+@pytest.mark.parametrize('goal', ['0' * 32, 'z' * 32])
+def test_invalid_goal_uuid(goal):
+    with pytest.raises(ValueError):
+        StopEvidence(goal, decel_lin=1, decel_ang=1, frequency=20)
