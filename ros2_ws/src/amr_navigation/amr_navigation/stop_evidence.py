@@ -253,7 +253,6 @@ def classify_rows(rows, *, decel_lin, decel_ang, frequency, window=1.0):
         t_end = float(rows[end]['received'])
         nxt = ends[leg + 1] if leg + 1 < len(ends) else len(rows)
         tails = {n: CommandTail(decel_lin, decel_ang, frequency) for n in names}
-        extra = {n: False for n in names}
         late = 0
         for i in range(begin, nxt):
             row = rows[i]
@@ -274,12 +273,17 @@ def classify_rows(rows, *, decel_lin, decel_ang, frequency, window=1.0):
                 if row['topic'] == 'upstream':
                     tail.upstream(stamp, v, w, received)
                 elif row['topic'] == name:
-                    if infer and (i < end or (stamp not in tail.upstream_stamps
-                                              and not extra[name])):
-                        if i > end:
-                            extra[name] = True
-                        tail.upstream(stamp, 0. if i > end else v, 0. if i > end else w,
-                                      received if i < end else t_end - 1e-9)
+                    if infer and i < end:
+                        tail.upstream(stamp, v, w, received)
+                    elif infer and stamp not in tail.upstream_stamps:
+                        # Without /cmd_vel_nav, a new stamp after the terminal is either
+                        # an in-flight last command or the controller's zero starting
+                        # the ramp. Accept it only when no axis grows; growth stays a
+                        # violation (a genuinely new command).
+                        prev = tail._down
+                        if prev is None or all(abs(a) <= abs(b) + EPS
+                                               for a, b in ((v, prev.v), (w, prev.w))):
+                            tail.upstream(stamp, 0., 0., t_end - 1e-9)
                     tail.downstream(stamp, v, w, received)
         last = t_end + window
         results.append(dict(leg=leg + 1, status=rows[end].get('status', ''), tails={

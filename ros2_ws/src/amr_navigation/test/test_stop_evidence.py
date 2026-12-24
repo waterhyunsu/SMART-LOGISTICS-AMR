@@ -185,3 +185,27 @@ def test_trace_without_upstream_two_legs():
     assert first['late_after_window'] == 1  # the next leg's first command ends leg 1
     assert second['tails']['checked']['tail_nonzero'] == 6 and second['late_after_window'] == 0
     assert not second['tails']['checked']['violations']
+
+
+def test_field_trace_12_24_interrupt():
+    """Shape of the 12/24 shared-PC --interrupt trace: in-flight command, then a 6-tick ramp."""
+    from amr_navigation.stop_evidence import classify_rows
+    r = lambda t, s, v, w: dict(topic='checked', received=t, stamp_ns=s, v=v, w=w)
+    rows = [r(571.512062854, 7371000000, .16, .10079698674028807),
+            r(571.551995769, 7410000000, .16, .09302341002046079),
+            dict(topic='terminal', received=571.600838675, stamp_ns=0, v=0., w=0., status=5),
+            r(571.602599433, 7452000000, .16, .09302341002045786),
+            r(571.641879154, 7491000000, .135, .043023410020457856),
+            r(571.694316423, 7491000000, .11000000000000001, 0.),
+            r(571.782433391, 7491000000, .08500000000000002, 0.),
+            r(571.823263595, 7491000000, .06000000000000002, 0.),
+            r(571.872600026, 7491000000, .03500000000000002, 0.),
+            r(571.912136255, 7491000000, .010000000000000016, 0.),
+            r(571.962143575, 7719000000, 0., 0.)]
+    leg, = classify_rows(rows, decel_lin=DECEL_LIN, decel_ang=DECEL_ANG, frequency=HZ)
+    tail = leg['tails']['checked']
+    assert tail['violations'] == [] and tail['reached_zero'] and tail['settled']
+    assert tail['tail_nonzero'] == 7  # one in-flight command + six same-stamp ramp ticks
+    rows.insert(-1, r(571.93, 7600000000, .05, .2))  # a growing new command is never a tail
+    bad, = classify_rows(rows, decel_lin=DECEL_LIN, decel_ang=DECEL_ANG, frequency=HZ)
+    assert bad['tails']['checked']['violations']
