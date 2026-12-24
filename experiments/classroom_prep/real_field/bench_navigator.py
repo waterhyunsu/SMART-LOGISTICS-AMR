@@ -4,8 +4,10 @@ Stock Jazzy bt_navigator sends a synthetic path to a capture-only FollowPath
 server in the optional end-to-end check. No controller or velocity topic is
 used. The default context manager still only requests planning.
 """
+import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import secrets
@@ -273,8 +275,16 @@ def _memory_stop(probe, goal_id, status_gid):
             and 0 < ack < read <= checked and checked - read < 180_000_000)
 
 
-def _verify():
-    """No arguments, external target data, motor services or ROS speed publishers."""
+def _draft_points(source, draft):
+    from experiments.classroom_prep.map.draft_points import IDS, load_draft
+    points = load_draft(source, draft)['draft']['candidates']
+    if set(points) != set(IDS):
+        raise ValueError('five draft points required')
+    return {k: tuple(points[k][axis] for axis in ('x_m', 'y_m', 'yaw_rad')) for k in IDS}
+
+
+def _verify(*, all_targets=False, draft=None):
+    """No external target data, motor services or ROS speed publishers."""
     from .nav2_transport import Nav2Transport
 
     child = _Child()
@@ -303,17 +313,30 @@ def _verify():
             self.revoked = False
             return True
 
+    candidates = _draft_points(*draft) if draft else None
     with tempfile.TemporaryDirectory() as scratch, bench(child=child) as b:
         probe = _build_probe(scratch)
-        transport = Nav2Transport(b.node, lambda x, y: y == 0. and x in (0., .85))
-        _trip(b, child, transport, SyntheticDriver(), Path(scratch) / 'trip.db', cancel=False)
-        _trip(b, child, transport, SyntheticDriver(), Path(scratch) / 'cancel.db', cancel=True)
-        if len(child.seen) != 3:
+        points = {'S1': (.85, 0., 0.), 'HOME': (0., 0., 0.)}
+        if all_targets:
+            points.update(S2=(0., .65, math.pi / 2), G1=(-.75, 0., math.pi),
+                          G2=(0., -.55, -math.pi / 2))
+        if candidates:
+            points = candidates
+        cells = {pose[:2] for pose in points.values()}
+        transport = Nav2Transport(b.node, lambda x, y: (x, y) in cells)
+        targets = [name for name in points if name != 'HOME']
+        for target in targets:
+            _trip(b, child, transport, SyntheticDriver(), Path(scratch) / f'{target}.db',
+                  points, target, cancel=False)
+        _trip(b, child, transport, SyntheticDriver(), Path(scratch) / 'cancel.db',
+              points, 'S1', cancel=True)
+        expected = 2 * len(targets) + 1
+        if len(child.seen) != expected:
             raise RuntimeError('distinct child actions required')
-        print('Three distinct BENCH goals, no velocity publisher or physical movement')
+        print(f'{expected} distinct BENCH goals, no velocity publisher or physical movement')
 
 
-def _trip(b, child, transport, driver, db, *, cancel):
+def _trip(b, child, transport, driver, db, points, target, *, cancel):
     from http.client import HTTPConnection
     import json
     import rclpy
@@ -322,7 +345,6 @@ def _trip(b, child, transport, driver, db, *, cancel):
     from .server import FieldSession, serve
 
     revision = 'synthetic-bench-only'
-    points = {'S1': (.85, 0., 0.), 'HOME': (0., 0., 0.)}
 
     odom_gid = b'o' * 16
 
@@ -336,8 +358,9 @@ def _trip(b, child, transport, driver, db, *, cancel):
         odom.header.frame_id = 'odom'
         odom.child_frame_id = 'base_footprint'
         odom.header.stamp = b.node.get_clock().now().to_msg()
-        odom.pose.pose.orientation.w = 1.
-        odom.pose.pose.position.x = current[0]
+        odom.pose.pose.orientation.w = math.cos(current[2] / 2)
+        odom.pose.pose.orientation.z = math.sin(current[2] / 2)
+        odom.pose.pose.position.x, odom.pose.pose.position.y = current[:2]
         navigation.odometry(odom, odom_gid)
         navigation.step(Observation(
             stamp=time.monotonic(), revision=revision, pose=current, voltage=12.,
@@ -372,15 +395,17 @@ def _trip(b, child, transport, driver, db, *, cancel):
                 rclpy.spin_once(b.node, timeout_sec=.02)
             http('GET', 'context', expected=401, authenticated=False)
             goals = set()
-            legs = ('S1',) if cancel else ('S1', 'HOME')
+            legs = (target,) if cancel else (target, 'HOME')
             for count, name in enumerate(legs, len(b.received) + 1):
                 child.reset(wait_for_cancel=cancel)
                 requested = False
                 command = 'bench-' + name
                 body = dict(command_id=command, waypoint_id=name, map_revision=revision)
                 tick()
-                if http('GET', 'context')['mode'] != 'BENCH':
-                    raise RuntimeError('unexpected mode')
+                context = http('GET', 'context')
+                choices = {'HOME'} if name == 'HOME' else set(points) - {'HOME'}
+                if context['mode'] != 'BENCH' or set(context['waypoints']) != choices:
+                    raise RuntimeError('unexpected mode or destination choices')
                 http('POST', 'commands', body, expected=409)
                 tick()
                 navigation.grant(command, name)
@@ -396,8 +421,16 @@ def _trip(b, child, transport, driver, db, *, cancel):
                         if len(b.received) != count:
                             raise RuntimeError('no matching planner request after stop')
                         pose = b.received[-1].pose
-                        if ((pose.position.x, pose.position.y) != points[name][:2] or
-                                pose.orientation.w != 1. or pose.orientation.z != 0.):
+                        x, y, yaw = points[name]
+                        q = pose.orientation
+                        # Nav2 may normalize the quaternion by a few ULPs.
+                        expected = (0., 0., math.sin(yaw / 2), math.cos(yaw / 2))
+                        # q and -q represent the same orientation.
+                        actual = (q.x, q.y, q.z, q.w)
+                        error = min(math.dist(actual, expected),
+                                    math.dist(actual, tuple(-v for v in expected)))
+                        if ((pose.position.x, pose.position.y, pose.position.z) != (x, y, 0.)
+                                or not error <= 1e-12):
                             raise RuntimeError('received pose mismatch')
                         # Fresh synthetic stop sample only after the captured request
                         # and revocation. No position or actuation data leaves the bench.
@@ -430,4 +463,11 @@ def _trip(b, child, transport, driver, db, *, cancel):
 
 
 if __name__ == '__main__':
-    _verify()
+    parser = argparse.ArgumentParser(description=__doc__)
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument('--all-targets', action='store_true',
+                        help='Check separate synthetic S1, S2, G1 and G2 round trips.')
+    options.add_argument('--draft', nargs=2, type=Path, metavar=('MAP_YAML', 'DRAFT_JSON'),
+                         help='Use five map-bound candidates on the isolated synthetic bench only.')
+    args = parser.parse_args()
+    _verify(all_targets=args.all_targets, draft=args.draft)

@@ -4,6 +4,7 @@ The driver boundary must independently enforce its stop deadline. No Web
 client can set observations, authorize a leg, release a hold or set poses.
 """
 from dataclasses import dataclass
+from itertools import combinations
 import math
 import threading
 import time
@@ -84,20 +85,24 @@ class FieldNavigation:
             raise ValueError('map and targets revision required')
         if type(bench) is not bool:
             raise ValueError('expected explicit boolean mode')
+        from .destinations import FieldFiles, validated_ids
         if not bench:
-            from .destinations import FieldFiles
             if not isinstance(targets, FieldFiles):
                 raise ValueError('REAL needs reconciled field files')
             targets = targets.load(revision)
-        self._points = {k: tuple(targets[k]) for k in ('S1', 'HOME')}
-        if (not all(_valid_pose(p) for p in self._points.values()) or
-                not .16 < math.dist(*[p[:2] for p in self._points.values()]) <= .90):
-            raise ValueError('invalid or out-of-budget field pair')
+        self._points = {k: tuple(targets[k]) for k in validated_ids(targets)}
+        if (not all(_valid_pose(p) for p in self._points.values())
+                or any(math.dist(a[:2], b[:2]) <= .16
+                       for a, b in combinations(self._points.values(), 2))
+                or any(math.dist(self._points['HOME'][:2], p[:2]) > .90
+                       for p in self._points.values())):
+            raise ValueError('overlapping stops or out-of-budget field pair')
         self._revision = revision
         self._transport, self._driver, self._clock = transport, driver, clock
         self._lock = threading.Lock()
         self._mode = 'BENCH' if bench else 'REAL'
-        self._next = 'S1'
+        self._origin = 'HOME'
+        self._choices = tuple(k for k in self._points if k != 'HOME')
         self._obs = self._permit = self._ticket = None
         self._sent = self._accepted = self._cancel = self._halted = False
         self._revoked = self._stop_pending = False
@@ -112,7 +117,12 @@ class FieldNavigation:
         # arrival can change which stop may be approved after fresh observations.
         last = self._ledger.last_arrival()
         if last is not None:
-            self._next = 'HOME' if last == 'S1' else None
+            self._after_leg(last)
+
+    def _after_leg(self, arrived):
+        # A completed return ends the trial. Never infer a second outbound leg.
+        self._choices = ('HOME',) if arrived in self._points and arrived != 'HOME' else ()
+        self._origin = arrived
 
     @property
     def mode(self):
@@ -142,20 +152,20 @@ class FieldNavigation:
         return (math.dist(pose[:2], target[:2]) <= .08 and
                 abs(math.remainder(pose[2] - target[2], math.tau)) <= .10)
 
-    def _start_ok(self):
-        return (self._next is not None and self._fresh() and self._obs.idle()
+    def _start_ok(self, target):
+        return (target in self._choices and self._fresh() and self._obs.idle()
                 and self._obs.goal_id is None
-                and self._at('HOME' if self._next == 'S1' else 'S1')
-                and math.dist(self._obs.pose[:2], self._points[self._next][:2]) <= .90)
+                and self._at(self._origin)
+                and math.dist(self._obs.pose[:2], self._points[target][:2]) <= .90)
 
     def _conditions(self):
         obs = self._obs
         valid = self._fresh()
-        start = not self._sent and self._start_ok()
         grant = self._permit
         allowed = self._sent or (
-            start and grant is not None and 0 <= self._clock() - grant[2] < 2.)
-        return Conditions(map_revision=self._revision, waypoints=('S1', 'HOME'),
+            grant is not None and self._start_ok(grant[1])
+            and 0 <= self._clock() - grant[2] < 2.)
+        return Conditions(map_revision=self._revision, waypoints=tuple(self._points),
                           pose=obs.pose if valid else None, stamp=obs.stamp if valid else None,
                           hardware=valid, navigation=valid, approved=allowed,
                           stopped=valid and obs.stopped is True,
@@ -167,7 +177,7 @@ class FieldNavigation:
         """Local operator only. A distinct one-use grant is required per leg."""
         validate_command(command_id, waypoint_id, self._revision)
         with self._lock:
-            if (self._next != waypoint_id or self._ticket or not self._start_ok()
+            if (self._ticket or not self._start_ok(waypoint_id)
                     or self._ledger.context()['blocked_reason'] in ('review', 'owner_busy')):
                 raise NavigationError(409, 'not_ready')
             self._permit = command_id, waypoint_id, self._clock()
@@ -175,7 +185,12 @@ class FieldNavigation:
     def context(self):
         with self._lock:
             data = self._ledger.context()
-            data.update(mode=self._mode, waypoints=[self._next] if self._next else [])
+            choices = list(self._choices)
+            if self._ticket:
+                choices = []
+            elif data['ready'] and self._permit:
+                choices = [self._permit[1]]
+            data.update(mode=self._mode, waypoints=choices)
             if not self._fresh() or data['blocked_reason'] == 'review':
                 data.update(current_pose=None, ready=False)
                 data['waypoints'] = []
@@ -200,7 +215,7 @@ class FieldNavigation:
                 if (receipt['waypoint_id'], receipt['map_revision']) != (waypoint_id, map_revision):
                     raise NavigationError(409, 'command_id_conflict')
                 return receipt
-            if (self._ticket or self._permit is None or self._next != waypoint_id
+            if (self._ticket or self._permit is None or waypoint_id not in self._choices
                     or self._permit[:2] != (command_id, waypoint_id)):
                 raise NavigationError(409, 'owner_busy' if self._ticket else 'not_ready')
             return self._ledger.submit(command_id, waypoint_id, map_revision)
@@ -329,7 +344,7 @@ class FieldNavigation:
             self._hold()
             return
         arrived = self._ledger.get(ticket.command_id)['state'] == 'ARRIVED'
-        self._next = 'HOME' if arrived and ticket.waypoint_id == 'S1' else None
+        self._after_leg(ticket.waypoint_id if arrived else None)
         self._ticket = self._finished = self._window = self._terminal = None
         self._odom_gid = self._status_gid = None
         self._sent = self._accepted = self._cancel = self._revoked = False
@@ -351,7 +366,7 @@ class FieldNavigation:
                 self._obs = observation
                 self._endpoint = self._transport.available()
                 if (gap or not self._fresh() or
-                        (not self._sent and self._permit and not self._start_ok())):
+                        (not self._sent and self._permit and not self._start_ok(self._permit[1]))):
                     self._permit = None
                     if self._ticket:
                         self._hold()
