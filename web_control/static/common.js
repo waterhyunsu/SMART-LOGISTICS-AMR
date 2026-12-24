@@ -24,6 +24,7 @@ function toWp(w) {
 }
 // A가 돌려준 거부 사유(영문, web_gateway.py)를 현장 문구로. 모르는 사유는 원문 그대로
 const REASON_KO = [
+  ['owner_busy', '다른 작업(무적재 이동 등)이 기체를 쓰고 있어 실행할 수 없습니다. 그 작업이 끝난 뒤 다시 누르세요.'],
   ['mission is returning home or complete', '이번 운행은 끝났습니다(HOME 복귀 중 또는 완료). 새 주문은 다음 운행에서 접수됩니다.'],
   ['at most eight pending steps', '대기 중인 주문이 너무 많습니다(최대 4건). 일부를 처리한 뒤 다시 등록하세요.'],
   ['mission_id differs', '운행 정보가 바뀌었습니다. 화면을 새로고침한 뒤 다시 시도하세요.'],
@@ -48,8 +49,10 @@ const MAX_PENDING_STEPS = 8;   // A web_gateway.py 와 같은 값
 function orderBlock(a, aConnected) {
   if (!aConnected) return 'A가 응답하지 않아 주문을 받을 수 없습니다.';
   if (a.recovery_required) return 'A가 복구 확인 중이라 주문을 받을 수 없습니다.';
-  if (a.mission_status === 'completed' || a.mission_status === 'returning_home')
-    return '이번 운행은 끝났습니다(HOME 복귀 중 또는 완료). 새 주문은 다음 운행에서 접수됩니다.';
+  if (a.mission_status === 'returning_home') return '이번 운행이 HOME으로 복귀 중입니다. 도착하면 새 운행으로 주문을 받습니다.';
+  if (a.mission_status === 'completed') return (a.bag_slots?.occupied || []).some((o) => o !== false)
+    ? '이번 운행은 끝났습니다. 적재함을 비우면 새 운행으로 주문을 받습니다.'
+    : '이번 운행은 끝났습니다. 새 운행이 열리면 바로 주문을 받습니다.';
   const waiting = (a.steps || []).filter((x) => x.status === 'pending').length;
   if (waiting + 2 > MAX_PENDING_STEPS) return '대기 중인 주문이 최대(4건)입니다. 일부를 처리한 뒤 등록하세요.';
   return null;
@@ -138,6 +141,7 @@ const slotSummary = (tiles) => tiles && tiles.every((t) => t.occ !== null)
 //   bag: 가방 이탈 (bag_resume 있음, 재출발 버튼 경로)   slot: 칸 경보로 정지, 아직 칸이 배정과 다름
 //   slot_cleared: 칸 경보로 정지했고 칸은 원래대로 돌아왔지만 A가 아직 안 풀어 줌 (A에 푸는 절차 없음 — 관제 확인 필요)
 //   home: 모든 인계 뒤 HOME 복귀 중 정지   generic: 그 밖 (A 재시작 뒤 도착 조회 등 — 보통 몇 초 안에 풀림)
+//   restart: A 재시작으로 운행 기록(주문·목표·위치)을 잃고 장부 점유만 남음 (#56 A1_MOCK 3절) — 저절로 풀리지 않음, 위치 미확인
 // since: 정지가 시작된 시각(ms). 기록이 없으면 null
 const RECOVERY_SLOW_MS = 10000;   // 이보다 오래 풀리지 않으면 '관제 담당자에게 알려 주세요'로 바꾼다
 function recoveryKind(snap) {
@@ -152,6 +156,7 @@ function recoveryKind(snap) {
   if (a.bag_resume) return { kind: 'bag', since };
   if (a.bag_slots?.alarm && tiles?.some((t) => t.differs || t.occ === null)) return { kind: 'slot', since };
   if (start?.code === 'recovery_slot') return { kind: 'slot_cleared', since };
+  if (!(a.steps || []).length && !goal.waypoint_id && !a.robot) return { kind: 'restart', since };
   const allHanded = (a.steps || []).length > 0 && a.steps.every((x) => x.status === 'completed');
   if ((goal.waypoint_id === 'HOME' && !goal.step_id) || allHanded) return { kind: 'home', since };
   return { kind: 'generic', since };

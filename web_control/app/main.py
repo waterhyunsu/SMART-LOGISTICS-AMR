@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field
 
 from .db import Database
 from .mission_client import MissionClient, MissionConflict, MissionInputError, MissionRecoveryPending, MissionTimeout
+from .navigation import register_navigation
 from .requests_service import RequestRejected, RequestService
 from .timeline import Timeline
 
@@ -130,7 +131,8 @@ class SensorIn(BaseModel):
 
 def create_app(db_path: str | Path | None = None, client: MissionClient | None = None,
                run_mode: str | None = None, auto_sync: bool | None = None,
-               waypoints_file: str | Path | None = None, map_file: str | Path | None = None) -> FastAPI:
+               waypoints_file: str | Path | None = None, map_file: str | Path | None = None,
+               nav_mode: str | None = None, nav_client=None) -> FastAPI:
     """테스트에서 임시 DB·A 대역을 넣어 만들 수 있도록 팩토리로 둔다."""
     run_mode = (run_mode or os.getenv("RUN_MODE", "MOCK")).upper()
     if run_mode not in DEFAULT_WAYPOINTS:
@@ -168,6 +170,8 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             a_ok = True
         except Exception as e:  # A 상태를 못 받으면 화면에 '연결 끊김'을 표시 (E가 상태를 추측하지 않음)
             a_state, a_ok = {"error": f"{type(e).__name__}: {e}"}, False
+        if read >= getattr(app.state, "last_a_read", 0):   # 무적재 화면의 적재함 잠금용 (늦게 끝난 조회로 덮어쓰지 않음)
+            app.state.last_a_read, app.state.last_a = read, (a_ok, a_state)
         return read, {
             "run_mode": run_mode,
             "a_connected": a_ok,
@@ -175,6 +179,7 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             "job_requests": svc.list_job_requests(50),
             "handoffs": svc.list_handoffs(50),
             "events": timeline.recent(40),   # 경고·정지·복구·도착 기록 (E가 A 상태 변화를 본 시점)
+            "nav": getattr(app.state, "nav_summary", None),   # 무적재 이동 요약 (PC 미션 실행 잠금용, A 판정 아님)
         }
 
     async def broadcast(*, joining: WebSocket | None = None, changes_only=False):
@@ -216,7 +221,14 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
 
     async def poll_a():
         """A 상태가 바뀌면 방송 (전송 방식 확정 전 MOCK에서는 폴링)."""
+        nav_at = 0.0
         while True:
+            if time.monotonic() - nav_at >= 1.0:   # 무적재 요약은 1초마다 (A 부하를 줄임)
+                nav_at = time.monotonic()
+                try:
+                    await app.state.nav_refresh()
+                except Exception:
+                    logging.getLogger(__name__).exception("무적재 상태 조회 실패, 다음 주기에 재시도")
             try:
                 snap = await broadcast(changes_only=True)
                 if auto_sync and snap and snap["a_connected"]:
@@ -241,6 +253,8 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
         poller.cancel()
         if hasattr(client, "stop"):
             await client.stop()
+        if hasattr(getattr(app.state, "nav", None), "stop"):
+            await app.state.nav.stop()
         db.close()
 
     app = FastAPI(title="SMART-LOGISTICS Web Control (E)", lifespan=lifespan)
@@ -361,6 +375,10 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             raise HTTPException(503, f"A 복구 확인 중: {e}")
         except MissionTimeout as e:
             raise HTTPException(504, f"결과 미확인 — 다시 요청하세요 ({e})")
+        try:   # 거절·수락 직후 무적재 쪽도 다시 조회 (양쪽 상태 갱신, 자동 재실행 없음)
+            await app.state.nav_refresh()
+        except Exception:
+            pass
         await broadcast()
         return {"mission_id": body.mission_id, **result}
 
@@ -420,7 +438,20 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
         async def set_sensors(body: SensorIn):
             """가상 적재함 센서 (실물 적외선 센서 도착 전 시연용, MOCK 전용)."""
             if not hasattr(client, "set_sensor"):
-                raise HTTPException(400, "가상 센서를 지원하지 않는 대역입니다")
+                # A 결합 MOCK(HTTP): A 쪽 시험 도구가 /v1/mock/sensors 를 열어 둔 경우에만 그대로 넘긴다 (실제 A 에는 없음)
+                http = getattr(client, "_http", None)
+                if http is None or body.enabled is not None:
+                    raise HTTPException(400, "가상 센서를 지원하지 않는 대역입니다")
+                try:
+                    r = await http.post("/v1/mock/sensors", json=body.model_dump(exclude_none=False, exclude={"enabled"}))
+                except Exception:
+                    raise HTTPException(503, "A 응답 없음")
+                if r.status_code != 200:
+                    if body.slot is None and body.auto is None:   # 상태만 물음: 조작 없는 A MOCK (센서는 A 가 도착 뒤 자동 변경)
+                        return {"enabled": True, "auto": None}
+                    raise HTTPException(400, "A MOCK 에 가상 센서 조작이 없습니다 (combined_mock_sensors.py 로 띄우세요)")
+                await broadcast()
+                return {"enabled": True, **r.json()}
             if body.enabled is not None:
                 client.bag_sensors = body.enabled
             if body.auto is not None:
@@ -429,6 +460,18 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
                 client.set_sensor(body.slot, body.value)
             await broadcast()
             return {"enabled": client.bag_sensors, "auto": client.sensor_auto, "occupied": client.occupied}
+
+    # 강의실 무적재 이동 (docs/REAL_NAVIGATION_API.md v1). 지금은 A의 로컬 MOCK 만 연결 — 기존 물류 경로와 별개
+    register_navigation(app, db, BASE_DIR / "static", nav_mode=nav_mode, client=nav_client,
+                        logistics_url=getattr(client, "base_url", None),
+                        logistics_busy=lambda: bool(getattr(client, "run_authorized", False))
+                        and getattr(client, "mission_status", "idle") in ("active", "returning_home"))
+
+    if run_mode == "MOCK":
+        @app.get("/sensors", include_in_schema=False)
+        async def sensors_page():
+            """MOCK 전용 적재함 센서 흉내 페이지 (가방 넣기/꺼내기). 실제 센서·실차에는 없다."""
+            return FileResponse(BASE_DIR / "static" / "sensors.html")
 
     @app.get("/handoff", include_in_schema=False)
     async def handoff_page():

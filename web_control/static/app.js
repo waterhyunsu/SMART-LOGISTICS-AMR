@@ -98,7 +98,7 @@ function renderAttention(s, a, j) {
   const items = [];
   const rk = recoveryKind({ ...s, a_state: a });
   if (rk) items.push({ bag: '가방 이탈 · 주행 정지', slot: '칸 경보로 주행 정지', slot_cleared: '주행 정지 · A 확인 필요',
-    home: 'HOME 복귀 중 정지', generic: recoverySlow(rk) ? 'A 복구 지연 · 확인 필요' : 'A 복구 확인 중' }[rk.kind]);
+    home: 'HOME 복귀 중 정지', restart: 'A 재시작 · 위치 미확인', generic: recoverySlow(rk) ? 'A 복구 지연 · 확인 필요' : 'A 복구 확인 중' }[rk.kind]);
   const unknownSlots = (slotTiles(a) || []).filter((t) => t.occ === null).map((t) => `${t.n}번`);
   if (unknownSlots.length) items.push(`${unknownSlots.join('·')} 칸 센서 신호 없음`);
   if (a.bag_slots?.alarm) items.push('적재함 칸 불일치');
@@ -112,7 +112,6 @@ function renderRecovery(a) {
   const el = $('#recovery-banner');
   el.hidden = !a.recovery_required;
   if (!a.recovery_required) return;
-  const mock = S.config.run_mode === 'MOCK';
   if (a.bag_resume) {   // 가방 이탈로 멈춘 주행 (SIM): 재출발 승인은 현장 인계 화면에서만 (요청서 §5)
     const lost = (a.bag_resume.slots || []).map((n) => `${n}번`).join('·');
     el.innerHTML = `<b>${lost} 칸 가방 이탈 감지 — 주행 정지 요청됨</b>. 로봇이 완전히 멈춘 것을 확인한 뒤 원래 칸에 가방을 다시 넣어야 합니다.`
@@ -132,6 +131,12 @@ function renderRecovery(a) {
       + ' 로봇 위치와 적재함을 확인하고 A 담당자에게 알려 주세요. 웹에서 직접 주행을 재개하지 않습니다.';
     return;
   }
+  if (rk.kind === 'restart') {   // #56: 같은 장부로 재시작 — 점유만 남고 주문·진행·위치는 사라짐. 자동으로 풀리지 않음
+    el.innerHTML = '<b>A 재시작 — 이전 물류 운행의 점유가 남아 있습니다.</b> 주문·진행 기록과 로봇 위치를 A가 잃었습니다.'
+      + ' <b>로봇 위치 미확인</b>(HOME으로 보지 않음) · 미션 실행·새 인계·무적재 이동을 잠급니다.'
+      + ' 기다려도 저절로 풀리지 않습니다. 현장에서 로봇 위치를 확인하고 A 담당자에게 알려 주세요(A1_MOCK 3절 정리 절차). 웹에서 풀 수 없습니다.';
+    return;
+  }
   if (rk.kind === 'home') {
     el.innerHTML = '<b>HOME 복귀 중 정지</b> — 적재·하역 확인은 모두 끝났고, HOME으로 가던 주행이 중단됐습니다(예: 경로 계산 실패).'
       + ' 로봇의 실제 위치를 확인하고 A·D 담당자에게 알려 주세요. 웹에서 직접 주행을 재개하지 않습니다. 현장 직원이 할 일은 없습니다.';
@@ -139,11 +144,11 @@ function renderRecovery(a) {
   }
   el.innerHTML = [
     recoverySlow(rk) ? '<b>A 복구 지연</b> — 10초 넘게 복구가 끝나지 않았습니다' : '<b>A 복구 확인 중</b> — A가 진행 중이던 이동의 결과를 확정하지 못했습니다',
-    mock ? ' (MOCK: A 재시작 흉내).' : ' (예: 로봇 이동 목표가 중단됨, A 재시작).',
+    ' (예: 이동 목표 중단, A 재시작, 로봇 위치·준비 신호 끊김).',   // 원인을 A가 따로 주지 않으므로 하나로 단정하지 않음
     allDone(a) ? ' <b>적재·하역 확인은 모두 끝났고</b>, HOME 복귀만 확인되지 않았습니다.' : '',
-    ' A가 D에게 기존 목표의 도착 여부를 확인하며, 도착이 확인되면 풀립니다(그 뒤 실행을 다시 요청). 주행이 실패한 경우에는 저절로 풀리지 않습니다.',
+    ' 기존 목표의 도착이 확인돼 A가 풀어 주는 경우도 있지만, <b>주행 실패나 로봇 위치·준비 신호 끊김으로 멈춘 경우에는 신호가 돌아와도 저절로 풀리지 않습니다</b>(#56 · A1_MOCK 3절 관제 확인). 풀린 뒤에는 실행을 다시 요청합니다.',
     ' 오래 풀리지 않으면 로봇의 실제 위치를 확인하고 A 담당자에게 알려 주세요. 웹에서 직접 주행을 재개하지 않습니다.',
-    ' 이 동안 보낸 인계 요청은 "A 복구 대기"로 남고, 복구가 끝나면 같은 요청으로 자동 재전송됩니다.',
+    ' 이 동안 보낸 인계 요청은 "A 복구 대기"로 남고, A가 복구를 끝낸 뒤에만 같은 요청으로 다시 보냅니다.',
   ].join('');
 }
 
@@ -259,8 +264,17 @@ function renderRun(a) {
   $('#plan-line').innerHTML = a.mission_id
     ? `계획 v${a.active_version ?? 0} ${a.plan_status ? badge(a.plan_status) : ''}${a.ready === false ? ' · <span class="err">C·D 준비 안 됨</span>' : ''}`
     : '';
-  const canRun = S.ws && !!S.snap?.a_connected && (a.steps || []).length > 0 && !a.run_authorized && !a.recovery_required && a.mission_status !== 'completed';
+  // 무적재 이동이 A의 활성 명령이거나 E가 보낸 무적재 명령의 결과가 불확실하면 새 미션 실행을 잠근다 (A1_MOCK.md 2절).
+  // 화면 잠금일 뿐이고 최종 판정은 A (직접 요청하면 A가 outcome=rejected, reason=owner_busy 로 거절)
+  const nav = S.snap?.nav, navLock = nav?.lock && !a.run_authorized ? nav.lock : null;
+  const canRun = S.ws && !!S.snap?.a_connected && (a.steps || []).length > 0 && !a.run_authorized && !a.recovery_required
+    && a.mission_status !== 'completed' && !navLock && S.running !== a.mission_id;
   $('#run-btn').disabled = !canRun;
+  $('#run-lock').hidden = !navLock;
+  $('#run-lock').textContent = navLock === 'nav_active' && nav.active_state === 'REVIEW' ? `무적재 이동 결과 관제 확인 대기 (${String(nav.active_command_id).slice(0, 8)}…, REVIEW) — 미션 실행 잠금`
+    : navLock === 'nav_active' ? `무적재 이동 중 (${String(nav.active_command_id).slice(0, 8)}…) — 끝날 때까지 미션 실행 잠금`
+    : navLock === 'nav_unconfirmed' ? '무적재 이동 결과 확인 중 — 확인될 때까지 미션 실행 잠금'
+    : navLock === 'nav_needs_approval' ? '무적재 이동이 취소·실패로 끝나 재승인 대기 — 미션 실행 잠금' : '';
   $('#run-btn').textContent = a.mission_status === 'completed' ? '미션 완료' : a.run_authorized ? '실행 중' : '미션 실행 요청';
   renderOrderForm(a);
 }
@@ -406,7 +420,7 @@ function renderMockTools(a) {
   rb.textContent = a.recovery_required ? 'A 복구 완료 처리' : 'A 재시작(복구 대기)';
   const tiles = slotTiles(a);
   $('#sensor-enabled').textContent = tiles ? '센서 미연동으로' : '센서 연동으로';
-  $('#sensor-auto').disabled = !tiles;
+  $('#sensor-auto').disabled = !tiles || !!$('#sensor-auto').dataset.fixed;
   // 칸마다 상태를 직접 고른다 (현재 값은 눌린 모양)
   const opts = [['true', '감지'], ['false', '비어 있음'], ['null', '미확인']];
   $('#sensor-buttons').innerHTML = (tiles || []).map((t) => `<span class="seg"><b>${t.n}번</b>${opts.map(([v, name]) =>
@@ -434,9 +448,8 @@ async function loadMap(meta) {
   const off = document.createElement('canvas'); off.width = W; off.height = H;
   const c2 = off.getContext('2d'), img = c2.createImageData(W, H);
   for (let k = 0; k < W * H; k++) {
-    const v = buf[i + k] / max, occ = meta.negate ? v : 1 - v;  // Nav2 map_server 규칙: 점유 확률
-    const rgb = occ > meta.occupied_thresh ? [203, 209, 214] : (occ < meta.free_thresh ? [250, 251, 252] : [228, 231, 235]);
-    img.data.set([...rgb, 255], k * 4);
+    const p = Math.round(buf[i + k] * 255 / max);   // 지도 파일(PGM) 회색값 그대로 — 따로 색칠하지 않음 (휴대폰 무적재 지도와 같음)
+    img.data.set([p, p, p, 255], k * 4);
   }
   c2.putImageData(img, 0, 0);
   S.map = { ...meta, W, H, canvas: off, grid: buildGrid(buf.subarray(i, i + W * H), W, H, max, meta) };
@@ -546,8 +559,8 @@ function draw(a) {
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(m.canvas, X, Y, m.W * m.resolution * v.s, m.H * m.resolution * v.s);
   }
-  const g = S.map ? 5 : (v.b.maxX - v.b.minX > 15 ? 5 : 1);   // 격자 간격 (m)
-  ctx.lineWidth = 1; ctx.strokeStyle = S.map ? 'rgba(148,163,184,0.16)' : '#eceef1';
+  const g = S.map ? Infinity : (v.b.maxX - v.b.minX > 15 ? 5 : 1);   // 격자 간격 (m) — 실제 지도가 있으면 격자 없음 (휴대폰 지도와 같게)
+  ctx.lineWidth = 1; ctx.strokeStyle = '#eceef1';
   for (let x = Math.ceil(v.b.minX / g) * g; x <= v.b.maxX; x += g) { const [x1, y1] = px(x, v.b.minY, v), [, y2] = px(x, v.b.maxY, v); ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x1, y2); ctx.stroke(); }
   for (let y = Math.ceil(v.b.minY / g) * g; y <= v.b.maxY; y += g) { const [x1, y1] = px(v.b.minX, y, v), [x2] = px(v.b.maxX, y, v); ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y1); ctx.stroke(); }
 
@@ -569,25 +582,29 @@ function draw(a) {
     }
     ctx.setLineDash([]);
   }
-  // 로봇(MOCK 위치)은 지점 라벨 아래에 그린다 — 지점에 서 있을 때 라벨 글자를 가리지 않게
+  // 지점: 휴대폰 무적재 지도와 같은 모양 — 점 위치에 작은 마름모, 이름표는 오른쪽 (로봇 점을 가리지 않게)
+  for (const w of Object.values(S.wps)) {
+    const [X, Y] = px(w.x, w.y, v);
+    const now = w.id === target, home = w.id === 'HOME';
+    const r = now ? 9 : 7;
+    ctx.beginPath(); ctx.moveTo(X, Y - r); ctx.lineTo(X + r, Y); ctx.lineTo(X, Y + r); ctx.lineTo(X - r, Y); ctx.closePath();
+    ctx.fillStyle = now ? '#0f766e' : home ? '#475569' : '#f59e0b'; ctx.fill();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.font = `bold ${now ? 15 : 13}px Pretendard, "Noto Sans KR", sans-serif`;
+    const tw = ctx.measureText(w.id).width, bw = tw + (now ? 14 : 10), bh = now ? 24 : 20, lx = X + r + 5;
+    ctx.fillStyle = now ? '#0f766e' : 'rgba(255,255,255,0.92)'; ctx.strokeStyle = now ? '#0f766e' : home ? '#475569' : '#cbd5e1'; ctx.lineWidth = 1.2;
+    roundRect(lx, Y - bh / 2, bw, bh, 6); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = now ? '#fff' : '#334155'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(w.id, lx + bw / 2, Y + 0.5);
+  }
+  // 로봇(MOCK 위치)은 맨 위에 — 지점에 서 있어도 보이게 (이름표는 옆이라 가리지 않음)
   $('#lg-robot').hidden = !a.robot;
   if (a.robot) {
     const [X, Y] = px(a.robot.x, a.robot.y, v);
     ctx.beginPath(); ctx.arc(X, Y, 8, 0, Math.PI * 2); ctx.fillStyle = '#2563eb'; ctx.fill();
     ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.stroke();
     $('#robot-text').textContent = `${a.source === 'MOCK' ? 'MOCK 위치' : '위치'} x ${a.robot.x.toFixed(2)} y ${a.robot.y.toFixed(2)}`;
-  } else $('#robot-text').textContent = '실제 위치 미연동 — 목표만 표시';
-  for (const w of Object.values(S.wps)) {   // 지점: 라벨 상자
-    const [X, Y] = px(w.x, w.y, v);
-    const now = w.id === target, home = w.id === 'HOME';
-    ctx.font = `bold ${now ? 15 : 12}px Pretendard, "Noto Sans KR", sans-serif`;
-    const tw = ctx.measureText(w.id).width, bw = tw + (now ? 18 : 12), bh = now ? 28 : 20;
-    if (now) { ctx.fillStyle = 'rgba(15,118,110,0.22)'; roundRect(X - bw / 2 - 5, Y - bh / 2 - 5, bw + 10, bh + 10, 9); ctx.fill(); }
-    ctx.fillStyle = now ? '#0f766e' : '#fff'; ctx.strokeStyle = now ? '#0f766e' : home ? '#475569' : '#cbd5e1'; ctx.lineWidth = 1.5;
-    roundRect(X - bw / 2, Y - bh / 2, bw, bh, 6); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = now ? '#fff' : '#334155'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillText(w.id, X, Y + 0.5);
-  }
+  } else $('#robot-text').textContent = a.recovery_required ? '로봇 위치 미확인 — A 재시작·정지 뒤 위치 없음 (HOME으로 가정하지 않음)' : '실제 위치 미연동 — 목표만 표시';
 }
 function roundRect(x, y, w, h, r) {
   ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
@@ -596,7 +613,7 @@ function roundRect(x, y, w, h, r) {
 
 // ------------------------------------------------------------------ 요청
 // 주문 등록 (PR #34): 누를 때 주문 고유값(intent_id)을 만들어 이 탭에 보관한다. 응답을 못 받으면 같은 값으로
-// '같은 요청 확인'을 다시 보내므로 E·A에 주문이 두 번 생기지 않는다. 접수가 확인되면 '같은 구간 새 주문 작성'으로 새로 시작.
+// '같은 요청 확인'을 다시 보내므로 E·A에 주문이 두 번 생기지 않는다. 접수가 확인되면 '새 주문 작성'으로 새로 시작.
 const ORDER = { intent: null, sending: false, received: false, key: '' };
 function orderFormState() {
   const form = $('#job-form'), { pickup, dropoff } = form.elements, submit = form.querySelector('[type=submit]');
@@ -645,11 +662,17 @@ function setupJobForm() {
   orderFormState();
 }
 $('#run-btn').onclick = async () => {
-  const a = S.snap && S.snap.a_state; if (!a || !a.mission_id) return;
+  const a = S.snap && S.snap.a_state; if (!a || !a.mission_id || S.running) return;
+  S.running = a.mission_id; render();                                   // 누른 즉시 잠금 (중복 실행 요청 방지)
   try { const r = await api('/api/mission/run', { method: 'POST', body: JSON.stringify({ mission_id: a.mission_id }) });
         if (S.snap?.a_state?.mission_id !== a.mission_id) return;
-        msg(r.outcome === 'accepted' ? `미션 실행 허용됨${r.reason ? ` (${reasonKo(r.reason)})` : ''}` : `미션 실행 거부: ${reasonKo(r.reason)}`, r.outcome === 'accepted'); }
-  catch (e) { if (S.snap?.a_state?.mission_id === a.mission_id) msg(reasonKo(e.message)); }
+        // HTTP 200 이어도 outcome 으로 판정 (rejected·owner_busy = 다른 작업이 기체 점유)
+        msg(r.outcome === 'accepted' ? `미션 실행 허용됨${r.reason ? ` (${reasonKo(r.reason)})` : ''}` : `미션 실행 거부 (A): ${reasonKo(r.reason)}`, r.outcome === 'accepted'); }
+  catch (e) {
+    if (S.snap?.a_state?.mission_id !== a.mission_id) return;
+    // 응답 유실(504): A 가 실행을 허용했을 수도 있다. 단정하지 않고 상태를 다시 조회해 운행 승인 표시로 안내
+    msg(e.status === 504 ? '실행 요청 결과를 받지 못했습니다 — A 상태를 다시 조회합니다. 운행 승인 표시(승인됨/실행 요청 전)가 A 기준입니다.' : reasonKo(e.message)); }
+  finally { if (S.running === a.mission_id) S.running = null; await refresh(); }               // 거절·수락 뒤 상태 다시 조회. 자동 재실행 없음
 };
 $('#detail-toggle').onclick = () => {
   const d = $('#detail'); d.hidden = !d.hidden;
@@ -688,7 +711,12 @@ $('#sensor-enabled').onclick = () => api('/api/mock/sensors', { method: 'POST', 
   $('#mode-badge').textContent = S.config.run_mode;
   $('#wp-count').textContent = `${S.config.waypoints.length}개 지점`;
   $('#mock-tools').hidden = S.config.run_mode !== 'MOCK';
-  if (!$('#mock-tools').hidden) { $('#sensor-auto').classList.add('on'); $('#sensor-auto').textContent = '자동 변경 켜짐'; }
+  if (!$('#mock-tools').hidden) {   // 실제 자동 변경 여부를 물어 표시 (A 결합 MOCK 은 기본 꺼짐 — 가방 넣기/빼기를 센서 버튼으로)
+    api('/api/mock/sensors', { method: 'POST', body: '{}' }).then((r) => {
+      if (r.auto === null) { $('#sensor-auto').textContent = '자동 변경 (A가 정함)'; $('#sensor-auto').dataset.fixed = '1'; return; }
+      $('#sensor-auto').classList.toggle('on', !!r.auto); $('#sensor-auto').textContent = r.auto ? '자동 변경 켜짐' : '자동 변경 꺼짐';
+    }).catch(() => { $('#sensor-auto').textContent = '자동 변경 (지원 안 됨)'; });
+  }
   $('#map-src').textContent = `지점: ${S.config.waypoint_source || '-'}${S.config.map ? ` · 지도: ${S.config.map.source}` : ''} (화면 표시용, 좌표는 E가 정하지 않음)${S.config.map ? ' · 점선: 지도 빈 공간을 따라 그린 예상 경로 (Nav2 실제 경로와 다를 수 있음)' : ''}`
     + (S.config.cost_revision ? ` · MOCK 시작 지점 ${S.config.start_waypoint} · 비용표 ${S.config.cost_revision}` : '');
   if (S.config.map) loadMap(S.config.map).catch((e) => { $('#map-src').textContent += ` · 지도 표시 실패: ${e.message}`; });
