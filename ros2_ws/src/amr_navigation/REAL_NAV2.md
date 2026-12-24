@@ -86,7 +86,11 @@ Jazzy velocity_smoother의 동작(소스 기준):
   - `no_pending_dispatch`: 여기에 더해 꼬리가 정확히 0에 닿은 뒤 2주기(0.1 s) 동안 비영 입력 0건이고, D 로컬 송신 대기열이 비어 있어야 참이다.
 - 시간 예산: 꼬리 최대 약 0.55 s(0.16 m/s·0.6 rad/s 기준 11틱)에 정적 확인 0.1 s를 더해도 A의 하위 종료 확인 기한 2 s 안에 들어간다. 그다음 A의 `StopWindow`(2 s, 10표본)가 시작된다.
 - `odom_gid`: A는 바인딩 시 유일한 `/odom` 발행자 GID를 고정하고, 표본마다 `owner.odometry(msg, bytes(info.publisher_gid))`로 대조한다. D는 같은 실행 루프에서 받은 `MessageInfo.publisher_gid`를 그대로 넘긴다. 발행자 수가 1이 아니면 `odom_gid`를 비워 출발이 막히게 한다.
-- 실제 ROS 노드 연결(구독·실행 루프 배치)은 A의 현장 드라이버 경계와 함께 다음 PR에서 한다. **[초안-팀합의필요]**
+- **ROS 연결:** [stop_observer.py](amr_navigation/stop_observer.py)의 `Nav2StopObserver(node, ...)`가 담당한다. **[초안-팀합의필요]**
+  - A 실행 루프의 기존 노드에 구독만 추가한다. 새 노드나 발행자는 만들지 않는다.
+  - 구독 대상: 상위·하위 액션 상태, `cmd_vel_nav`·`cmd_vel_smoothed`·`cmd_vel`, `odom`(발행자 GID와 함께 `on_odom`으로 전달).
+  - 쓰는 법: `bind(goal_hex)` 뒤 `report(local_queue_empty=...)`를 읽는다. `odom_gid()`는 발행자가 정확히 1개일 때만 GID를 돌려준다.
+  - nav2_guard_sim에는 붙이지 않는다. 그 trial은 속도 경로의 구독자 수를 1로 검사하기 때문이다.
 
 ## 4. 검증 방법
 
@@ -95,7 +99,7 @@ Jazzy velocity_smoother의 동작(소스 기준):
   - 기존 `nav2_guard_sim`, `classroom_prep/map`, `real_field/test_navigation.py`는 Python 3.13에서 179건 통과
   - FastAPI 의존 `real_field` 테스트 2개와 rclpy 의존 기존 D 테스트는 이 환경에 패키지가 없어 실행하지 않았다. **[미확인]**
 - **SIM 재현 (Jazzy+Gazebo, trial.py 수정 없이):**
-  - [sim_trace.py](amr_navigation/sim_trace.py)가 A의 trial을 감싼다. 같은 노드에서 검사 입력(`/guard_sim/checked`)의 헤더 시각·v·w와 목표 종료 상태만 기록한다.
+  - [sim_trace.py](amr_navigation/sim_trace.py)가 A의 trial을 감싼다. 같은 노드에서 검사 입력(`/guard_sim/checked`)의 헤더 시각·v·w·발행자 GID와 목표 종료 상태를 기록한다. 분류 결과의 `publisher_changed`가 참이면 같은 목표 중 발행자가 바뀐 것이다.
   - 속도 경로에 노드·발행자·구독자를 추가하지 않아서 trial의 경로 검사가 그대로 유지된다.
   ```bash
   export PYTHONPATH="$PWD:$PWD/ros2_ws/src/amr_navigation:$PYTHONPATH"

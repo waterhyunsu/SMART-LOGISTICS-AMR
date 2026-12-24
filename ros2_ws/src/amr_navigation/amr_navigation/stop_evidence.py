@@ -254,6 +254,7 @@ def classify_rows(rows, *, decel_lin, decel_ang, frequency, window=1.0):
         nxt = ends[leg + 1] if leg + 1 < len(ends) else len(rows)
         tails = {n: CommandTail(decel_lin, decel_ang, frequency) for n in names}
         late = 0
+        publishers = set()
         for i in range(begin, nxt):
             row = rows[i]
             received = float(row['received'])
@@ -263,6 +264,8 @@ def classify_rows(rows, *, decel_lin, decel_ang, frequency, window=1.0):
                         tail.parent_terminal(received)
                 continue
             stamp, v, w = int(row['stamp_ns']), float(row['v']), float(row['w'])
+            if row['topic'] != 'upstream' and row.get('publisher'):
+                publishers.add((row['topic'], row['publisher']))
             if i > end and received - t_end > window:
                 if v or w:
                     late += 1
@@ -289,7 +292,9 @@ def classify_rows(rows, *, decel_lin, decel_ang, frequency, window=1.0):
         results.append(dict(leg=leg + 1, status=rows[end].get('status', ''), tails={
             n: dict(tail_nonzero=t.tail, reached_zero=t.done_at is not None,
                     settled=t.settled(last, 2. / frequency), violations=t.violations)
-            for n, t in tails.items()}, late_after_window=late))
+            for n, t in tails.items()}, late_after_window=late,
+            publishers=len(publishers),
+            publisher_changed=len({p for p in publishers}) > len({t for t, _ in publishers})))
         begin = end + 1
     return results
 

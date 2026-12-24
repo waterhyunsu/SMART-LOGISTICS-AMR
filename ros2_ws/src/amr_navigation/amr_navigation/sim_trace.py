@@ -16,6 +16,17 @@ from time import monotonic
 TERMINAL = {4, 5, 6}
 
 
+def publisher_hex(info):
+    """rclpy MessageInfo may be an object or a mapping. '' when unavailable."""
+    gid = getattr(info, 'publisher_gid', None)
+    if gid is None and isinstance(info, dict):
+        gid = info.get('publisher_gid')
+    try:
+        return bytes(gid).hex() if gid is not None else ''
+    except (TypeError, ValueError):
+        return ''
+
+
 def install(trial, rows):
     original = trial.verify
 
@@ -31,7 +42,7 @@ def install(trial, rows):
                 if entry.status in TERMINAL and goal not in seen:
                     seen.add(goal)
                     rows.append(dict(topic='terminal', received=monotonic(), stamp_ns=0,
-                                     v=0., w=0., status=entry.status))
+                                     v=0., w=0., status=entry.status, publisher=''))
 
         create(GoalStatusArray, trial.ACTION + 'status', on_status,
                qos_profile_action_status_default)
@@ -40,11 +51,12 @@ def install(trial, rows):
             if topic != trial.INPUT:
                 return create(kind, topic, callback, *args, **kwargs)
 
-            def observe(msg):
+            def observe(msg, info=None):
                 s = msg.header.stamp
                 rows.append(dict(topic='checked', received=monotonic(),
                                  stamp_ns=s.sec * 1_000_000_000 + s.nanosec,
-                                 v=msg.twist.linear.x, w=msg.twist.angular.z, status=''))
+                                 v=msg.twist.linear.x, w=msg.twist.angular.z, status='',
+                                 publisher=publisher_hex(info)))
                 return callback(msg)
             return create(kind, topic, observe, *args, **kwargs)
 
@@ -71,7 +83,7 @@ def main():
     finally:
         with open(out, 'x', newline='') as sink:
             writer = csv.DictWriter(sink, fieldnames=['topic', 'received', 'stamp_ns', 'v', 'w',
-                                                      'status'])
+                                                      'status', 'publisher'])
             writer.writeheader()
             writer.writerows(rows)
         print(f'trace: {len(rows)} rows -> {out}', file=sys.stderr)
