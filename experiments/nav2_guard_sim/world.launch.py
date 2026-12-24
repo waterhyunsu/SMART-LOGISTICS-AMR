@@ -76,10 +76,11 @@ def generate_launch_description():
     parameters(params, folder, round_trip=round_trip)
     map_path = AIRPORT / 'assets/airport.yaml'
     if os.environ.get('MOVEIT_CIRCUIT_CONFIG'):
-        from experiments.nav2_guard_sim.circuit import build_world
+        from experiments.nav2_guard_sim.circuit import build_world, keep_valid_final_path
         config = Path(os.environ['MOVEIT_CIRCUIT_CONFIG'])
+        keep_valid_final_path(params['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml'])
         sdf.find('world/physics/real_time_factor').text = '1.0'
-        sdf.find('world/physics/max_step_size').text = '0.005'
+        sdf.find('world/physics/max_step_size').text = '0.010'
         build_world(sdf, model, params, json.loads(config.read_text()))
         map_path = config.with_name('map.yaml')
     sdf.find('world').append(model)
@@ -98,9 +99,19 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(str(nav / 'launch/bringup_launch.py')),
         launch_arguments={'map': str(map_path), 'use_sim_time': 'true',
                           'use_composition': 'False', 'params_file': str(folder / 'trial.yaml')}.items())
+    # In circuit mode the parent owns Gazebo so it can drain the ROS bridge
+    # before stopping the server. Publish the completed SDF atomically.
+    simulation = []
+    if os.environ.get('MOVEIT_CIRCUIT_CONFIG'):
+        staging = config.with_name('trial.sdf.tmp')
+        staging.write_bytes((folder/'trial.sdf').read_bytes())
+        staging.rename(config.with_name('trial.sdf'))
+    else:
+        simulation.append(ExecuteProcess(
+            cmd=['gz', 'sim', '-s', '-r', '--headless-rendering', str(folder / 'trial.sdf')]))
     return LaunchDescription([
         RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=lambda _: temp.cleanup())])),
-        ExecuteProcess(cmd=['gz', 'sim', '-s', '-r', '--headless-rendering', str(folder / 'trial.sdf')]),
+        *simulation,
         Node(package='ros_gz_bridge', executable='parameter_bridge', name='guard_bridge',
              parameters=[{'config_file': str(folder / 'bridge.yaml')}]),
         Node(package='robot_state_publisher', executable='robot_state_publisher',

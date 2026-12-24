@@ -3,6 +3,7 @@
 #include <array>
 #include <charconv>
 #include <iostream>
+#include <iomanip>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
@@ -13,21 +14,24 @@ using moveit_guard::continuous::detail::Travel;
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (false)
 
 constexpr double speed = .03, tick = .05, reserve = .10;
-struct Estimate {
-  double meters, seconds;
-};
+using moveit_guard::continuous::LegBudget;
 
-Estimate estimate(double planned_m) {
-  // Synthetic classroom study range, not an adjustment to the field controller.
-  if (!std::isfinite(planned_m) || planned_m <= .16 || planned_m > 5.)
-    throw std::invalid_argument("outside study range");
-  const double extra = std::max(0., planned_m * 1.10 - .90);
-  return {.90 + extra, 105. + std::ceil(extra / speed)};
+LegBudget estimate(double planned_m) {
+  const auto budget = moveit_guard::continuous::estimate_leg(
+      {Goal{1}, Goal{2}, "synthetic", planned_m});
+  if (!budget) throw std::invalid_argument("outside study range");
+  return *budget;
+}
+
+bool parse(std::string_view raw, double & meters) {
+  const auto end = raw.data()+raw.size();
+  const auto parsed = std::from_chars(raw.data(), end, meters);
+  return parsed.ec == std::errc{} && parsed.ptr == end;
 }
 
 struct Replay {
   const Goal goal;
-  const Estimate limit;
+  const LegBudget limit;
   Travel travel{};
   bool ended = false;
   unsigned samples = 0;
@@ -40,8 +44,8 @@ struct Replay {
     }
     travel.integrate(speed, tick);
     travel.odometry(dx, dy);
-    ended = ++samples * tick >= limit.seconds - reserve ||
-            travel.exhausted(limit.meters, speed * reserve);
+    ended = ++samples * tick >= limit.duration_s - reserve ||
+            travel.exhausted(limit.distance_m, speed * reserve);
     return !ended;
   }
 };
@@ -62,10 +66,10 @@ void study(const std::array<double, 5> & lengths) {
     // Out and back detour beyond the planned path: net displacement is irrelevant.
     for (int step=0; step<300 && !leg.ended; ++step)
       leg.advance(id, step%2 ? .003 : -.003, 0.);
-    CHECK(leg.ended && leg.travel.observed + speed*reserve >= limit.meters);
+    CHECK(leg.ended && leg.travel.observed + speed*reserve >= limit.distance_m);
     CHECK(!leg.advance(id, 0., 0.));
-    std::cout << "Memory leg " << i+1 << " estimate " << limit.meters
-              << " m, " << limit.seconds << " s\n";
+    std::cout << "Memory leg " << i+1 << " estimate " << limit.distance_m
+              << " m, " << limit.duration_s << " s\n";
   }
   std::cout << "Planned " << total << " m, legs reaching field distance cap "
             << outside_field << "/5\n";
@@ -85,21 +89,27 @@ void failures() {
   CHECK(!replaced.advance(Goal{2}, 0., 0.));
   Replay frozen{id, estimate(2.)};
   for (int i=0; i<1500 && !frozen.ended; ++i) frozen.advance(id, 0., 0.);
-  CHECK(frozen.ended && frozen.travel.issued + speed*reserve >= frozen.limit.meters);
+  CHECK(frozen.ended && frozen.travel.issued + speed*reserve >= frozen.limit.distance_m);
 }
 
 }  // namespace
 
 int main(int argc, char **argv) {
   std::array<double, 5> paths{2.4, 1.4, 3.7, 2.1, 2.0};
+  if (argc == 3 && std::string_view(argv[1]) == "--estimate") {
+    double meters;
+    if (!parse(argv[2], meters)) return 2;
+    try {
+      const auto limit = estimate(meters);
+      std::cout << std::setprecision(17) << "{\"distance_m\":" << limit.distance_m
+                << ",\"duration_s\":" << limit.duration_s << "}\n";
+    } catch (const std::invalid_argument &) { return 2; }
+    return 0;
+  }
   if (argc != 1 && argc != 6) return 2;
   if (argc == 6) {
-    for (size_t i = 0; i < paths.size(); ++i) {
-      const std::string_view raw(argv[i+1]);
-      const auto end = raw.data()+raw.size();
-      const auto parsed = std::from_chars(raw.data(), end, paths[i]);
-      if (parsed.ec != std::errc{} || parsed.ptr != end) return 2;
-    }
+    for (size_t i = 0; i < paths.size(); ++i)
+      if (!parse(argv[i+1], paths[i])) return 2;
   }
   failures();
   try { study(paths); } catch (const std::invalid_argument &) { return 2; }

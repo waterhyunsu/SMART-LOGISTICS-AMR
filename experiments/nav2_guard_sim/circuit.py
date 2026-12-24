@@ -1,5 +1,6 @@
 """Five-stop private SIM. No user-supplied ROS names, velocities or goals over HTTP."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from array import array
 from io import BytesIO
 import json
 import math
@@ -11,6 +12,46 @@ from experiments.classroom_prep.map.check_map import open_map, cell_state
 from experiments.classroom_prep.map.draft_points import load_draft
 
 ROUTE = ('HOME', 'S1', 'S2', 'G1', 'G2', 'HOME')
+AMCL_MAP = '/guard_sim/likelihood_map'
+
+
+def refine_grid(grid):
+    """Subdivide for the SIM likelihood field, preserving every source cell."""
+    from copy import deepcopy
+    info = grid.info
+    if (grid.header.frame_id != 'map' or info.width < 1 or info.height < 1
+            or len(grid.data) != info.width * info.height
+            or not math.isfinite(info.resolution) or info.resolution <= 0):
+        raise ValueError('invalid localization map')
+    out = deepcopy(grid)
+    data = array('b')
+    for i in range(0, len(grid.data), info.width):
+        row = array('b', (v for v in grid.data[i:i+info.width] for _ in range(4)))
+        data.extend(row * 4)
+    out.info.width *= 4
+    out.info.height *= 4
+    out.info.resolution /= 4
+    out.data = data
+    return out
+
+
+def keep_valid_final_path(filename):
+    """Preserve RPP's final orientation phase on the same valid approach."""
+    tree = ET.parse(filename)
+    recovery = tree.find(".//RateController/RecoveryNode")
+    if recovery is None or recovery[0].tag != 'ComputePathToPose':
+        raise ValueError('unexpected Jazzy replanning tree')
+    plan = recovery[0]
+    fallback = ET.Element('Fallback')
+    checks = ET.SubElement(fallback, 'ReactiveSequence')
+    ET.SubElement(ET.SubElement(checks, 'Inverter'), 'GlobalUpdatedGoal')
+    ET.SubElement(checks, 'GetCurrentPose', current_pose='{approach_pose}')
+    ET.SubElement(checks, 'ArePosesNear', ref_pose='{approach_pose}',
+                  target_pose=plan.attrib['goal'], tolerance='0.08')
+    ET.SubElement(checks, 'IsPathValid', path=plan.attrib['path'], server_timeout='100')
+    fallback.append(plan)
+    recovery[0] = fallback
+    tree.write(filename, encoding='utf-8')
 
 
 def boxes(grid, res, origin):
@@ -36,7 +77,8 @@ def build_world(sdf, robot, params, config):
     for link in robot.findall('link'):
         for sensor in link.findall("sensor[@type='depth']"):
             link.remove(sensor)
-    robot.find("plugin[@name='gz::sim::systems::DiffDrive']/odom_publish_frequency").text = '60'
+    robot.find("plugin[@name='gz::sim::systems::DiffDrive']/odom_publish_frequency").text = '100'
+    robot.find(".//sensor[@type='imu']/update_rate").text = '100'
     x, y, yaw = config['home']
     robot.find('pose').text = f'{x} {y} 0 0 0 {yaw}'
     # One static body avoids hundreds of per-model updates on CPU rendering.
@@ -51,18 +93,20 @@ def build_world(sdf, robot, params, config):
             shape = ET.SubElement(ET.SubElement(part, 'geometry'), 'box')
             ET.SubElement(shape, 'size').text = f'{dx} {dy} {dz}'
     params['amcl']['ros__parameters'].update(
+        map_topic=AMCL_MAP,
         initial_pose=dict(x=x, y=y, z=0., yaw=yaw),
         update_min_d=.025, update_min_a=.025, sigma_hit=.055, max_beams=120,
         alpha1=.002, alpha2=.002, alpha3=.002, alpha4=.002,
         laser_model_type='likelihood_field_prob', do_beamskip=True)
-    params['controller_server']['ros__parameters']['controller_frequency'] = 30.
-    params['velocity_smoother']['ros__parameters']['smoothing_frequency'] = 60.
+    params['controller_server']['ros__parameters']['controller_frequency'] = 25.
+    params['velocity_smoother']['ros__parameters']['smoothing_frequency'] = 50.
     params['controller_server']['ros__parameters']['general_goal_checker'].update(
-        xy_goal_tolerance=.018, yaw_goal_tolerance=.04)
+        xy_goal_tolerance=.020, yaw_goal_tolerance=.04)
     params['planner_server']['ros__parameters']['GridBased'].update(
         tolerance=0., use_astar=False, allow_unknown=False)
     params['controller_server']['ros__parameters']['FollowPath'].update(
-        lookahead_dist=.34, rotate_to_heading_min_angle=.55)
+        lookahead_dist=.34, rotate_to_heading_min_angle=.55, max_angular_accel=.8,
+        min_approach_linear_velocity=.04)
     params['global_costmap']['global_costmap']['ros__parameters']['update_frequency'] = 4.
 
 
@@ -101,6 +145,8 @@ class Circuit:
                           reason='')
         self.stop = threading.Event()
         self.start = threading.Event()
+        self.retry = threading.Event()
+        self.state['interruptions'] = []
         self.lock = threading.Lock()
         self.plans = []
         self.track = []
@@ -170,6 +216,10 @@ class Circuit:
                     elif (self.path == '/start' and circuit.state['status'] == 'READY'
                           and not circuit.start.is_set() and not circuit.stop.is_set()):
                         circuit.start.set()
+                    elif (circuit.state['status'] == 'STOPPED'
+                          and self.path == '/retry/' + str(len(circuit.state['interruptions']))
+                          and not circuit.retry.is_set() and not circuit.stop.is_set()):
+                        circuit.retry.set()
                     else:
                         return self.reply(409)
                 self.reply(202)

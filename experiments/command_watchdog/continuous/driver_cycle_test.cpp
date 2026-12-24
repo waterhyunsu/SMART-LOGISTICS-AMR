@@ -42,9 +42,12 @@ struct TestPort {
     return !lost;
   }
 };
+const LegPlan planned{binding.goal, Goal{8}, "synthetic_revision", 4.5};
 struct Trial {
+  explicit Trial(const LegPlan & plan) : bound(binding), leg(plan), driver(bound, plan) {}
   explicit Trial(const Binding & sources = binding) : bound(sources), driver(bound) {}
   const Binding bound;
+  const std::optional<LegPlan> leg;
   TestPort port;
   DriverCycle driver;
   Input input(double v = 0) {
@@ -57,6 +60,8 @@ struct Trial {
     in.voltage_cv = 1200;
     auto now = port.now;
     const auto stamp = now.wall-ms;
+    if (leg) in.plan=PlanSample{bound.goal,leg->plan_id,leg->revision,now.mono-ms,
+                               leg->planned_m};
     const bool stopped = driver.state()!=State::driving;
     const int tick = stopped ? 0 : static_cast<int>(port.sent.size());
     in.sample = Sample{now.mono-ms, static_cast<uint32_t>(now.mono/ms),
@@ -74,7 +79,7 @@ struct Trial {
   void start() {
     for(int i=0;i<5;++i) CHECK(step(input()));
     auto in = input();
-    in.manual = Approval{bound.goal,port.now.mono-ms};
+    in.manual = Approval{bound.goal,port.now.mono-ms,leg ? leg->plan_id : Goal{}};
     CHECK(step(in));
     CHECK(step(input()));
     CHECK(step(input(.02)));
@@ -119,6 +124,38 @@ StopReport clean_stop(Trial & t) {
   return report;
 }
 
+void planned_leg_writes() {
+  { Trial t(planned); t.start();
+    for (int i=0; i<3000; ++i) {
+      auto in=t.input(.03);
+      in.plan->remaining_m=std::max(0.,planned.planned_m-i*.0015);
+      CHECK(t.step(in));
+      CHECK(t.port.sent.back().linear==3);
+    }
+    t.driver.revoke();
+    t.drain(5);
+    CHECK(t.report().state==StopState::confirmed); }
+  { Trial t(planned); t.start();
+    auto in=t.input(.03); in.plan->remaining_m=4.949;
+    CHECK(!t.step(in)); t.locked();
+    CHECK(t.driver.reason()==Reason::distance); }
+  // The old observation was 149 ms old at selection. Even a fresh plan
+  // must not hide an expired lease while the prior command could still run.
+  for (bool revoke : {false, true}) {
+    Trial t(planned); t.start();
+    const auto stamp=t.port.now.mono-51*ms;
+    for (int i=0; i<2; ++i) {
+      auto in=t.input(.03); in.plan->stamp=stamp+(i+1)*ms;
+      CHECK(t.step(in));
+    }
+    t.port.send_time=31*ms;
+    if (revoke) t.driver.revoke();
+    CHECK(!t.step(revoke ? t.silence() : t.input(.03)));
+    CHECK(t.port.guard_fault && t.driver.reason()==Reason::plan);
+    CHECK(t.report().state==StopState::fault);
+    t.locked();
+  }
+}
 void previous_command_must_survive_write() {
   enum class Next { revoke, zero, replace };
   struct Timing { int write_ms, wall_jump_ms; bool expired; };
@@ -294,6 +331,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   stop_tests();
+  planned_leg_writes();
   { Trial t; t.start(); t.port.send_time=50*ms;
     CHECK(t.step(t.input(.03))); CHECK(!t.port.guard_fault); }  // 99 ms ACK gap
   { Trial t; t.start(); t.port.send_time=51*ms;

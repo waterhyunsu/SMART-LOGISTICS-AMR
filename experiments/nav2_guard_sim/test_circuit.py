@@ -1,10 +1,12 @@
 import json
 from http.client import HTTPConnection
 from urllib.parse import urlsplit
+from types import SimpleNamespace
+from xml.etree import ElementTree as ET
 
 import pytest
 
-from .circuit import Circuit, ROUTE, boxes
+from .circuit import Circuit, ROUTE, boxes, keep_valid_final_path, refine_grid
 from .session import CircuitSession, Session
 from experiments.classroom_prep.map.draft_points import load_draft
 
@@ -13,6 +15,44 @@ def test_raster():
     assert list(boxes([[True, True, False, True], [False]*4], .5, [-1., -1.])) == [
         (-.5, -.25, 1., .5, .6), (.75, -.25, .5, .5, .6)]
     assert CircuitSession.goal_timeout == 75 and Session.goal_timeout == 25
+
+
+def test_likelihood_field_preserves_map_extent_and_unknown_cells():
+    source = SimpleNamespace(header=SimpleNamespace(frame_id='map'),
+                             info=SimpleNamespace(width=3, height=1, resolution=.05,
+                                                  origin=(-1., 2.)), data=[-1, 0, 100])
+    result = refine_grid(source)
+    assert result.info.width == 12 and result.info.height == 4
+    assert result.info.origin == source.info.origin
+    assert result.info.resolution == .0125
+    assert list(result.data) == ([-1]*4 + [0]*4 + [100]*4)*4
+    assert source.info.width == 3 and source.data == [-1, 0, 100]
+    source.data.pop()
+    with pytest.raises(ValueError):
+        refine_grid(source)
+
+
+def test_final_alignment_keeps_planner_and_recovery(tmp_path):
+    source = tmp_path/'trial.xml'
+    source.write_text('<RateTest><RateController hz="1.0"><RecoveryNode>'
+                      '<ComputePathToPose goal="{goal}" path="{path}" server_timeout="100"/>'
+                      '<Sequence/></RecoveryNode></RateController><FollowPath/></RateTest>')
+    keep_valid_final_path(source)
+    tree = ET.parse(source)
+    recovery = tree.find('.//RateController/RecoveryNode')
+    assert [node.tag for node in recovery] == ['Fallback', 'Sequence']
+    valid, plan = recovery[0]
+    assert valid.tag == 'ReactiveSequence'
+    assert [node.tag for node in valid] == [
+        'Inverter', 'GetCurrentPose', 'ArePosesNear', 'IsPathValid']
+    assert valid[0][0].tag == 'GlobalUpdatedGoal'
+    assert valid[2].get('tolerance') == '0.08'
+    assert valid[2].get('target_pose') == plan.get('goal')
+    assert valid[3].get('path') == plan.get('path')
+    assert plan.tag == 'ComputePathToPose' and plan.get('server_timeout') == '100'
+    assert tree.find('.//FollowPath') is not None
+    with pytest.raises(ValueError):
+        keep_valid_final_path(source)
 
 
 def test_sim_command(tmp_path):
@@ -54,7 +94,14 @@ def test_sim_command(tmp_path):
         assert post('/cmd_vel') == 409
         assert not c.start.is_set()
         assert post('/start') == 202 and post('/start') == 409
+        assert post('/retry/1') == 409
+        c.state.update(status='STOPPED', interruptions=[{}])
+        assert post('/retry/0') == 409 and not c.retry.is_set()
+        assert post('/retry/1') == 202 and c.retry.is_set()
+        assert post('/retry/1') == 409
+        c.retry.clear()
         assert post('/stop') == 202 and c.stop.is_set()
+        assert post('/retry/1') == 409 and not c.retry.is_set()
     finally:
         server.shutdown()
         server.server_close()
@@ -83,3 +130,22 @@ def test_audit_requires_complete_goals_and_compares_initial_path():
     data['state']['status'] = 'FAILED'
     with pytest.raises(ValueError):
         audit(data)
+
+
+def test_box_requires_a_crossing_control_and_a_detour():
+    from .repeat import contrast
+    baseline = dict(state=dict(points={}, origin=[0, 0], resolution=.05, obstacle=None),
+                    legs={'S2': dict(end_sample=1), 'G1': dict(end_sample=3)},
+                    track=[(1, 0., 0., 0., 0.), (2, 1., 0., 0., 0.), (3, 2., 0., 0., 0.)])
+    box = dict(baseline, state=dict(baseline['state'], obstacle=[1., 0., .5, .5]))
+    with pytest.raises(ValueError, match='detour'):
+        contrast(baseline, box)
+    box['track'] = [baseline['track'][0], (2, 1., 1., 0., 0.), baseline['track'][2]]
+    result = contrast(baseline, box)
+    assert result['center_to_box_m'] == .75 and result['baseline_m'] < result['detour_m']
+    box['state']['obstacle'][0] = 4.
+    with pytest.raises(ValueError, match='crossing'):
+        contrast(baseline, box)
+    box['state']['resolution'] = .01
+    with pytest.raises(ValueError, match='same circuit'):
+        contrast(baseline, box)

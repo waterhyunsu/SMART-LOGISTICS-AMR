@@ -150,9 +150,14 @@ class Session:
             return self.stop('zero') if self.last_command else ZERO
         if not within_limits(pair):
             return self.stop('limit')
-        if (not (-.01 <= sim - stamp < .15 and stamp >= self.started[1] and stamp > 0)
-                or (self.last_command and stamp < self.last_command[1])):
+        # /clock and header stamps are integer ROS nanoseconds. At 100 Hz
+        # subtracting two floats can make exactly one tick exceed 10 ms.
+        if not isfinite(stamp) or not 0 < stamp <= sim + 1.:
             return self.stop('stamp')
+        age_ns = round(sim * 1e9) - round(stamp * 1e9)
+        if (not -10_000_000 <= age_ns < 150_000_000 or stamp < self.started[1]
+                or (self.last_command and stamp < self.last_command[1])):
+            return self.stop('stamp', age_ns=age_ns, before_start=stamp < self.started[1])
         if self.last_command and stamp == self.last_command[1]:
             # A second smoother tick may carry the same controller header.
             # Never forward its velocity or use its arrival to keep driving.
@@ -167,3 +172,37 @@ class Session:
 class CircuitSession(Session):
     # Bounded separately from the short public SIM probe. No hardware interface.
     goal_timeout = 75.
+
+    def host_stall(self):
+        """A wall deadline was missed while the corresponding SIM input was young."""
+        t = self.timing
+        if self.reason == 'command':
+            return t.get('expired_wall') is True and t.get('sim_over_ms', 0) <= -50
+        if self.reason not in MAX_AGE:
+            return False
+        wall = t.get('sample_wall_ms', t.get('wall_gap_ms'))
+        sim = t.get('sample_sim_ms', t.get('stamp_gap_ms'))
+        limit = MAX_AGE[self.reason]*1000
+        if 'stamp_gap_ms' in t and sim == 0:
+            return False  # A duplicate stamp is not proof of a host stall.
+        return (wall is not None and sim is not None and wall >= limit
+                and 0 <= sim <= limit-50)
+
+    def observe_command(self, wall, epoch_ns, sim, stamp, info):
+        """Diagnostics only. DDS timestamps must never affect the lease."""
+        if not self.started or self.reason:
+            return
+
+        def peak(key, seconds):
+            if isfinite(seconds) and seconds >= 0:
+                self.timing[key] = max(self.timing.get(key, 0.), milliseconds(seconds))
+
+        received = info.get('received_timestamp', 0)
+        source = info.get('source_timestamp', 0)
+        if received > 0:
+            peak('max_receive_to_callback_ms', (epoch_ns - received) * 1e-9)
+            if source > 0:
+                peak('max_source_to_receive_ms', (received - source) * 1e-9)
+        if self.last_command and stamp > self.last_command[1]:
+            peak('max_update_gap_ms', wall - self.accepted_at)
+            peak('max_sim_age_ms', sim - stamp)

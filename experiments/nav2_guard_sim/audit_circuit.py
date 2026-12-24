@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 
 from .circuit import ROUTE
+from experiments.classroom_prep.real_field.budget_bench import estimate
 
 
 def measure(rows, obstacle=None):
@@ -58,9 +59,7 @@ def audit(data):
         planned = sum(math.dist(a, b) for a, b in zip(plans[0], plans[0][1:]))
         report['initial_plan_m'] = round(planned, 4)
         if .16 < planned <= 5.:
-            # Mirror route_budget_test.cpp for offline comparison only.
-            limit = max(.90, planned*1.10)
-            duration = 105 + math.ceil((limit-.90)/.03)
+            limit, duration = estimate(planned)
             report['study_distance_margin_m'] = round(limit-report['world_m'], 3)
             report['study_time_margin_s'] = round(duration-report['optimistic_s'], 2)
         report['plan_count'] = len(plans)

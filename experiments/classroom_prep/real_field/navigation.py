@@ -14,6 +14,7 @@ from mission_manager.navigation_commands import (
     Conditions, NavigationCommands, NavigationError, validate_command, validate_command_id,
 )
 from mission_manager.stop_window import StopWindow
+from .budget_bench import BudgetBench, ROUTE
 
 
 def _valid_gid(gid):
@@ -86,6 +87,12 @@ class FieldNavigation:
         if type(bench) is not bool:
             raise ValueError('expected explicit boolean mode')
         from .destinations import FieldFiles, validated_ids
+        # Long circuits run only against a single in-memory receiver. Never
+        # combine this mode with a real transport, a driver or a REAL ledger.
+        self._replay = type(transport) is BudgetBench
+        if self._replay or type(driver) is BudgetBench:
+            if not bench or transport is not driver or set(targets) != set(ROUTE):
+                raise ValueError('expected a single isolated five-stop budget bench')
         if not bench:
             if not isinstance(targets, FieldFiles):
                 raise ValueError('REAL needs reconciled field files')
@@ -94,15 +101,16 @@ class FieldNavigation:
         if (not all(_valid_pose(p) for p in self._points.values())
                 or any(math.dist(a[:2], b[:2]) <= .16
                        for a, b in combinations(self._points.values(), 2))
-                or any(math.dist(self._points['HOME'][:2], p[:2]) > .90
-                       for p in self._points.values())):
+                or (not self._replay and any(
+                    math.dist(self._points['HOME'][:2], p[:2]) > .90 for p in self._points.values()))):
             raise ValueError('overlapping stops or out-of-budget field pair')
         self._revision = revision
         self._transport, self._driver, self._clock = transport, driver, clock
         self._lock = threading.Lock()
         self._mode = 'BENCH' if bench else 'REAL'
         self._origin = 'HOME'
-        self._choices = tuple(k for k in self._points if k != 'HOME')
+        self._choices = ROUTE[1:2] if self._replay else tuple(k for k in self._points if k != 'HOME')
+        trial = 'BUDGET' if self._replay else self._mode
         self._obs = self._permit = self._ticket = None
         self._sent = self._accepted = self._cancel = self._halted = False
         self._revoked = self._stop_pending = False
@@ -112,7 +120,7 @@ class FieldNavigation:
         self._odom_gid = self._status_gid = None
         self._ledger = NavigationCommands(path, sample=self._conditions,
                                           dispatch=self._queue, request_cancel=self._interrupt,
-                                          clock=clock, ledger_identity=f'{self._mode}/{revision}')
+                                          clock=clock, ledger_identity=f'{trial}/{revision}')
         # No saved observation or permission survives restart. Only a confirmed
         # arrival can change which stop may be approved after fresh observations.
         last = self._ledger.last_arrival()
@@ -122,6 +130,8 @@ class FieldNavigation:
     def _after_leg(self, arrived):
         # A completed return ends the trial. Never infer a second outbound leg.
         self._choices = ('HOME',) if arrived in self._points and arrived != 'HOME' else ()
+        if self._replay and arrived in ROUTE[1:-1]:
+            self._choices = (ROUTE[ROUTE.index(arrived) + 1],)
         self._origin = arrived
 
     @property
@@ -156,7 +166,7 @@ class FieldNavigation:
         return (target in self._choices and self._fresh() and self._obs.idle()
                 and self._obs.goal_id is None
                 and self._at(self._origin)
-                and math.dist(self._obs.pose[:2], self._points[target][:2]) <= .90)
+                and (self._replay or math.dist(self._obs.pose[:2], self._points[target][:2]) <= .90))
 
     def _conditions(self):
         obs = self._obs
@@ -173,14 +183,19 @@ class FieldNavigation:
                           cancel_available=(self._ticket is not None and not self._cancel
                                             and self._terminal is None))
 
-    def grant(self, command_id, waypoint_id):
+    def grant(self, command_id, waypoint_id, *, plan_id=None, path=None):
         """Local operator only. A distinct one-use grant is required per leg."""
         validate_command(command_id, waypoint_id, self._revision)
         with self._lock:
             if (self._ticket or not self._start_ok(waypoint_id)
                     or self._ledger.context()['blocked_reason'] in ('review', 'owner_busy')):
                 raise NavigationError(409, 'not_ready')
-            self._permit = command_id, waypoint_id, self._clock()
+            if self._replay:
+                if not self._driver.valid_grant(plan_id, path):
+                    raise NavigationError(409, 'invalid_plan_binding')
+            elif plan_id is not None or path is not None:
+                raise NavigationError(409, 'invalid_plan_binding')
+            self._permit = command_id, waypoint_id, self._clock(), plan_id, path
 
     def context(self):
         with self._lock:
@@ -264,7 +279,8 @@ class FieldNavigation:
                     not self._conditions().ready(self._clock())):
                 raise RuntimeError('driver reservation not confirmed')
             def admit():
-                if self._sent or self._cancel or not self._conditions().ready(self._clock()):
+                if (self._sent or self._cancel or not self._conditions().ready(self._clock())
+                        or (self._replay and not self._driver.current(self._clock()))):
                     return False
                 self._odom_gid, self._status_gid = self._obs.odom_gid, owner
                 self._sent = True
@@ -349,7 +365,7 @@ class FieldNavigation:
         self._odom_gid = self._status_gid = None
         self._sent = self._accepted = self._cancel = self._revoked = False
 
-    def step(self, observation):
+    def step(self, observation, *, plan=None):
         """One serialized ROS owner tick. Keep polling even on loss for late cancellation."""
         with self._lock:
             if self._halted:
@@ -377,6 +393,13 @@ class FieldNavigation:
                 if self._ledger.get(ticket.command_id)['state'] == 'REVIEW':
                     self._hold()
                     return
+                if self._replay and self._terminal is None and not self._cancel:
+                    if (not self._driver.check(plan, ticket, observation.pose,
+                                               self._points[ticket.waypoint_id], self._clock())
+                            or not self._driver.current(self._clock())
+                            or (not self._sent and self._permit[3:] != (plan.plan_id, plan.path))):
+                        self._hold()
+                        return
                 if not self._sent:
                     if self._cancel:
                         self._hold()
