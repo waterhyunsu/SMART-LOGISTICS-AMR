@@ -553,6 +553,14 @@ def stop_gazebo(server):
                 server.wait(timeout=4)
 
 
+def start_launch(env, log):
+    # We signal the launch PID, not a foreground terminal group. In interactive
+    # mode Jazzy assumes Ctrl+C has already reached every child and skips them.
+    return subprocess.Popen(['ros2', 'launch', '--noninteractive', str(WORLD)],
+                            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                            env=env, start_new_session=True)
+
+
 def finish_launch(launch, gazebo):
     """Keep Gazebo alive until ROS (including the bridge) has drained."""
     try:
@@ -615,8 +623,7 @@ def main():
                 env['MOVEIT_CIRCUIT_CONFIG'] = str(circuit.config.resolve())
             world_dir = circuit.config.resolve().parent if circuit else Path(tmp)
             env['MOVEIT_GUARD_WORLD_DIR'] = str(world_dir)
-            p = subprocess.Popen(['ros2', 'launch', str(WORLD)], stdout=log, stderr=log,
-                                 env=env, start_new_session=True)
+            p = start_launch(env, log)
             gazebo = None
             try:
                 gazebo = start_gazebo(p, world_dir / 'trial.sdf', log)
