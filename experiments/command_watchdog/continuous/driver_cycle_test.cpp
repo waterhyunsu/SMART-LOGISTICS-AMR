@@ -35,8 +35,9 @@ struct TestPort {
     std::memcpy(&c.linear, data, 4);
     std::memcpy(&c.angular, data+20, 4);
     for (int i=4; i<20; ++i) CHECK(!data[i]);
-    sent.push_back(c);
+    // Emulate cancellation after selection but before the serial handoff.
     if (revoke_in_flight) revoke_in_flight->revoke();
+    sent.push_back(c);
     advance(send_time);
     now.wall += wall_jump;
     return !lost;
@@ -109,9 +110,12 @@ struct Trial {
 StopReport clean_stop(Trial & t) {
   t.start();
   CHECK(t.report().state == StopState::pending);
+  CHECK(t.driver.can_heartbeat(t.port.now));
   t.driver.revoke();
+  CHECK(!t.driver.can_heartbeat(t.port.now));
   for (int i=0; i<4; ++i) {
     t.drain(1);
+    CHECK(t.driver.can_heartbeat(t.port.now));
     CHECK(t.report().state == StopState::pending);
     CHECK(t.report().zero_ack_at == 5401*ms);
   }
@@ -122,6 +126,27 @@ StopReport clean_stop(Trial & t) {
   CHECK(report.zero_ack_at == 5401*ms && report.last_read_at == 5599*ms);
   CHECK(report.checked_at == 5601*ms);
   return report;
+}
+
+void expired_before_next_poll() {
+  { Trial t; t.start();
+    for (int i=0; i<2; ++i) {
+      auto in=t.input(); in.command.reset(); CHECK(t.step(in));
+    }
+    // Command age 200 ms, last poll 99 ms. Never report a healthy lease.
+    t.port.advance(49*ms);
+    CHECK(!t.driver.can_heartbeat(t.port.now) && t.report().state==StopState::fault);
+    CHECK(!t.step(t.input(.02))); t.locked(); }
+  { Trial t(planned); t.start();
+    const auto stamp=t.port.now.mono-50*ms;
+    for (int i=0; i<2; ++i) {
+      auto in=t.input(.03); in.plan->stamp=stamp+i*ms;
+      CHECK(t.step(in));
+    }
+    // Plan age 180 ms, last poll 81 ms.
+    t.port.advance(31*ms);
+    CHECK(!t.driver.can_heartbeat(t.port.now) && t.report().state==StopState::fault);
+    CHECK(!t.step(t.input(.02))); t.locked(); }
 }
 
 void planned_leg_writes() {
@@ -254,7 +279,13 @@ void stop_tests() {
     t.drain(1); t.port.lost=false; t.drain(5);
     CHECK(!t.report().zero_ack_at && t.report().state == StopState::fault); }
   { Trial t; t.start(); t.port.revoke_in_flight=&t.driver;
-    CHECK(!t.step(t.input(.03))); CHECK(t.port.guard_fault); t.locked();
+    const auto i = t.port.sent.size();
+    CHECK(!t.step(t.input(.03))); CHECK(t.port.guard_fault);
+    // One in-flight write can still cross revoke. The very next attempt
+    // must be zero. It cannot establish a confirmed stop.
+    CHECK(t.port.sent.size()==i+2 && t.port.sent[i].linear==3);
+    CHECK(t.port.sent[i+1].linear==0 && !t.report().zero_ack_at);
+    t.locked();
     CHECK(t.report().state == StopState::fault); }
   { Trial t; t.start(); auto in=t.input(.02); in.scan->raw_near_hits=1;
     CHECK(!t.step(in)); t.drain(5); CHECK(t.report().state == StopState::fault); }
@@ -331,6 +362,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   stop_tests();
+  expired_before_next_poll();
   planned_leg_writes();
   { Trial t; t.start(); t.port.send_time=50*ms;
     CHECK(t.step(t.input(.03))); CHECK(!t.port.guard_fault); }  // 99 ms ACK gap
