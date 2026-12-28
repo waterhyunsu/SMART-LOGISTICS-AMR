@@ -101,3 +101,39 @@ def reobserved(scans, yaw_deg, bearing_deg, *, laser_x_m=-.064):
         if hits:
             distances.append(min(hits))
     return EndpointEvidence(len(distances), median(distances) if distances else None)
+
+
+def revisit_disk(scan, *, laser_xy, target_xy, radius_m, uncertainty_m, shadows):
+    """Offline only. Target and measured laser origin are in one fixed frame.
+
+    Require a direct ray through the uncertainty-eroded disk and check
+    foreground returns over its expanded angular span. A witnessed sample
+    is not a clearance decision for the whole disk or for a moving robot.
+    """
+    from math import asin
+    from .occlusion import Sector, wrap, Reading
+
+    x, y = target_xy
+    lx, ly = laser_xy
+    if not all(map(isfinite, (x, y, lx, ly, radius_m, uncertainty_m))) or not (
+            0 <= uncertainty_m < radius_m):
+        raise ValueError('invalid target or registration error')
+    dx, dy = x-lx, y-ly
+    distance = hypot(dx, dy)
+    outer = radius_m + uncertainty_m
+    if distance-outer < scan.minimum or distance+outer >= scan.maximum or distance <= outer:
+        return Reading('unknown', None)
+    bearing = wrap(degrees(atan2(dy, dx))-scan.yaw)
+    span = Sector(bearing, degrees(asin(outer/distance)))
+    inner = degrees(asin((radius_m-uncertainty_m)/distance))
+    samples = [(abs(wrap(scan.angle(i)-bearing)), r)
+               for i, r in enumerate(scan.ranges)
+               if abs(wrap(scan.angle(i)-bearing)) <= span.half+scan.step/2]
+    nearest = min((r for _, r in samples if 0 < r <= distance+outer), default=None)
+    if nearest is not None:
+        return Reading('obstacle', nearest)
+    if (not scan.covers(span) or any(span.overlaps(s) for s in shadows)
+            or not any(a <= inner for a, _ in samples)
+            or not all(scan.valid(r) for _, r in samples)):
+        return Reading('unknown', None)
+    return Reading('observed', min(r for _, r in samples))

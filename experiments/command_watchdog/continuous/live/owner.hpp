@@ -8,8 +8,8 @@ namespace moveit_guard::continuous {
 // No mode switch, port opening, automatic approval or recovery here.
 template<class SDK, class Owner>
 bool serve_live_leg(int fd, SDK & sdk, const Binding & binding,
-                    const LegPlan & plan, Intake & intake, Owner & owner) {
-  return serve_sdk_leg(fd,"REAL",sdk,binding,plan,
+                    const LegPlan & plan, Intake & intake, Owner & owner, const std::string & mode="REAL") {
+  return serve_sdk_leg(fd,mode,sdk,binding,plan,
     [&](ros_input::NavFrame & receiver, const ros_input::BoardRead & read,
         uint64_t seq, bool stopping) {
       auto meta=owner.collect(read,seq,stopping,receiver);

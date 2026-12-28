@@ -4,5 +4,5 @@
 namespace moveit_guard::continuous {
 using Driver=robotis::turtlebot3::DynamixelSDKWrapper;
 template bool serve_live_leg<Driver,NavOwner>(
-    int,Driver &,const Binding &,const LegPlan &,Intake &,NavOwner &);
+    int,Driver &,const Binding &,const LegPlan &,Intake &,NavOwner &,const std::string &);
 }

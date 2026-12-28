@@ -6,6 +6,13 @@
 
 **현재 결론** — #69 가상 시험과 정지 관측을 갱신했다. 설치된 v5 변경 없음. 강의실 HOME·S1은 공용 PC 지도에 여전히 미지정이고 실측 대조본이 없다. 재조립 후 실제 제동·단절 정지·S1 주행·HOME 복귀 미실시.
 
+## 12월 28일 · #69 단일 프로세스 가상 보드 시험
+
+- [BoardPublishers와 run_reserved](../experiments/command_watchdog/continuous/live/board_pump.hpp)는 한 SDK 읽기의 원본 시각을 유지해 IMU·양륜·전압을 발행한다. 같은 시각의 보정 IMU·오돔·배터리와 스캔을 확인하고 NavOwner·LegWorker를 같은 프로세스에서 실행한다. [bench_node](../experiments/command_watchdog/continuous/live/bench_node.cpp)는 가상 포트만 허용한다. 보정·오돔·라이다·Nav2·현장 승인은 시험 입력이다. 기본 v5, 실차 브링업 및 센서 설정 변경 없음.
+- UTM Jazzy에서 초기 가상 시험 중 첫 입력 실패 1건이 있었다. 시험 발행자 준비 후 콜백 처리 시간을 확보했다. 이후 정상 철회·보정 누락·근접 기둥·시야 미확인 4종을 4회 실행해 16/16 통과했다. 현장 구동 지연 개선의 근거로 사용하지 않는다. 재현은 live CMake에 보호 드라이버 include, SDK include 및 공유 라이브러리 경로를 MOVEIT_DRIVER_INCLUDE, MOVEIT_DXL_INCLUDE, MOVEIT_DXL_LIBRARY로 전달해 bench_node를 빌드한다. 격리 환경에서 ROS_AUTOMATIC_DISCOVERY_RANGE=OFF, MOVEIT_PUMP_TEST에 빌드된 bench_node 경로를 두고 live/test_pump.py를 pytest로 실행한다.
+- [revisit_disk](../experiments/lidar_occlusion/field_compare.py)는 다른 관측 지점의 라이다 원점과 방향으로 동일한 표적을 다시 투영한다. 위치 오차를 제외한 내부에 광선이 없거나 음영이 겹치면 미확인, 가까운 반사가 있으면 차단한다. UTM 라이다 181건 통과. 실제로 다른 시점에서 관측한 자료가 없어 기둥 뒤 시야는 미확인이다.
+- 실제 기체는 읽기만 수행했다. 11.32V, 양륜·잔류 명령 0. 충전 후 C·D와 별도 시점의 실측, 실제 보정·오돔·Nav2 및 현장 승인 공급부 연결, 보드 독립 정지와 제동 검증이 남았다. 실차 배포·75cm 왕복 미실시.
+
 ## 12월 28일 · #69 하트비트와 Nav2 구독 연결
 
 - [NavOwner](../experiments/command_watchdog/continuous/live/nav_owner.hpp)는 /cmd_vel 및 NavigateToPose 상태를 구독해 단일 발행자와 실행 중 목표를 대조한다. UTM Jazzy에서 SDK 실제 타입으로 live_sdk_bridge 객체를 컴파일했다. MOVEIT_DRIVER_INCLUDE와 MOVEIT_DXL_INCLUDE는 각각 별도 준비한 보호 기능 포함 드라이버와 Dynamixel SDK의 include 폴더다. 실행 파일이나 기본 브링업에 연결하지 않았다. C가 단일 소유 드라이버에 같은 읽기의 원본 시각을 보존해 센서를 발행하고 콜백을 처리하는 Pump를 제공해야 한다. A·D와 위치, 시야, 승인 증거를 연결해야 한다. 구독 객체와 구동의 종단 간 검증은 미실시다.

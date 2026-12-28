@@ -84,6 +84,12 @@ public:
     });
   }
   Intake(const Intake &)=delete;
+  bool ready(int64_t stamp) const {
+    const auto b=stamps_.find("/battery_state");
+    return !failed_ && !blocked_ && !audit_only_ && pending_.size()==1 &&
+      pending_.begin()->first==stamp && pending_.begin()->second.complete() &&
+      b!=stamps_.end() && b->second==stamp && scans;
+  }
   bool failed() const {return failed_;}
   bool blocked() const {return blocked_;}
   size_t streams() const {return ids_.size();}
@@ -113,7 +119,7 @@ public:
   // graph binding, active goal, collision coverage and field interlocks.
   Input join(ros_input::NavFrame & target, const ros_input::BoardRead & board,
              Input meta, bool covered, bool stopping) {
-    if (audit_only_ || failed_ || blocked_ || !covered || ids_.size()!=6 || groups ||
+    if (!ready(board.stamp) || !covered || ids_.size()!=6 || groups ||
         pending_.size()!=1 || pending_.begin()->first!=board.stamp ||
         !pending_.begin()->second.complete()) {
       failed_=true;

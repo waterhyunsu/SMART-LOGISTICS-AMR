@@ -17,3 +17,12 @@ if(MOVEIT_DRIVER_INCLUDE AND MOVEIT_DXL_INCLUDE)
   target_include_directories(live_sdk_bridge SYSTEM PRIVATE ${MOVEIT_DRIVER_INCLUDE} ${MOVEIT_DXL_INCLUDE})
   ament_target_dependencies(live_sdk_bridge rclcpp sensor_msgs nav_msgs geometry_msgs action_msgs)
 endif()
+
+if(MOVEIT_DRIVER_INCLUDE AND MOVEIT_DXL_INCLUDE AND MOVEIT_DXL_LIBRARY)
+  add_executable(bench_node bench_node.cpp
+    ${MOVEIT_DRIVER_INCLUDE}/../src/dynamixel_sdk_wrapper.cpp)
+  target_compile_features(bench_node PRIVATE cxx_std_17)
+  target_include_directories(bench_node SYSTEM PRIVATE ${MOVEIT_DRIVER_INCLUDE} ${MOVEIT_DXL_INCLUDE})
+  ament_target_dependencies(bench_node rclcpp sensor_msgs nav_msgs geometry_msgs action_msgs)
+  target_link_libraries(bench_node ${MOVEIT_DXL_LIBRARY})
+endif()
