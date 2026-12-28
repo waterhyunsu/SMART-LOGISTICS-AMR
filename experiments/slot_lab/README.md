@@ -102,3 +102,15 @@ export ROS_DOMAIN_ID=107 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
 export ROS_DOMAIN_ID=107 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 python3 -m pytest -q ros2_ws/src/mission_manager/test/test_{bag_slots,slot_input,slot_topic}.py
 ```
+
+## 미하역 재알림과 두 화면 확인
+
+위의 **가상 입력** 기본 실행기에서 [읽기 전용 인계 화면](http://127.0.0.1:8012/lab/monitor)을 함께 연다. G8에 도착하면 2번 칸에 짐이 있는 상태를 그대로 둔다. 30초 뒤 직원 재알림, 60초 뒤 관제 지원 요청이 표시된다. 2번을 비우면 직원 확인 대기로 바뀌고, 하역 확인 후에만 G7으로 넘어간다.
+
+자동 재현은 주문이 없는 새 기본 가상 실행기를 시작한 뒤 다른 창에서 아래 명령으로 진행한다. 기본 검사보다 60초 이상 더 걸린다.
+
+```bash
+.venv/bin/python experiments/slot_lab/verify_browser.py --alerts
+```
+
+E가 받은 상태와 A의 화면을 대조하고, 새로고침해도 같은 알림 ID가 유지되는지 확인한다. [A의 알림 필드와 재개 조건](../../ros2_ws/src/mission_manager/WEB_SIM.md)을 참고한다.

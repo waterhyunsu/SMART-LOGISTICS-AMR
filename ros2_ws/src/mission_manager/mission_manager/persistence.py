@@ -219,6 +219,10 @@ class PersistentMission:
             raise ValueError('no matching recovered step')
         if type(arrived) is not bool:
             raise ValueError('arrived must be bool')
+        # A contradictory lookup must never erase a durable arrival and
+        # thereby make this handoff eligible for another movement attempt.
+        if self._state.waiting and not arrived:
+            return
         candidate = deepcopy(self._state)
         if step_id is not None:
             candidate.waiting = arrived

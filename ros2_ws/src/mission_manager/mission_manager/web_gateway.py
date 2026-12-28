@@ -45,7 +45,7 @@ class WebMission:
         self.authorized = False
         self._approved_ticket = None
         # Arrival reconciliation clears recovery_required before the operator reauthorizes.
-        self._awaiting_restart_run = manager.state.recovery_required
+        self._recovery_origin = 'restart' if manager.state.recovery_required else None
         self.next_recovery_lookup = 0.0
         if 'HOME' not in waypoints or manager.state.cost_revision not in (None, revision):
             raise ValueError('cost snapshot must contain HOME and match the stored mission')
@@ -106,6 +106,12 @@ class WebMission:
             return self._owner.run(self._authorize)
         return self._authorize()
 
+    def _pause_for_readiness(self):
+        # Service discovery recovering does not restore an operator grant.
+        if self.authorized and self.manager.state.current:
+            self._recovery_origin = 'readiness_lost'
+        self.authorized = False
+
     def _authorize(self):
         state = self.manager.state
         reason = ''
@@ -114,10 +120,10 @@ class WebMission:
         if self.manager.mission_status == 'completed' or not state.steps:
             reason = 'mission is complete or empty'
         elif not self.manager.devices_ready():
-            self.authorized = False
+            self._pause_for_readiness()
             reason = 'hardware or navigation readiness missing'
         elif not self.ready():
-            self.authorized = False
+            self._pause_for_readiness()
             reason = 'C or D service is unavailable'
         elif not state.waiting and not self.manager.payload_ready():
             reason = 'check both bag sensors before dispatch'
@@ -136,8 +142,10 @@ class WebMission:
             # can release only the exact ticket still held locally before send.
             self._approved_ticket = (self.navigation.boundary.prepared_ticket()
                                      if isinstance(self.navigation, NavigationServices) else None)
+            if state.waiting and state.slot_jobs is not None:
+                self.manager.unloading.reset()
             self.authorized = True
-            self._awaiting_restart_run = False
+            self._recovery_origin = None
         return {'outcome': 'rejected' if reason else 'accepted', 'reason': reason}
 
     def _dispatch_ready(self):
@@ -167,6 +175,7 @@ class WebMission:
         if retry is None:
             raise RecoveryPending('stop evidence changed')
         self.authorized = True
+        self._recovery_origin = None
         return {'outcome': 'accepted', 'attempt_id': retry.attempt_id}
 
     def advance(self):
@@ -186,6 +195,7 @@ class WebMission:
         state = self.manager.state
         if state.recovery_required:
             self.authorized = False
+            self._recovery_origin = self._recovery_origin or 'review_required'
             now = monotonic()
             if (state.nav_goal_id and now >= self.next_recovery_lookup
                     and self.navigation.lookup_client.service_is_ready()):
@@ -195,7 +205,14 @@ class WebMission:
         if not self.authorized:
             return
         if self.manager.mission_status == 'completed' or not self._dispatch_ready():
-            self.authorized = False
+            self._pause_for_readiness()
+            return
+        if state.waiting and state.slot_jobs is not None:
+            try:
+                self.manager.unloading_alert(self.manager.slot_status(), record=True)
+            except sqlite3.Error as error:
+                self.manager.get_logger().error(f'Could not record unloading reminder: {error}',
+                                                throttle_duration_sec=5.0)
             return
         if state.waiting or not self.manager.payload_ready():
             return
@@ -242,13 +259,15 @@ class WebMission:
 
     def _handoff_requires_run(self):
         state = self.manager.state
-        return self._awaiting_restart_run and state.waiting and not state.recovery_required
+        return self._recovery_origin is not None and state.waiting and not state.recovery_required
 
     def handoff(self, mission_id, step_id, event_id):
         self.check_mission(mission_id)
         if event_id not in self.manager.state.handoff_results:
             if self._ownership_review():
                 raise RecoveryPending('logistics ownership or readiness requires review')
+            if self.authorized and self.manager.state.waiting and not self.ready():
+                self._pause_for_readiness()
             if self._handoff_requires_run():
                 raise RecoveryPending('operator run approval required for the restored handoff')
         return {'outcome': self.manager.handoff(event_id, mission_id, step_id)}
@@ -260,18 +279,24 @@ class WebMission:
         review = self._ownership_review()
         recovery_reason = None
         if state.recovery_required:
-            recovery_reason = 'restart' if self._awaiting_restart_run else 'review_required'
+            recovery_reason = self._recovery_origin or 'review_required'
         elif review:
             recovery_reason = 'readiness_lost'
         slots = manager.slot_status() if state.slot_jobs is not None else None
         if review and slots is not None:
-            slots = dict(slots, handoff_ready=False, dispatch_ready=False)
+            slots = dict(slots, observed_after_arrival=False, handoff_ready=False, dispatch_ready=False)
+        ready = not review and self.ready()
+        if state.waiting and not ready:
+            self._pause_for_readiness()
+        alert = (manager.unloading_alert(slots) if slots and ready and self.authorized
+                 and not self._handoff_requires_run() else None)
         steps = [{
             'job_id': step.job_id, 'step_id': step.step_id, 'waypoint_id': step.waypoint_id,
             'kind': 'PICKUP' if step.kind == TaskStep.PICKUP else 'DROPOFF',
             'prerequisite_ids': list(step.prerequisite_ids), 'status': manager.step_status(step.step_id),
         } for step in state.steps.values()]
         return {
+            **({'unloading_alert': alert} if alert else {}),
             **({'bag_slots': slots} if slots is not None else {}),
             'bag_resume': self.bag_resume(),
             'source': 'SIM', 'mission_id': state.mission_id,
@@ -280,7 +305,7 @@ class WebMission:
             'active_version': state.active_version, 'recovery_required': review or state.recovery_required,
             'recovery_reason': recovery_reason,
             'run_authorized': self.authorized and manager.mission_status not in ('completed', 'recovery_required'),
-            'ready': not review and self.ready(), 'current_goal': asdict(goal) if goal else None,
+            'ready': ready, 'current_goal': asdict(goal) if goal else None,
             'waiting_confirmation': state.waiting and not state.recovery_required and not review,
             'handoff_requires_run': not review and self._handoff_requires_run(),
             'steps': steps, 'order': state.order,
@@ -290,6 +315,8 @@ class WebMission:
 
 
 def make_app(bridge):
+    from importlib.resources import files
+
     if bridge.commands is None:
         app = web.Application(client_max_size=16 * 1024)
     else:
@@ -300,6 +327,13 @@ def make_app(bridge):
         return web.json_response(bridge.snapshot())
 
     app.router.add_get('/v1/state', snapshot)
+    page = files('mission_manager').joinpath('monitor.html').read_text(encoding='utf-8')
+
+    async def monitor(request):
+        return web.Response(text=page, content_type='text/html',
+                            headers={'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY'})
+
+    app.router.add_get('/monitor', monitor)
 
     def post(path, action, fields):
         async def handle(request):

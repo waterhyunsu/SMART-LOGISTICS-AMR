@@ -218,3 +218,37 @@ python3 experiments/airport_sim/report_runs.py "$single" --policy one-bag-stop
 ```
 
 A와 C 모두 가방 1개로 제한한다. 두 칸을 모두 관측하고 1번 칸만 사용한다. 최초 준비 상태 미확인 시 선점이 거절되는지 먼저 검사한다. 이후 실험 코드가 장치와 주행 준비 신호를 모의로 공급하고 위와 같은 취소·복구 절차를 확인한다. 실제 C·D 준비 상태를 판정하거나 실차 구동을 허용하는 설정은 아니다.
+
+## 9. 하역 지연 알림과 이동 중·도착 후 서버 재시작
+
+§1의 로컬 전용 ROS 도메인과 고유 Gazebo 파티션을 사용한다. ROS 패키지와
+`aiohttp`를 함께 불러올 수 있는 Python 환경이 필요하다.
+
+```bash
+evidence="$(mktemp -d)"
+unzip -p experiments/airport_sim/results/measurement_inputs.zip cost_snapshot.json > "$evidence/cost_snapshot.json"
+python3 experiments/airport_sim/run_case.py unload-recovery "$evidence"
+```
+
+[검증기](verify_unloading.py)가 공항 SIM에서 가상 적재함 두 칸을 발행하고
+A의 로컬 HTTP 서버로 S4 수거와 G8 전달을 요청한다. S4에서 0.5m 넘게 떨어지고
+G8 목표가 실행 중일 때 A만 재시작해 새 실행 요청이 409로 거절되는지 본다.
+기존 Nav2 목표는 계속 움직일 수 있다. A 재시작은 제동이 아니다.
+기존 목표 UUID가 성공하고 도착 조회로 인계를 복원한 뒤 다시 승인한다.
+G8에서 1번 칸에 짐을
+남겨 서버의 단조 시계 기준 30초·60초 알림을 관찰한다. A만 종료 후 같은
+임시 DB로 재시작한다. 기존 목표의 도착을 다시 확인하고 재승인 전 인계가
+409로 거절되는지, 재승인 후 30초 알림 ID가 유지되는지 확인한다. 짐을
+꺼내고 같은 인계 ID를 두 번 보내도 전체 수락 기록은 수거·전달 각각 1건이어야 한다.
+
+정상 종료 후 D 로그의 S4·G8·HOME 송신과 성공이 서로 다른 목표 UUID로
+각각 한 번이어야 통과한다. `unload-recovery.json`에 Gazebo 도착 위치 오차와
+G8 재승인 후 최초 알림을 읽기까지의 실제 경과 초를 남긴다. 임시 DB는
+시험 종료 시 삭제한다. 실제 하드웨어, E 화면과 알림음은 이 시험 범위 밖이다.
+
+같은 조건에서 A가 예고 없이 종료될 때를 확인하려면 새 증거 폴더에 같은
+비용표를 준비하고 위 명령의 `unload-recovery`를 `unload-crash`로 바꾼다.
+시험기가 직접 띄운 임시 A 프로세스만 두 시점에 강제 종료하고 매번
+종료 원인이 SIGKILL인지 검사한다. 마지막 A는 정상 종료한다.
+`unload-crash.json`의 `restart_mode`가 `crash`일 때만 이 시험의 근거로 인정한다.
+전원 손실이나 D·Nav2 동시 중단은 재현하지 않는다.

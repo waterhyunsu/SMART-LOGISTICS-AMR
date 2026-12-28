@@ -154,3 +154,121 @@ def test_early_success_waits_for_dispatch_receipt(trip, state):
     trip.nav._poll()
     assert trip.node.state.waiting == (state == DispatchGoal.Response.STATE_SENT)
     assert trip.node.state.recovery_required == (state == DispatchGoal.Response.STATE_ABORTED)
+
+
+def test_lost_result_requires_fresh_lookup_and_reapproval(trip, monkeypatch):
+    """D saw success but ReportGoalEvent never made it to A."""
+    from mission_manager.persistence import RecoveryPending
+    from mission_manager.web_gateway import WebMission
+
+    node, nav = trip.node, trip.nav
+    web = WebMission(node, nav, 'r', {'HOME', 'A', 'B'})
+    monkeypatch.setattr(node.optimizer, 'service_is_ready', lambda: True)
+    mid = node.state.mission_id
+    web.authorized = True
+    trip.start()
+    nav._poll()
+    trip.answer(LookupGoal.Response.OBS_ARRIVED)
+    nav._poll()
+    assert not node.state.waiting and not node.state.recovery_required
+
+    # Repeated lookup success must not extend the event deadline.
+    trip.clock.now += 2.
+    nav._poll()
+    trip.answer(LookupGoal.Response.OBS_ARRIVED)
+    nav._poll()
+    trip.clock.now += nav.timeout - 2.
+    assert not trip.report().handled  # a late event cannot outrun the timer
+    assert node.state.recovery_required and not node.state.waiting
+    web.advance()
+    assert not web.authorized
+    assert web.snapshot()['recovery_reason'] == 'review_required'
+    trip.answer(LookupGoal.Response.OBS_ARRIVED)
+    nav._poll()
+    assert web.snapshot()['handoff_requires_run']
+    assert node.current_goal() == trip.goal and not node.state.recovery_required
+    node.observe_slots(False, False)
+    with pytest.raises(RecoveryPending):
+        web.handoff(mid, trip.goal.step_id, 'drop')
+    assert 'drop' not in node.state.handoff_results
+    assert web.run(mid)['outcome'] == 'accepted'
+    assert not web.snapshot()['handoff_requires_run']
+    assert web.handoff(mid, trip.goal.step_id, 'drop')['outcome'] == 'accepted'
+    assert web.handoff(mid, trip.goal.step_id, 'drop')['outcome'] == 'accepted'
+    assert node.state.completed == {'a-p', 'a-d'}
+
+
+def test_success_event_within_grace_period_is_normal_arrival(trip):
+    trip.start()
+    trip.nav._poll()
+    trip.answer(LookupGoal.Response.OBS_ARRIVED)
+    trip.nav._poll()
+    trip.clock.now += trip.nav.timeout - .01
+    assert trip.report().handled
+    assert trip.node.state.waiting and not trip.node.state.recovery_required
+
+
+def test_active_lookup_cannot_retract_success(trip):
+    trip.start()
+    trip.nav._poll()
+    trip.answer(LookupGoal.Response.OBS_ARRIVED)
+    trip.nav._poll()
+    trip.clock.now += 1.1
+    trip.nav._poll()
+    trip.answer(LookupGoal.Response.OBS_NOT_ARRIVED)
+    trip.nav._poll()
+    assert trip.node.state.recovery_required and not trip.node.state.waiting
+
+
+def test_expired_absence_proof_cannot_authorize_retry(trip):
+    trip.start()
+    trip.report(ReportGoalEvent.Request.EVENT_UNCERTAIN)
+    lookup = trip.nav.lookup()
+    trip.answer(LookupGoal.Response.OBS_NO_ACTIVE_GOAL)
+    trip.nav._poll()
+    trip.clock.now += 2.
+    assert trip.nav.approve_retry(lookup, explicitly_approved=True) is None
+    assert trip.node.current_goal() == trip.goal and trip.node.state.recovery_required
+    new_lookup = trip.nav.lookup()
+    trip.answer(LookupGoal.Response.OBS_NO_ACTIVE_GOAL)
+    trip.nav._poll()
+    retry = trip.nav.approve_retry(new_lookup, explicitly_approved=True)
+    assert retry.attempt_id != trip.goal.attempt_id and retry.step_id == trip.goal.step_id
+
+
+@pytest.mark.parametrize('first_check', ['advance', 'handoff', 'run', 'snapshot'])
+def test_service_loss_at_handoff_revokes_run_even_between_ticks(trip, monkeypatch, first_check):
+    from mission_manager.persistence import RecoveryPending
+    from mission_manager.web_gateway import WebMission
+
+    node, nav = trip.node, trip.nav
+    web = WebMission(node, nav, 'r', {'HOME', 'A'})
+    monkeypatch.setattr(node.optimizer, 'service_is_ready', lambda: True)
+    mid = node.state.mission_id
+    web.authorized = True
+    trip.start()
+    assert trip.report().handled
+    node.observe_slots(False, False)
+    assert node.slot_status()['handoff_ready']
+    with monkeypatch.context() as fault:
+        fault.setattr(nav.lookup_client, 'service_is_ready', lambda: False)
+        if first_check == 'advance':
+            web.advance()
+        elif first_check == 'run':
+            assert web.run(mid)['outcome'] == 'rejected'
+        elif first_check == 'snapshot':
+            assert not web.snapshot()['ready']
+        if first_check != 'handoff':
+            assert not web.authorized
+        # A committed pickup receipt can still be queried while D is unavailable.
+        assert web.handoff(mid, 'a-p', 'load')['outcome'] == 'accepted'
+        with pytest.raises(RecoveryPending):
+            web.handoff(mid, trip.goal.step_id, 'drop')
+        assert 'drop' not in node.state.handoff_results
+        assert not web.authorized
+
+    assert web.snapshot()['handoff_requires_run']
+    with pytest.raises(RecoveryPending):
+        web.handoff(mid, trip.goal.step_id, 'drop')
+    assert web.run(mid)['outcome'] == 'accepted'
+    assert web.handoff(mid, trip.goal.step_id, 'drop')['outcome'] == 'accepted'

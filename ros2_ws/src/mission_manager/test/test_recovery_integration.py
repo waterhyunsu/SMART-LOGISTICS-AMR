@@ -201,3 +201,19 @@ def test_restart_checks_current_pickup_against_lower_limit_without_sensors(tmp_p
     with manager(path) as node:
         assert node.current_goal() == claim and node.state.recovery_required
         assert node.state.onboard_jobs() == {'one'}
+
+
+def test_conflicting_lookup_cannot_erase_persisted_handoff_wait(database):
+    with manager(database) as node:
+        assert FakeNavigation(node).observe(NavigationObservation.ARRIVED)
+        goal = node.current_goal()
+    with manager(database) as node:
+        FakeNavigation(node).observe(NavigationObservation.NOT_ARRIVED)
+        assert node.state.recovery_required and node.state.waiting
+    with manager(database) as node:
+        check = node.begin_recovery_check()
+        assert node.handle_recovery_observation(check, NavigationObservation.NO_ACTIVE_GOAL)
+        assert node.approve_goal_retry(check) is None
+        assert node.current_goal() == goal and node.state.recovery_required
+        assert FakeNavigation(node).observe(NavigationObservation.ARRIVED)
+        assert FakeWeb(node).send('verified') == 'accepted'

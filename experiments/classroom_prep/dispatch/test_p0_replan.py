@@ -4,6 +4,7 @@ from concurrent.futures import Future
 from itertools import permutations
 import json
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -43,6 +44,8 @@ def test_web_replan_two_slots_and_separate_home(isolated_mock, tmp_path, monkeyp
     node = MissionManager(context=context, namespace=f'/p0_{uuid4().hex}', parameter_overrides=[
         Parameter('database_path', value=str(tmp_path / 'mission.db')),
         Parameter('monitor_bag_slots', value=True), Parameter('max_payload_bags', value=2)])
+    now = monotonic()
+    monkeypatch.setattr('mission_manager.node.monotonic', lambda: now)
     sent = []
     boundary = NavigationDispatchBoundary(node)
     available = SimpleNamespace(service_is_ready=lambda: True)
@@ -65,6 +68,7 @@ def test_web_replan_two_slots_and_separate_home(isolated_mock, tmp_path, monkeyp
         node._poll_optimizer()
 
     async def trial(client):
+        nonlocal now
         mid = (await client.snapshot())['mission_id']
         node.observe_slots(False, False)
         await client.register_jobs(job_steps('A', 'S1', 'G1'), None, None, mid)
@@ -95,7 +99,29 @@ def test_web_replan_two_slots_and_separate_home(isolated_mock, tmp_path, monkeyp
             assert len(sent) == index + 1 and sent[-1].goal.step_id == step
             assert boundary.observe(sent[-1], NavigationObservation.ARRIVED)
             assert await client.handoff('early-' + step, mid, step) == 'rejected'
+            if step == 'A-DROPOFF':
+                # Keep both bags aboard. E polls twice at each boundary, while
+                # the injected A clock advances and no further goal may leave.
+                ids = {}
+                for tick in range(123):
+                    now += 0.5
+                    node.observe_slots(True, True)
+                    web.advance()
+                    if tick not in (0, 59, 60, 61, 119, 120, 122):
+                        continue
+                    left, right = await asyncio.gather(client.snapshot(), client.snapshot())
+                    assert left == right and len(sent) == 3
+                    if tick < 60:
+                        assert 'unloading_alert' not in left
+                        continue
+                    alert = left['unloading_alert']
+                    level = 'staff' if tick < 120 else 'control'
+                    assert alert['level'] == level and alert['target_slot'] == 1
+                    assert alert['step_id'] == step
+                    assert ids.setdefault(level, alert['alert_id']) == alert['alert_id']
+                assert len(set(ids.values())) == 2
             node.observe_slots(*beams)
+            assert 'unloading_alert' not in await client.snapshot()
             web.advance()
             state = await client.snapshot()
             assert state['waiting_confirmation'] and state['bag_slots']['handoff_ready']
