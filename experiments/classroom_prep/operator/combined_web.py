@@ -11,6 +11,13 @@ import sys
 from tempfile import TemporaryDirectory
 
 
+def pin_mock_navigation(url):
+    """Keep E's navigation proxy on the verified logistics owner and its fixture map."""
+    os.environ.update(NAV_MODE='AUTO', NAV_A_URL=url)
+    for key in ('NAV_MAP_FILE', 'NAV_MAP_REVISION', 'NAV_STOPS_FILE'):
+        os.environ.pop(key, None)
+
+
 def display_files(context, directory, fallback):
     """Render only the bundled SIM geometry after independently checking its revision."""
     if context['map_revision'] == 'classroom-example-01':
@@ -71,6 +78,7 @@ def main():
     except OSError as error:
         parser.error(f'use a new, separate E database ({error})')
 
+    pin_mock_navigation(url)
     client = HttpMissionClient(url, transport=httpx.AsyncHTTPTransport(trust_env=False))
     with TemporaryDirectory() as folder:
         orders, meta = display_files(context, Path(folder), BASE_DIR / 'config/waypoints.json')
