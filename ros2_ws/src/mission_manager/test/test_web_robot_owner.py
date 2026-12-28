@@ -129,11 +129,18 @@ def test_lost_readiness_blocks_new_handoff_but_allows_receipt_lookup(tmp_path, e
         trusted = commands._sample
         commands._sample = Conditions
         with pytest.raises(RecoveryPending):
+            web.register(mid, 'unconfirmed', 'S4', 'HOME')
+        with pytest.raises(RecoveryPending):
             web.handoff(mid, dropoff.step_id, 'blocked')
         commands._sample = trusted
+        assert web.register(mid, 'bag', 'S4', 'HOME')['outcome'] == 'accepted'
+        with pytest.raises(RecoveryPending):
+            web.register(mid, 'unconfirmed', 'S4', 'HOME')
+        assert 'unconfirmed-PICKUP' not in manager.state.steps
         assert web.handoff(mid, pickup.step_id, 'pickup')['outcome'] == 'accepted'
         state = web.snapshot()
         assert not state['ready'] and not state['run_authorized']
         assert not state['waiting_confirmation'] and state['recovery_required']
+        assert state['recovery_reason'] == 'readiness_lost'
         assert 'blocked' not in manager.state.handoff_results
         assert commands.logistics_claim()

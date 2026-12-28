@@ -67,7 +67,8 @@ class NoLoadBridge:
         # sample, so a later manual reconciliation can take a fresh sample.
         if not self._queued and self._expired():
             self._exchange.closed = True
-            return replace(obs, navigation=False, cancel_available=False)
+            return replace(obs, navigation=False, cancel_available=False,
+                           result_timeout=self._result_deadline is not None)
         available = (obs.cancel_available is True and not self._queued
                      and self._exchange is not None
                      and self._exchange.can_cancel())
@@ -135,9 +136,13 @@ class NoLoadBridge:
                     else self._transport_deadline)
         return monotonic() >= deadline
 
+    def _hold_timeout(self):
+        cause = 'result_timeout' if self._result_deadline is not None else 'review_required'
+        self._exchange.hold(cause=cause)
+
     def _report(self, msg, reply):
         if self._expired():
-            self._exchange.hold()
+            self._hold_timeout()
         reply.handled = self._exchange is not None and self._exchange.report(msg)
         if reply.handled:
             self._start_result_timer()
@@ -160,7 +165,10 @@ class NoLoadBridge:
         exchange = self._exchange
         if exchange is None or exchange.closed:
             return
-        if self._expired() or (exchange.canceling and not self._same_source()):
+        if self._expired():
+            self._hold_timeout()
+            return
+        if exchange.canceling and not self._same_source():
             exchange.hold()
             return
         if not exchange.received and self._receipt.done():

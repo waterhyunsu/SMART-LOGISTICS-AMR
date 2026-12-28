@@ -3,10 +3,10 @@ import sqlite3
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from mission_manager.navigation_commands import NavigationError
-from mission_manager.navigation_http import make_app
+from mission_manager.navigation_http import _command, make_app
 
 
 CONTEXT_PATH = '/v1/navigation/context'
@@ -124,7 +124,26 @@ class TestNavigationHttp(IsolatedAsyncioTestCase):
 
     async def test_reject_ambiguous_content_type(self):
         headers = [('Content-Type', 'application/json'), ('Content-Type', 'text/plain')]
-        await self.invalid('POST', COMMANDS, json=COMMAND, headers=headers)
+        # Exercise the application check even if this aiohttp parser rejects
+        # duplicate singleton headers before dispatching to the application.
+        request = make_mocked_request('POST', COMMANDS, headers=headers)
+        with self.assertRaises(NavigationError) as rejected:
+            await _command(request)
+        self.assertEqual((rejected.exception.status, rejected.exception.reason),
+                         (422, 'invalid_request'))
+
+        with patch('mission_manager.navigation_http._command', wraps=_command) as parse:
+            async with self.client.post(COMMANDS, json=COMMAND, headers=headers) as response:
+                if response.status == 400:
+                    parse.assert_not_called()
+                    self.assertIn('content-type', (await response.text()).lower())
+                else:
+                    parse.assert_awaited_once()
+                    self.assertEqual(response.status, 422)
+                    self.assertEqual(response.headers['Cache-Control'], 'no-store')
+                    self.assertEqual(await response.json(),
+                                     {'error': 'invalid_input', 'reason': 'invalid_request'})
+        self.assertEqual(self.service.calls, [])
 
     async def test_command_id_matches_the_entire_ascii_value_in_body_and_path(self):
         for invalid_id in ['', 1, 'a\n', '한', 'a.b', 'a' * 65]:

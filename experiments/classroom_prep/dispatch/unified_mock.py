@@ -21,8 +21,15 @@ COUNTS = web.AppKey('mock_counts', dict)
 SCENARIOS = ('arrive', 'hold', 'lost-result')
 
 
+def order_points(points, stops):
+    """Keep the original E order IDs in the two-stop compatibility fixture."""
+    ids = ({'HOME': 'HOME', 'PICKUP_1': 'S1', 'DROP_1': 'G1'}
+           if len(stops) == 2 else {key: key for key in stops})
+    return {k: dict(points[v], id=k) for k, v in ids.items()}
+
+
 @contextmanager
-def unified_app(database, *, scenario='arrive', delay=3., result_timeout=30.):
+def unified_app(database, *, scenario='arrive', delay=3., result_timeout=30., classroom=False):
     """Own the isolated ROS context for exactly one aiohttp application lifetime."""
     require_isolation()
     if scenario not in SCENARIOS or not math.isfinite(delay) or delay <= 0:
@@ -85,8 +92,8 @@ def unified_app(database, *, scenario='arrive', delay=3., result_timeout=30.):
 
         owner = MotionOwner()
         d = add(FixtureD(dispatcher_type=partial(CheckedDispatcher, controller_idle=owner.idle)))
-        expected = {key: tuple(points[key][k] for k in ('x', 'y', 'yaw'))
-                    for key in ('HOME', 'S1')}
+        stops = ('S1', 'S2', 'G1', 'G2', 'HOME') if classroom else ('S1', 'HOME')
+        expected = {key: tuple(points[key][k] for k in ('x', 'y', 'yaw')) for key in stops}
         loaded_revision = map_revision(inspect_files(SIM / 'maps/board_detour.yaml', path)[0]['sha256'])
 
         def aligned():
@@ -105,6 +112,7 @@ def unified_app(database, *, scenario='arrive', delay=3., result_timeout=30.):
             ready = (healthy and aligned() and d.report_cli.service_is_ready()
                      and d.disp.nav2_ready()[0])
             return Conditions(stamp=motion.observed, pose=motion.pose, map_revision=revision,
+                              waypoints=stops,
                               hardware=True, approved=healthy, navigation=ready,
                               stopped=motion.stopped)
 
@@ -112,7 +120,8 @@ def unified_app(database, *, scenario='arrive', delay=3., result_timeout=30.):
             node, database, sample, revision, result_timeout=result_timeout)))
         stack.callback(executor.shutdown, timeout_sec=1.)
         app = make_app(bridge.commands)
-        logistics_routes()(app, bridge.commands)
+        orders = order_points(points, stops)
+        logistics_routes(points=orders)(app, bridge.commands, motion, expected)
         app[COUNTS] = counts
 
         async def spin():
@@ -132,6 +141,12 @@ def unified_app(database, *, scenario='arrive', delay=3., result_timeout=30.):
         async def serve(app):
             task = asyncio.create_task(spin())
             try:
+                # HTTP readiness must not race initial local ROS discovery.
+                # Reopened ledgers can be blocked indefinitely; wait only for
+                # the transport, never for authorization or a free slot.
+                async with asyncio.timeout(8):
+                    while not (bridge.services_ready() and sample().ready(monotonic())):
+                        await asyncio.sleep(.02)
                 yield
             finally:
                 task.cancel()
@@ -146,8 +161,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--database', required=True, help='dedicated A MOCK ledger')
     parser.add_argument('--scenario', choices=SCENARIOS, default='arrive')
+    parser.add_argument('--classroom', action='store_true', help='five synthetic classroom stops')
     args = parser.parse_args()
-    with unified_app(args.database, scenario=args.scenario) as app:
+    with unified_app(args.database, scenario=args.scenario, classroom=args.classroom) as app:
         web.run_app(app, host='127.0.0.1', port=18766)
 
 

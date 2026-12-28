@@ -23,6 +23,7 @@ from mission_manager.robot_owner import LogisticsOwner
 
 
 WAYPOINTS = Path(__file__).resolve().parents[3] / 'web_control/config/waypoints.json'
+LOGISTICS = web.AppKey('logistics', MockMissionManager)
 
 
 def _fields(pairs):
@@ -37,16 +38,44 @@ def create_app(database, scenario='arrive', *, interval=1.0, speed_scale=4.0):
                           configure=logistics_routes(speed_scale))
 
 
-def logistics_routes(speed_scale=4.0):
+def logistics_routes(speed_scale=4.0, *, points=None):
     """Install logistics endpoints on the selected A ledger, never a second owner."""
-    waypoints = {w['id']: w for w in json.loads(WAYPOINTS.read_text(encoding='utf-8'))['waypoints']}
+    waypoints = points or {w['id']: w for w in json.loads(
+        WAYPOINTS.read_text(encoding='utf-8'))['waypoints']}
     # Only the guarded loop below may tick. Never start the independent E runner.
     mock = MockMissionManager(waypoints, speed_scale=speed_scale, auto_run=False, bag_sensors=True)
 
-    def configure(app, commands):
+    def configure(app, commands, motion, targets):
+        app[LOGISTICS] = mock
         owner = LogisticsOwner(commands, mock.mission_id)
+        if points is None:
+            # The ROS-free fixture gets its HOME from the logistics display file.
+            home = waypoints['HOME']
+            targets['HOME'] = motion.pose = (home['x'], home['y'], home.get('yaw', 0.))
 
-        def hold():
+        def allowed(target):
+            # Only the in-process sensor snapshot is trusted. An exact synthetic
+            # stop comparison here is not an AMCL tolerance for field use.
+            if (not mock.bag_sensors or mock.slot_alarm or any(mock.slot_jobs)
+                    or len(mock.occupied) != 2
+                    or not all(v is False for v in mock.occupied)):
+                return False
+            return target is None or (
+                target in targets and motion.pose[:2] != targets[target][:2])
+
+        commands.bind_no_load(allowed)
+
+        def position(pose):
+            xy = pose['x_m'], pose['y_m']
+            at = next((key for key, p in targets.items() if p[:2] == xy), None)
+            return dict(x=xy[0], y=xy[1], at=at, moving_to=None)
+
+        recovery_reason = None
+
+        def hold(reason='review_required'):
+            nonlocal recovery_reason
+            # A later failed tick must not overwrite the first observed cause.
+            recovery_reason = recovery_reason or reason
             mock.run_authorized = False
             mock.recovery_required = True
             mock.ready = False
@@ -55,11 +84,11 @@ def logistics_routes(speed_scale=4.0):
         # interrupted run's approval or knowledge of its last physical pose.
         interrupted = commands.logistics_claim() is not None
         if interrupted:
-            hold()
+            hold('restart')
 
         def check_run():
             if mock.run_authorized and not owner.can_advance():
-                hold()
+                hold('readiness_lost')
             return mock.run_authorized
 
         def finish():
@@ -80,6 +109,9 @@ def logistics_routes(speed_scale=4.0):
                     if not check_run():
                         continue
                     mock.tick()
+                    # Only the current owner writes. Never refresh the separate
+                    # timestamp of synthetic odometry from a logistics tick.
+                    motion.pose = (mock.robot['x'], mock.robot['y'], 0.)
                     finish()
                 except Exception:
                     # Do not let a failed tick drop ownership or retry a dispatch.
@@ -100,13 +132,23 @@ def logistics_routes(speed_scale=4.0):
         async def state(request):
             check_run()
             data = await mock.snapshot()
-            if interrupted:
+            data['recovery_reason'] = recovery_reason
+            context = commands.context()
+            pose = context['current_pose']
+            if interrupted or pose is None:
                 data.pop('robot', None)
+            elif not mock.run_authorized and not mock.recovery_required:
+                data['robot'] = position(pose)
+                if context['active_command_id']:
+                    data['robot']['at'] = None
             if mock.recovery_required:
                 data['waiting_confirmation'] = False
+                data['bag_slots']['handoff_ready'] = False
                 data['bag_slots']['dispatch_ready'] = False
             elif not mock.run_authorized:
-                data['ready'] = data['ready'] and commands.context()['ready']
+                data['ready'] = data['ready'] and context['ready']
+                # A navigation review blocks motion without changing the logistics mission.
+                data['recovery_reason'] = context.get('recovery_reason')
             return web.json_response(data, headers={'Cache-Control': 'no-store'})
 
         def register(job_id, pickup, dropoff):
@@ -117,6 +159,11 @@ def logistics_routes(speed_scale=4.0):
                 if any(mock.steps.get(s['step_id']) != s for s in steps):
                     raise NavigationError(409, 'job_id_conflict')
             else:
+                # An order queued by E during an outage is still new to this
+                # mission. Only identical, already registered jobs can replay.
+                check_run()
+                if mock.recovery_required:
+                    raise MissionRecoveryPending('logistics recovery required')
                 mock._register_jobs(steps, 'HOME', 'mock-table')
             return dict(outcome='accepted', mission_id=mock.mission_id, job_id=job_id)
 
@@ -124,7 +171,14 @@ def logistics_routes(speed_scale=4.0):
             check_run()
             if mock.recovery_required:
                 return {'outcome': 'rejected', 'reason': 'owner_busy'}
-            result = owner.run(lambda: mock._request_mission_run(mock.mission_id))
+            def start():
+                x, y = motion.pose[:2]
+                mock.robot = dict(x=x, y=y)
+                mock.at_wp = next((k for k, p in waypoints.items()
+                                   if (p['x'], p['y']) == (x, y)), None)
+                return mock._request_mission_run(mock.mission_id)
+
+            result = owner.run(start)
             if not mock.run_authorized and owner.held():
                 hold()
             return result
