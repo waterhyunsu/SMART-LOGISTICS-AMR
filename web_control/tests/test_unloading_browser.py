@@ -55,8 +55,21 @@ def test_unloading_alerts_follow_only_current_server_event(db_path, mock_a, path
             send(None)
             pw.expect(alert).to_be_hidden()
             pw.expect(button).to_be_disabled()
+            # Count actual Web Audio starts, without relying on a physical speaker.
+            page.evaluate("""() => {
+                window.pulses = 0;
+                const start = OscillatorNode.prototype.start;
+                OscillatorNode.prototype.start = function(...args) {
+                    window.pulses++;
+                    return start.apply(this, args);
+                };
+            }""")
+            page.locator("#unload-toggle").click()
+            pw.expect(page.locator("#unload-toggle")).to_have_attribute("aria-label", "알림음 끄기")
+            assert page.evaluate("window.pulses") == 2  # user-initiated preview
             for event in (staff, dict(staff, elapsed_sec=59), control, control):
                 send(event)
+                assert page.evaluate("window.pulses") == (4 if event["level"] == "staff" else 7)
                 pw.expect(alert).to_have_count(1)
                 pw.expect(alert).to_be_visible()
                 pw.expect(alert).to_have_attribute("data-level", event["level"])
@@ -73,8 +86,24 @@ def test_unloading_alerts_follow_only_current_server_event(db_path, mock_a, path
                         return el.firstChild === window.controlMessage;
                     }""")
 
+            popup = page.locator("#unload-popup")
+            pw.expect(popup).to_be_visible()
+            pw.expect(popup).to_have_attribute("data-level", "control")
+            pw.expect(popup).to_contain_text(f"{slot}번 칸")
+            popup.locator(".unload-sound").click()
+            pw.expect(popup.locator(".unload-sound")).to_have_text("알림음 켜기")
+            popup.locator(".unload-close").click()
+            send(control)
+            pw.expect(popup).to_be_hidden()
+            pw.expect(alert).to_be_visible()
+            pw.expect(button).to_be_disabled()
+            send(dict(control, alert_id="another"))
+            assert page.evaluate("window.pulses") == 7
+            pw.expect(popup).to_be_visible()
+
             for key in target:
                 send(dict(control, **{key: "old"}))
+                pw.expect(popup).to_be_hidden()
                 pw.expect(alert).to_be_hidden()
             for invalid in ({"target_slot": 3 - slot}, {"alert_id": ""}, {"level": "other"},
                             {"elapsed_sec": -1}):

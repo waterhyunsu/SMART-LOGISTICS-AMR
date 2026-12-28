@@ -255,6 +255,7 @@ function currentUnloadingAlert(j) {
 function renderUnloadingAlert(j, staffScreen) {
   const el = document.getElementById('unloading-alert');
   const alert = currentUnloadingAlert(j);
+  unloadingPopup(alert, staffScreen);
   if (!alert) {
     if (!el.hidden) {
       el.hidden = true;
