@@ -645,6 +645,7 @@ def main():
             env['MOVEIT_GUARD_WORLD_DIR'] = str(world_dir)
             p = start_launch(env, log)
             gazebo = None
+            failure = None
             try:
                 gazebo = start_gazebo(p, world_dir / 'trial.sdf', log)
                 server = circuit.serve() if circuit else None
@@ -660,9 +661,20 @@ def main():
                         threading.Event().wait(2.)
                         server.shutdown()
                         server.server_close()
+            except BaseException as exc:
+                failure = exc
+                raise
             finally:
-                finish_launch(p, gazebo)
-        check_launch(args.log.read_text(errors='replace'), p.returncode, args.round_trip)
+                # A motion failure and a bridge crash can occur in the same
+                # run. Keep the motion evidence and check the launch log too.
+                try:
+                    finish_launch(p, gazebo)
+                    log.flush()
+                    check_launch(args.log.read_text(errors='replace'), p.returncode, args.round_trip)
+                except Exception as shutdown:
+                    if failure is None:
+                        raise
+                    failure.add_note(f'additional launch/teardown failure: {shutdown}')
         print(json.dumps(evidence, allow_nan=False))
 
 

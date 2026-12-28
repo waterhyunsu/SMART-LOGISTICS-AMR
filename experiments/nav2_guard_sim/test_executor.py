@@ -73,3 +73,27 @@ def test_executor_construction_failure_still_closes_node_and_ros(run):
         trial.main()
     run.launch.assert_not_called()
     assert run.mock_calls[-2:] == [call.node.destroy_node(), call.try_shutdown()]
+
+
+@pytest.mark.parametrize('mode', ['log', 'exit', 'teardown'])
+def test_verification_error_preserves_concurrent_shutdown_failure(run, mode):
+    run.verify.side_effect = RuntimeError('command expired')
+    if mode == 'log':
+        def crash(_env, log):
+            log.write('[ERROR] bridge died')
+            return run.launch.return_value
+        run.launch.side_effect = crash
+    elif mode == 'exit':
+        run.launch.return_value.returncode = 1
+    else:
+        run.finish.side_effect = RuntimeError('ROS launch required SIGTERM')
+    with pytest.raises(RuntimeError, match='command expired') as error:
+        trial.main()
+    assert 'additional launch/teardown failure' in error.value.__notes__[0]
+    run.finish.assert_called_once()
+
+
+def test_clean_navigation_fails_if_launch_died(run):
+    run.launch.return_value.returncode = 1
+    with pytest.raises(RuntimeError, match='simulation launch or node error'):
+        trial.main()
