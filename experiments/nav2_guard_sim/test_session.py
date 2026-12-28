@@ -1,5 +1,6 @@
 import json
 from math import inf, nan
+from types import SimpleNamespace
 
 import pytest
 
@@ -326,3 +327,43 @@ def test_dashboard_stop_blocks_pending_write():
         with trial.admission(circuit, prepared(), lambda: 1., lambda: sent.append(ZERO)):
             pytest.fail('stop was already accepted')
     assert sent == [ZERO]
+
+
+@pytest.mark.parametrize('entry,after,deadline', [
+    ((1.03, 1.08), (1.08, 1.08), 1.15),  # /clock frozen during graph reads
+    ((1.03, 1.03), (1.08, 1.13), 1.15),  # simulated age grew more than wall delay
+])
+def test_graph_lookup_never_extends_incoming_lease_or_charges_delay_twice(entry, after, deadline):
+    s = prepared()
+    pair = (.1, .2)
+    assert s.command(*after, 1., pair, entered=entry) == pair
+    assert s.last_command == pytest.approx((deadline, 1.))
+    assert not s.check(deadline + .001, after[1])
+    assert s.reason == 'command' and s.timing['expired_wall']
+
+
+def test_first_command_expiring_during_graph_lookup_never_authorizes_output():
+    s = prepared()
+    assert s.command(1.14, 1.08, 1., (.1, .2), entered=(1., 1.08)) == ZERO
+    assert s.reason == 'command' and s.last_command is None
+    assert s.command(1.15, 1.09, 1.09, (.1, .2)) == ZERO
+
+
+@pytest.mark.parametrize('info', [
+    {'source_timestamp': 900000000, 'received_timestamp': 901000000},
+    SimpleNamespace(source_timestamp=900000000, received_timestamp=901000000),
+])
+def test_plain_trial_also_records_dds_delays_without_changing_command_deadlines(info):
+    s = prepared()
+    assert s.command(1., 1., 1., (.1, .2)) != ZERO
+    before = s.last_command
+    s.observe_command(1.1, 906000000, 1.08, 1.06, info)
+    assert s.timing['max_source_to_receive_ms'] == 1.
+    assert s.timing['max_receive_to_callback_ms'] == 5.
+    assert s.last_command == before
+
+
+def test_missing_dds_timestamps_leave_deadlines_unchanged():
+    s = prepared()
+    s.observe_command(1.1, 906000000, 1.08, 1.06, {'received_timestamp': None})
+    assert not s.timing and s.last_command is None and not s.reason

@@ -73,6 +73,7 @@ NavigateToPose → controller_server (RPP)
 
 검증 결과 JSON의 `timing`을 확인한다. 검증 중 예외가 발생하면 표준 오류의 예외 설명에도 정지 사유, 출력 횟수, 상대 시간만 담은 JSON 한 줄이 붙는다. `--log`는 별도의 Gazebo·Nav2 실행 기록이다.
 
+- 모든 시험에서 명령 콜백 진입과 경로 조회 직후에 원래 헤더로 유효 기한을 계산하고 더 이른 값을 적용한다. 실행기가 조회 중에 `/clock`을 갱신하지 못해도 기한을 늘리지 않는다. 같은 지연을 두 번 차감하지 않는다. DDS 송수신 시각이 제공되면 `max_source_to_receive_ms`, `max_receive_to_callback_ms`를 진단용으로만 기록한다.
 - `phase`는 최초 만료를 발견한 곳이다. `spin_ms`는 마지막 콜백 대기·처리 구간, `graph_ms`는 마지막 속도 경로 조회 구간이다. 조회가 직전 콜백에서 수행됐을 수도 있어 두 시간을 합산하거나 지연 원인으로 단정하지 않는다.
 - 명령 만료 시 `expired_wall`과 `expired_sim`을 구분한다. `effective_wall_budget_ms`는 전달 지연을 차감한 단조 시계 기준 유효 시간이다. `since_valid_wall_ms`와 `duplicates_since_valid`는 마지막 유효 명령 이후 경과 시간과 중복 횟수다.
 - 센서 이상 시 `sample_wall_ms`·`sample_sim_ms`는 관측 나이를 나타낸다. `phase=sample`이면 수신 간격 `wall_gap_ms`와 원본 시각 간격 `stamp_gap_ms`를 본다. 중복·역행과 수신 공백을 구분한다.

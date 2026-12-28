@@ -237,8 +237,9 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
                     raise RuntimeError('nonzero command between goals')
                 shutdown_rejected += 1
             return
-        if circuit:
-            session.observe_command(monotonic(), time_ns(), now(), seconds(msg.header.stamp), info)
+        entered = monotonic(), now()
+        stamp = seconds(msg.header.stamp)
+        session.observe_command(entered[0], time_ns(), entered[1], stamp, info)
         wall, sim = command_clock(node, origin, session, now, zero)
         if (interrupt and writes and wall - writes[0][0] >= 1.5
                 and sim - writes[0][1] >= 1.15):
@@ -249,8 +250,7 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
         v, w = msg.twist.linear, msg.twist.angular
         if any((v.y, v.z, w.x, w.y)):
             raise RuntimeError('unexpected velocity axes')
-        stamp = seconds(msg.header.stamp)
-        pair = session.command(wall, sim, stamp, (v.x, w.z))
+        pair = session.command(wall, sim, stamp, (v.x, w.z), entered=entered)
         if pair is None:
             return
         if session.reason == 'stamp':
