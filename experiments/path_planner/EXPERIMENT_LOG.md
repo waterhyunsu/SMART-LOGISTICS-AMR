@@ -195,3 +195,48 @@
   - 두 실행 모두 `meta.json`에 `map_server`·`planner_server`가 `active [3]`으로 기록됐다.
 - **문제와 원인:** 처음에는 한 컨테이너에서 두 시나리오를 연달아 실행했고, 두 번째 실행이 결과 없이 실패했다. 새 스택의 lifecycle manager가 `map_server` 활성화에 실패했다(로그: `Failed to change state for node: map_server`). 종료 중인 이전 스택과 겹친 것으로 보이며 더 분석하지 않았다. 컨테이너를 따로 띄우니 재현되지 않았다.
 - **다음:** REPORT §9에 알려진 제한으로 적는다.
+
+## 2026-12-28 — 접근 방향 표 시험 실행 (결과 보관 안 함)
+
+- **목적:** 경로 기록(`paths.json`)과 `approach_report.py`가 실제 Nav2 결과에서 동작하는지 확인한다.
+- **실행 모드:** SIM (planner-only, Gazebo 미사용)
+- **조건:** 측정 코드 `d0a388d`, `navfn_compare_real_draft@733047cb9ce4`, `board_detour@b1f4a6f384fd`, Docker `amr-path-planner-bench:jazzy` (ROS 2 Jazzy, Nav2 1.3.14), Windows 11 + WSL2. 예열 1회 + 2회, `--out /tmp`.
+- **이전 실험 대비 바꾼 조건:** 지도를 공개 강의실 SIM `board_detour`로, 설정을 D 실차 초안과 같은 값(`tolerance` 0.0, `allow_unknown` false, inflation 0.70 m)으로 바꿨다. 반환 경로를 저장한다.
+- **관찰:**
+  - 20구간 × 2설정 × 2회 = 80회 모두 성공했다. planner_server의 실제 파라미터가 설정 파일과 일치했다.
+  - Dijkstra HOME → S1 3.3218 m, S1 → HOME 2.9729 m. A의 12월 17일 값(3.3212 m, 2.9729 m)과 1 mm 이내로 같다.
+  - 최소 여유가 출발·도착 지점 자체에서 나오는 구간이 많았다(예: S2는 서랍장에서 0.50 m). 경로 도중의 좁은 곳이 가려진다.
+- **문제와 원인:** 측정 이미지에는 `nav2_bringup`이 없어 기본 inflation 값을 그 안에서 확인할 수 없었다. 별도 이미지(`nav2_bringup` 1.3.14)의 `nav2_params.yaml`에서 global costmap `robot_radius` 0.22, inflation 0.70 m / 3.0을 확인했다.
+- **다음:** 경로 양 끝을 뺀 여유 열을 추가하고 3개 지도를 측정한다.
+
+## 2026-12-28 — `20261228T054306Z`·`054335Z`·`054404Z_SIM_classroom_sim_*`
+
+- **목적:** 강의실 다섯 지점의 방향별 구간에서 A*와 Dijkstra의 성공률, 계획 거리, 계획 시간, 최소 여유, 마지막 접근 방향을 잰다. HOME → S1 우회, S2 → G1 좁은 통로, G2 주변 여유를 검토한다(12월 28일 멘토링 후속 지시).
+- **실행 모드:** SIM (planner-only, Gazebo 미사용)
+- **조건:**
+  - 측정 코드 `57563cd`
+  - 버전: `navfn_compare_real_draft@733047cb9ce4`, 지도 `r2_reference@1bf1a97030d2`·`board_detour@b1f4a6f384fd`·`board_wait@8d14d4593350`, 시나리오 `classroom_sim_r2_reference@31dd7ce73ae0`·`classroom_sim_board_detour@69928510f1be`·`classroom_sim_board_wait@f1511c310631`
+  - 지도와 지점은 공개 강의실 SIM(`experiments/classroom_sim/2026-12-14/planning`)의 값이다. 실측 지도가 아니다.
+  - 환경: Docker `amr-path-planner-bench:jazzy` (ROS 2 Jazzy, Nav2 1.3.14), Windows 11 + WSL2. 지도마다 컨테이너를 새로 띄워 예열 1회 + 30회.
+- **이전 실험 대비 바꾼 조건:** 반복 30회, 지도 3종. 경로 양 끝 0.50 m를 뺀 여유 열을 추가했다.
+- **관찰:**
+  - 3,600회 모두 성공했고 `path_end_error`는 모두 0이었다.
+  - 계획 거리는 60구간 중 52구간에서 5 cm 이내로 같았다. 8구간은 A*가 길었다(최대 +0.35 m, `board_detour` S1 → HOME). Dijkstra가 5 cm 넘게 긴 구간은 없었다.
+  - `board_detour` HOME ↔ S1: Dijkstra는 갈 때 보드 아래(3.3218 m), 올 때 보드 위(2.9729 m)로 돌았다. A*는 두 방향 모두 아래(3.5524 m, 3.3210 m)였다.
+  - 계획 시간 중앙값: A* 0.10~0.39 ms, Dijkstra 0.12~0.33 ms.
+  - 구간 중간 차체 여유 최솟값: `r2_reference` 0.52 m, `board_detour` 0.30 m, `board_wait` 0.25 m(G1 칸 입구).
+  - 지점 주변 여유: S2 뒤 0.28 m, G2 오른쪽 0.58 m, `board_wait`의 G1 뒤 0.03 m.
+  - 모의 지점의 yaw가 모두 0이어서 Dijkstra 60구간 중 37구간이 도착 후 90° 넘게 돌아야 한다.
+  - 구간·설정 조합 120개 중 9개에서 경로 점이 두 가지로 기록됐다(예열 포함). 측정 30회의 길이는 같았다.
+- **문제와 원인:** 경로 그림이 지도 칸마다 사각형을 하나씩 그려 장당 약 140 KB였다. 같은 줄의 연속된 칸을 하나로 묶도록 고쳐(`dbcf814`) 그림만 다시 만들었다(장당 약 30 KB). 표(`approach.md`·`approach.csv`·`goal_sides.csv`)는 바이트 단위로 같았다.
+- **다음:** 검토 내용과 D 전달 제안을 `CLASSROOM_APPROACH.md`에 정리한다. 실측본을 받으면 같은 절차로 저장소 밖에서 잰다.
+
+## 2026-12-28 — 실측본 절차 확인 (결과 보관 안 함)
+
+- **목적:** A가 넘겨줄 `pair` 폴더 형식에서 측정과 표 생성이 저장소 밖 출력만으로 끝나는지 확인한다.
+- **실행 모드:** SIM (planner-only, Gazebo 미사용)
+- **조건:** 작업 트리(`57563cd` + 문서), `prepare_pair --sim-example`로 `/tmp`에 만든 `pair` 폴더(공개 `board_detour`, HOME·S1). Pillow가 필요해 로컬 이미지 `amr-sim:jazzy`(Nav2 1.3.14)에서 실행했다. 예열 1회 + 3회, `--out /tmp`.
+- **이전 실험 대비 바꾼 조건:** 시나리오와 지도 사본을 저장소 밖 폴더에서 읽고 `approach_report.py --scenarios`로 그 시나리오를 지정했다.
+- **관찰:** HOME ↔ S1 두 구간의 `approach.md`·`approach.csv`·`goal_sides.csv`·`paths.json`과 그림 2장이 `/tmp`에 생겼다.
+- **문제와 원인:** 없음.
+- **다음:** 실측본 수령을 기다린다.

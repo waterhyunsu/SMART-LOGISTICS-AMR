@@ -64,6 +64,9 @@ NavFn 내용은 Nav2 Jazzy 소스 기준이다:
 | `20261118T061956Z_SIM_lecture_hall_v1` | 2026-11-18 | SIM (planner-only) | 예열 1 + 30 | [summary.md](results/20261118T061956Z_SIM_lecture_hall_v1/summary.md), 요약표는 [README "측정 결과"](README.md#측정-결과--sim-planner-only) |
 | `20261119T012513Z_SIM_lecture_hall_v1_r1d` | 2026-11-19 | SIM (planner-only) | 예열 1 + 30 | [summary.md](results/20261119T012513Z_SIM_lecture_hall_v1_r1d/summary.md), 요약표는 [README "R1-D 경로 차단"](README.md#측정-결과--r1-d-경로-차단-sim-planner-only) |
 | `20261120T010411Z_SIM_lecture_hall_v1_r1d` | 2026-11-20 | SIM (planner-only), 시작 조건 수정 후 R1-D 재측정 | 예열 1 + 30 | [summary.md](results/20261120T010411Z_SIM_lecture_hall_v1_r1d/summary.md). 480/480 일치, `GOAL_REJECTED` 0건, 경로 길이는 위 R1-D 측정과 같다 |
+| `20261228T054306Z_SIM_classroom_sim_r2_reference` | 2026-12-28 | SIM (planner-only), 공개 강의실 SIM 지도, D 실차 초안과 같은 플래너·costmap 값 | 예열 1 + 30 | [approach.md](results/20261228T054306Z_SIM_classroom_sim_r2_reference/approach.md). 1,200/1,200 성공 |
+| `20261228T054335Z_SIM_classroom_sim_board_detour` | 2026-12-28 | 위와 같음, 보드 1장 | 예열 1 + 30 | [approach.md](results/20261228T054335Z_SIM_classroom_sim_board_detour/approach.md). 1,200/1,200 성공 |
+| `20261228T054404Z_SIM_classroom_sim_board_wait` | 2026-12-28 | 위와 같음, 입구 보드 2장 | 예열 1 + 30 | [approach.md](results/20261228T054404Z_SIM_classroom_sim_board_wait/approach.md). 1,200/1,200 성공 |
 
 **R1-A~C, 도달 불가** (`20261118T061956Z`)
 
@@ -84,6 +87,15 @@ NavFn 내용은 Nav2 Jazzy 소스 기준이다:
 
 - 측정 480회가 모두 기대와 일치했다. 30회 반복의 경로 길이 표준편차는 모두 0.0이었다.
 - 그래프: **미작성**.
+
+**강의실 다섯 지점, 방향별 20구간** (`20261228T0543~0544Z`). 요약과 구간별 검토는 [`CLASSROOM_APPROACH.md`](CLASSROOM_APPROACH.md)에 있다.
+
+- 3개 지도 60구간에서 두 설정 모두 30/30 성공했다(3,600회).
+- 계획 거리는 52구간에서 5 cm 이내로 같았다. 나머지 8구간은 모두 A*가 길었고 최대 차이는 0.35 m(`board_detour` S1 → HOME)였다.
+- 계획 시간 중앙값은 A* 0.10~0.39 ms, Dijkstra 0.12~0.33 ms였다.
+- `board_detour`의 HOME ↔ S1에서 Dijkstra는 갈 때 보드 아래(3.32 m), 올 때 보드 위(2.97 m)로 돌았다. A*는 두 방향 모두 아래로 돌았다(3.55 m, 3.32 m).
+- 구간 중간의 차체 여유(로봇 반경 0.22 m를 뺀 값) 최솟값은 `board_wait`의 G1 칸 입구에서 0.25~0.27 m였다.
+- 경로 그림은 실험 폴더의 `paths_<구간>.svg`다.
 
 ## 5. 결과 차이와 실패 원인 분석
 
