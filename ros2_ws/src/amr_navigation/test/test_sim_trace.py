@@ -126,3 +126,25 @@ def test_without_ids_no_child_subscription(monkeypatch):
     sim_trace.install(trial, [])
     trial.verify(Node())
     assert '/follow_path/_action/status' not in subs
+
+
+def test_group_sigint_targets_launch_group(monkeypatch):
+    import signal as sig
+    sent = []
+    monkeypatch.setattr(sim_trace.os, 'killpg', lambda pid, s: sent.append(('group', pid, s)))
+
+    class Launch:
+        pid = 4242
+
+        def send_signal(self, s):
+            sent.append(('one', s))
+
+    def finish_launch(launch, gazebo):
+        launch.send_signal(sig.SIGINT)
+        launch.send_signal(sig.SIGTERM)
+        return gazebo
+
+    trial = NS(finish_launch=finish_launch)
+    sim_trace.group_sigint(trial)
+    assert trial.finish_launch(Launch(), 'gz') == 'gz'
+    assert sent == [('group', 4242, sig.SIGINT), ('one', sig.SIGTERM)]

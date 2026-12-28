@@ -104,11 +104,15 @@ def record(out, seconds, parent='/navigate_to_pose/_action/status',
     rows, last = [], {}
 
     def snap(received):
+        # Any velocity-like topic: TwistStamped or Twist, or a cmd_vel name.
+        # Owners carry their type so a Twist/TwistStamped mix is visible.
         for name, types in sorted(node.get_topic_names_and_types()):
-            if 'geometry_msgs/msg/TwistStamped' in types:
-                owners = sorted(p.node_name for p in node.get_publishers_info_by_topic(name))
-                rows.append(dict(kind='graph', received=received, action='', goal='', status='',
-                                 topic=name, nodes='|'.join(owners)))
+            if 'cmd_vel' not in name and not any(t.startswith('geometry_msgs/msg/Twist') for t in types):
+                continue
+            owners = sorted(f'{p.node_name}:{p.topic_type.rsplit("/", 1)[-1]}'
+                            for p in node.get_publishers_info_by_topic(name))
+            rows.append(dict(kind='graph', received=received, action='', goal='', status='',
+                             topic=name, nodes='|'.join(owners)))
 
     def handler(kind):
         def on(msg):

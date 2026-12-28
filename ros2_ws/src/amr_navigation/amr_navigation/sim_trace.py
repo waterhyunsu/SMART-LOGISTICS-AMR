@@ -11,6 +11,8 @@ own endpoint checks are unchanged. The CSV feeds ``amr_navigation.stop_evidence`
 """
 import csv
 from inspect import signature
+import os
+import signal
 import sys
 from time import monotonic
 
@@ -129,6 +131,29 @@ def install(trial, rows, ids=None):
     trial.verify = traced
 
 
+def group_sigint(trial):
+    """Deliver the launch SIGINT to its whole process group, like Ctrl+C.
+
+    ``ros2 launch`` assumes a SIGINT it receives also reached its children from
+    the terminal and does not forward it. A SIGINT sent to the launch process
+    alone therefore never reaches the nodes, which are escalated to SIGTERM
+    after 5 s. Diagnostic for the trial only: trial.py itself is not edited.
+    """
+    original = trial.finish_launch
+
+    def finish(launch, gazebo):
+        plain = launch.send_signal
+
+        def send(sig):
+            if sig == signal.SIGINT:
+                return os.killpg(launch.pid, signal.SIGINT)
+            return plain(sig)
+        launch.send_signal = send
+        return original(launch, gazebo)
+
+    trial.finish_launch = finish
+
+
 def main():
     if '--trace' not in sys.argv:
         raise SystemExit('add --trace OUT.csv')
@@ -140,7 +165,13 @@ def main():
         j = sys.argv.index('--ids')
         ids_out = sys.argv[j + 1]
         del sys.argv[j:j + 2]
+    grouped = '--group-sigint' in sys.argv
+    if grouped:
+        sys.argv.remove('--group-sigint')
     from experiments.nav2_guard_sim import trial
+    if grouped:
+        group_sigint(trial)
+        print('launch SIGINT goes to the whole process group', file=sys.stderr)
     rows = []
     ids = [] if ids_out else None
     install(trial, rows, ids)
