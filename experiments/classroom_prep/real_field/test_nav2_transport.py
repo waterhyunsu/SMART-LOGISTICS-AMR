@@ -325,3 +325,31 @@ class Navigation(unittest.TestCase):
         self.active()
         self.finish(GoalStatus.STATUS_SUCCEEDED, 1)
         self.lost()
+
+    def expire_on_read(self, future, delay):
+        reply = future.result()
+
+        def slow_read():
+            self.t += delay
+            return reply
+
+        with patch.object(future, 'result', side_effect=slow_read):
+            self.lost()
+        self.handle.cancel_goal_async.assert_called_once_with()
+
+    def test_acceptance_expires_mid_poll(self):
+        self.pending()
+        self.accept.set_result(self.handle)
+        self.expire_on_read(self.accept, 2.)
+        self.handle.get_result_async.assert_not_called()
+
+    def test_result_expires_mid_poll(self):
+        self.active()
+        self.finish(GoalStatus.STATUS_SUCCEEDED)
+        self.expire_on_read(self.result, 105.)
+
+    def test_cancel_ack_expires_mid_poll(self):
+        self.active()
+        self.transport.cancel()
+        self.acknowledge()
+        self.expire_on_read(self.ack, 2.)

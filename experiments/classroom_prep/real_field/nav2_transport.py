@@ -203,11 +203,18 @@ class Nav2Transport:
         else:
             future.add_done_callback(cancel_late)
 
+    def _expired(self):
+        # A ready future can be consumed after a preemption in this same poll.
+        if self._state in _IN_FLIGHT and time.monotonic() >= self._deadline:
+            self._lose(self._state + '_timeout')
+        return self._state == 'lost'
+
     def _accepted(self):
         if not _done(self._accept):
             return
         future, self._accept = self._accept, None
         handle = future.result()
+        self._expired()  # Still inspect a late acceptance to cancel its exact UUID.
         if bytes(handle.goal_id.uuid).hex() != self._goal_id:
             self._lose('wrong_goal')
         elif handle.accepted is False:
@@ -230,6 +237,8 @@ class Nav2Transport:
 
         if self._state == 'canceling' and self._ack is not None and _done(self._ack):
             reply = self._ack.result()
+            if self._expired():
+                return
             if (reply.return_code != CancelGoal.Response.ERROR_NONE or
                     len(reply.goals_canceling) != 1 or
                     bytes(reply.goals_canceling[0].goal_id.uuid).hex() != self._goal_id):
@@ -241,6 +250,8 @@ class Nav2Transport:
             return
         reply = self._result.result()
         code = reply.result.error_code
+        if self._expired():
+            return
         if self._state == 'canceling':
             if reply.status != GoalStatus.STATUS_CANCELED or code != 0:
                 self._lose('cancel_race')
@@ -261,8 +272,8 @@ class Nav2Transport:
             if self._state != 'lost':
                 if not self.available():
                     self._lose('endpoint_changed')
-                elif time.monotonic() >= self._deadline:
-                    self._lose(self._state + '_timeout')
+                else:
+                    self._expired()
             if self._accept is not None:
                 self._accepted()
             if self._handle is not None and self._state in ('active', 'canceling'):

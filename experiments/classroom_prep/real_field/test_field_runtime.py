@@ -316,3 +316,18 @@ def test_approval_allows_one_fresh_identical_plan_after_human_review(rig, variat
         with pytest.raises(ValueError):
             rig.live.begin_plan(rig.proposal)
     assert rig.live.poll_recheck() is None
+
+
+def test_input_with_shared_gid_cannot_be_configured(rig, tmp_path):
+    with pytest.raises(ValueError, match='distinct field publishers'):
+        runtime.FieldRuntime(rig.node, rig, rig.files, rig.revision, tmp_path/'other',
+                             radius_m=.04, sensor_gids=SOURCES,
+                             grid_gid=SOURCES['/scan'], planner_gid=PLANNER)
+
+
+@pytest.mark.parametrize('other', [PLANNER, GRID, SOURCES['/odom'], Endpoint.status_gid])
+def test_output_with_shared_gid_cannot_be_pinned(rig, other):
+    rig.output.endpoint_gid = other
+    rig.update()
+    rig.live.step(rig.obs)
+    assert not rig.live.owner.context()['waypoints']

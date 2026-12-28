@@ -211,3 +211,8 @@ def test_unsupported_rmw_publication_sequence_cannot_seed_the_counter():
     inputs = LiveSensors(SOURCES)
     assert not inputs.observe('/odom', messages(WALL)['/odom'], SOURCES['/odom'],
                               2**64-1, WALL, MONO)
+
+
+def test_shared_sensor_gid_cannot_identify_two_distinct_streams():
+    with pytest.raises(ValueError):
+        LiveSensors({**SOURCES, '/odom': SOURCES['/joint_states']})

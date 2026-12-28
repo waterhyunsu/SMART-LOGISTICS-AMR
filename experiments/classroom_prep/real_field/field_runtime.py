@@ -57,11 +57,19 @@ class FieldRuntime:
     def __init__(self, node, watchdog, files, revision, ledger, *, radius_m,
                  sensor_gids, grid_gid, planner_gid, planner_status_gid=None):
         if (watchdog.mode != 'REAL' or not _valid_gid(grid_gid) or not _valid_gid(planner_gid)
-                or grid_gid == planner_gid or node.get_parameter('use_sim_time').value is not False
+                or node.get_parameter('use_sim_time').value is not False
                 or node.get_clock().ros_time_is_active or node.count_publishers('/clock')):
             raise ValueError('expected non-simulated field dependencies')
         self.revision = revision
         self._sensors = LiveSensors(sensor_gids)
+        inputs = (*sensor_gids.values(), planner_gid, grid_gid)
+        if planner_status_gid is not None:
+            if not _valid_gid(planner_status_gid):
+                raise ValueError('invalid planner status publisher')
+            inputs += (planner_status_gid,)
+        self._input_gids = frozenset(inputs)
+        if len(self._input_gids) != len(inputs):
+            raise ValueError('expected distinct field publishers')
         self._link = ClockWindow()
         self._planner_gid, self._grid_gid = planner_gid, grid_gid
         self._targets = files.load(revision)
@@ -71,8 +79,8 @@ class FieldRuntime:
         self._preview = self._planning = self._confirmation = self._last_planned = None
         self._driver = PlannedDriver(watchdog, self._area, clock=_now)
         self._node, self._output_gid = node, None
-        transport = Nav2Transport(node, self._target_clear)
-        self.owner = FieldNavigation(ledger, revision, files, transport, self._driver,
+        self._transport = Nav2Transport(node, self._target_clear)
+        self.owner = FieldNavigation(ledger, revision, files, self._transport, self._driver,
                                      clock=_now, clock_ns=time.time_ns)
         self._console = self._probe = self._permit = self._plan = self._pose = None
         self._sequence = 0
@@ -84,7 +92,11 @@ class FieldRuntime:
             gid = bytes(publisher.endpoint_gid)
             if (publisher.node_name != 'collision_monitor'
                     or publisher.topic_type != 'geometry_msgs/msg/TwistStamped'
-                    or not _valid_gid(gid)):
+                    or not _valid_gid(gid) or gid in self._input_gids):
+                return False
+            status = self._transport.status_gid
+            if status is not None and (not _valid_gid(status) or status == gid
+                                       or status in self._input_gids):
                 return False
         except Exception:
             return False

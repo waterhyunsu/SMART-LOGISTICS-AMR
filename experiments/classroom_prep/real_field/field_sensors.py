@@ -110,7 +110,8 @@ class LiveSensors:
 
         if (type(sources) is not dict or sources.keys() != REQUIRED
                 or any(type(g) is not bytes or len(g) not in (16, 24) or not any(g)
-                       for g in sources.values())):
+                       for g in sources.values())
+                or len(set(sources.values())) != len(sources)):
             raise ValueError('expected one known publisher per required topic')
         self._sources = sources.copy()
         self._quiet_pose = _quiet_pose
