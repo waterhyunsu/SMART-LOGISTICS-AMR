@@ -99,6 +99,12 @@ class Paths:
     def active(self):
         return {goal for goal, state in self.states.items() if state not in (4, 5, 6)}
 
+    def outcome(self, required):
+        """Summarize only this leg and the goals active at cancel, without IDs."""
+        return dict(follow_path_states=self.current_states(),
+                    required_states=sorted(self.states.get(goal, -1) for goal in required),
+                    active_count=len(self.active()))
+
     def finished(self, expected, required):
         return (not self.active() and expected in self.current_states()
                 and all(goal not in self.previous and self.states.get(goal) == expected
@@ -383,7 +389,11 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
         status = reply.status
         if status != (GoalStatus.STATUS_CANCELED if interrupt or stalled else GoalStatus.STATUS_SUCCEEDED):
             raise RuntimeError(f'unexpected result: {status}')
-        wait(lambda: paths.finished(status, required), 3, 'FollowPath terminal state')
+        try:
+            wait(lambda: paths.finished(status, required), 3, 'FollowPath terminal state')
+        except RuntimeError as exc:
+            exc.add_note(json.dumps(dict(navigate_status=status, **paths.outcome(required))))
+            raise
         wait(lambda: settled(stopped_at), 4, 'stationary')
         if not paths.finished(status, required):
             raise RuntimeError('unexpected FollowPath after terminal state')
