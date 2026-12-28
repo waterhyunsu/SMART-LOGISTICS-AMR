@@ -236,3 +236,16 @@ def test_post_view_cannot_clear_a_blind_centre():
         assert view.nearby_surface_m == (side if .16 <= side <= 2. else 2.)
     with pytest.raises(ValueError):
         post_views_1228(frame(), flank_deg=nan)
+
+
+def test_shadow_flanks_do_not_fill_centre():
+    from .recurring import shadow_evidence_1228
+    rays = [inf]*360
+    rays[304], rays[297], rays[311] = .158, .74, 1.1
+    for r, count in ((nan, 0), (inf, 0), (.214, 1), (1.1, 1)):
+        rays[305] = r
+        e = shadow_evidence_1228(Scan(0., 0., 1., tuple(rays), .16))['front_right']
+        assert (e.left_m, e.right_m) == (1.1, .74)
+        assert (e.centre_samples, e.centre_returns) == (5, count)
+        assert e.view.behind == 'unknown'
+        assert e.view.other_near == ((305,) if r == .214 else ())

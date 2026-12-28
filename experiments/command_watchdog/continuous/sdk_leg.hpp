@@ -3,6 +3,7 @@
 #pragma once
 #include "local_link.hpp"
 #include "nav_frame.hpp"
+#include "approval.hpp"
 
 namespace moveit_guard::continuous {
 // 'collect' must deliver messages from this read to the serialized receiver
@@ -12,6 +13,7 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
                    const Binding & binding, const LegPlan & plan, Collect collect) {
   try {
     ros_input::NavFrame receiver(binding);
+    LegApproval approval(plan);
     return serve_leg(fd, mode, sdk, binding, plan, [&](uint64_t seq, bool stopping) {
       if (sdk.guard_fault.load()) throw std::runtime_error("SDK fault");
       const auto started = local_time();
@@ -23,6 +25,7 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
       if (!input.sample || input.sample->read_at != started.mono ||
           input.sample->board_ms != frame.board().board_ms)
         throw std::invalid_argument("unexpected feedback transaction");
+      approval.check(input,local_time().mono,stopping);
       return input;
     });
   } catch (...) {

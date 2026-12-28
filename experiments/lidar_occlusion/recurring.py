@@ -352,3 +352,40 @@ def post_views_1228(scan: Scan, *, flank_deg=10.) -> dict[str, PostView]:
             min((scan.ranges[i] for i in other
                  if scan.valid(scan.ranges[i]) and scan.ranges[i] < inf), default=None))
     return views
+
+
+@dataclass(frozen=True)
+class ShadowEvidence:
+    view: PostView
+    left_m: float | None
+    right_m: float | None
+    centre_samples: int
+    centre_returns: int
+
+
+def shadow_evidence_1228(scan: Scan, *, flank_deg=10.) -> dict[str, ShadowEvidence]:
+    """Separate real returns in a post band from both flanks. No interpolation.
+
+    Even a return in the band only witnesses its own beam. The space behind
+    the post remains unknown, including when both flanks see a wide target.
+    """
+    result = {}
+    for name, view in post_views_1228(scan, flank_deg=flank_deg).items():
+        bands = [row for row in _POST_BANDS_1228 if row[0] == name]
+        lo = min(row[1] for row in bands) - .5
+        hi = max(row[2] for row in bands) + .5
+        left, right = [], []
+        samples = returns = 0
+        for i, r in enumerate(scan.ranges):
+            a = wrap(scan.angle(i))
+            if not lo-flank_deg <= a <= hi+flank_deg:
+                continue
+            valid = scan.valid(r) and i not in view.candidates
+            if lo <= a <= hi:
+                samples += 1
+                returns += int(valid)
+            elif valid:
+                (left if a > hi else right).append(r)
+        result[name] = ShadowEvidence(view, min(left, default=None),
+                                      min(right, default=None), samples, returns)
+    return result
