@@ -7,6 +7,53 @@
 - 이 환경에는 ROS 2·Gazebo가 없어 SIM 재실행은 못 했다. **[미확인]**
 - 표기: **[설정]** 파일 값 · **[SIM]** A의 Gazebo 기록 · **[실기]** 현장 관측 · **[가설]** 검증 전 판단
 
+## 0. 12월 28일 · 도킹 우회, 목표 종료 대조, 정차 오차 기록지 (멘토링 후속)
+
+공용 PC(Ubuntu 24.04 x86_64, Jazzy) 로컬 도메인 76·77·79, 기체 미연결. 기준 main `b340eb7`. 공용 설정 변경, 목표 발송, 실차 구동은 하지 않았다.
+
+**도킹 서버 우회 — 제외안·리매핑안 비교 [초안-팀합의필요]**
+
+기본 `navigation_launch.py`는 controller·behavior·velocity_smoother만 `cmd_vel → cmd_vel_nav`로 리매핑한다. `docking_server`는 리매핑이 없어 `/cmd_vel`로 직접 나간다. `launch/real_navigation.launch.py docking:=remap|exclude`는 설치된 파일을 그대로 쓰고, `velocity_graph`가 그래프를 판정한다. 노드는 가짜 고정 TF로 모두 활성화했고 목표는 보내지 않았다.
+
+| 방식 | `/cmd_vel` 발행자 | 도킹 출력 | 판정 | 장단점 |
+|---|---|---|---|---|
+| 기본 | collision_monitor, **docking_server** | `/cmd_vel` 직접 | 우회 | 감속·충돌 감시를 건너뛴다 |
+| 리매핑 | collision_monitor | `/cmd_vel_nav` → smoother → 충돌 감시 | 통과 | 도킹을 나중에 쓸 수 있다(ArUco 정렬 후보). 충돌 감시가 벽 앞 접근을 막을 수 있고, `/cmd_vel_nav` 허용 발행자에 docking이 추가된다 |
+| 제외 | collision_monitor | 없음 | 통과 | 노드와 발행자가 줄어 판정이 단순하다. 도킹이 필요해지면 다시 검토해야 한다 |
+
+세 방식 모두 5개 노드가 TwistStamped이고 `/cmd_vel_nav` 구독자는 velocity_smoother 하나다. **D 제안:** 첫 실차 왕복은 도킹을 쓰지 않으므로 제외안, 정차 보정에 도킹을 도입할 때 리매핑안으로 전환한다. Gazebo 감시 SIM(`world.launch.py`)은 이미 리매핑안과 같다.
+
+**목표 종료 대조 (Gazebo 감시 SIM · `sim_trace --ids`, A BENCH)**
+
+| 경우 | 상위 NavigateToPose | 하위 FollowPath | 종료 시점 속도 발행자 | 종료 뒤 명령 |
+|---|---|---|---|---|
+| 정상 도착 | EXECUTING → SUCCEEDED | 12개. 재계획 때마다 새 목표로 교체돼 앞 11개 ABORTED, 마지막 SUCCEEDED | `/cmd_vel_nav` controller·behavior×5·docking, `/guard_sim/checked` collision_monitor | 비영 5틱 → 0, 창 밖 0 |
+| 취소 | EXECUTING → CANCELING → CANCELED | 3개. 앞 2개 ABORTED(교체), 마지막 CANCELING → CANCELED | 같음 | 비영 5틱 → 0, 창 밖 0 |
+| ABORTED | ABORTED, 재시작 후 FAILED 유지 | ABORTED, 상위와 다른 UUID | 합성(발행자 없음) | 재시도·HOME 발송 0 |
+| A 중단 (공항 SIM `unload-crash`, A를 SIGKILL로 2회 강제 종료) | S4·G8·HOME 각 1회 송신, 모두 SUCCEEDED. G8 목표는 A 종료 중에도 같은 UUID로 끝까지 실행됐고, 복원한 A는 같은 UUID 조회로 도착을 확인했다 | 15·14·46개, 각 마지막 SUCCEEDED | `/cmd_vel_nav` controller·behavior, `/cmd_vel_smoothed` velocity_smoother, `/cmd_vel` collision_monitor·**docking_server**, 모두 `Twist` | A 검증기 통과(재승인 전 409, 인계 2건). 월드 정차 오차 S4 6.4 cm, G8 10.6 cm, HOME 3.6 cm |
+
+- 두 SIM 경우 모두 하위 목표가 상위보다 1초 넘게 늦게 끝나거나 상위 종료 뒤 시작된 사례는 0건이다. 상·하위 UUID는 모두 달랐다.
+- A 중단은 같은 조건 3회 모두 PASS였다. 기록기는 3회차에만 처음부터 붙었다(1회차 미기록, 2회차 시작 40초 뒤 부착). 3회차 상위 3개·하위 75개 모두 부모가 확인됐고 늦은 종료 0건이다.
+- **공항 SIM의 속도 경로는 감시 SIM·실차 초안과 다르다.** 기본 launch 구성이라 `/cmd_vel`에 docking_server가 있고, 속도 메시지가 `Twist`다. 공항 SIM 결과를 TwistStamped 실차 경로의 근거로 쓰지 않는다. 공항 SIM의 도킹 리매핑 여부는 A가 판단한다.
+- G8 정차 오차 10.1~10.7 cm는 A 기준 0.08 m를 넘는다. A의 이전 기록 9.9~12.8 cm와 같은 범위다. 정차 정밀도 작업에서 따로 다룬다.
+- 하위 ABORTED가 교체(선점)라는 해석은 각 ABORTED와 다음 EXECUTING의 시각 대조로 확정한다. **[미확인]**
+- 감속 중 헤더가 바뀌고 상위 입력·메시지 GID가 없어 분류기는 `settled=false`로 보류한다. 헤더 변경만으로 새 명령으로 판단하지 않는다.
+
+**공용 PC 종료 실패의 원인과 해결**
+
+12/24부터 공용 PC SIM은 검증 통과 후 종료 코드 1이었다. Nav2·위치 추정 노드 14개가 SIGINT 5초 뒤 SIGTERM으로 넘어갔다.
+
+- lifecycle 종료는 2초 안에 정상 완료됐다. 신호 처리기는 설치돼 있었다(SigIgn 0, SigCgt에 SIGINT·SIGTERM).
+- 노드 단독 실행은 처음 상태와 FINALIZED 상태 모두 SIGINT 0.22초에 종료했다. 공유 메모리 전송을 꺼도 같았다.
+- 시험 중 launch가 SIGINT를 기록한 뒤 velocity_smoother에 직접 SIGINT를 보내자 1초 안에 종료했다. 시험 로그에는 노드의 SIGINT 처리 기록이 없었다.
+- **원인:** `trial.finish_launch`가 `launch.send_signal(SIGINT)`로 `ros2 launch` 프로세스에만 보낸다. launch는 SIGINT를 받으면 터미널이 자식에게도 보냈다고 보고 다시 전달하지 않는다.
+- **확인:** `sim_trace --group-sigint`로 같은 신호를 프로세스 그룹(`os.killpg(launch.pid, SIGINT)`, Ctrl+C와 같음)에 보내자 정상 도착·왕복·취소 3회 모두 검증 통과, 종료 코드 0, `[ERROR]` 0건이었다.
+- **제안(A 검토):** `trial.py`의 해당 한 줄을 `os.killpg(launch.pid, signal.SIGINT)`로 바꾼다. launch는 이미 `start_new_session=True`라서 그룹은 이 시험의 프로세스만 포함한다. UTM에서 종료 코드 0이었던 이유는 [미확인]이다.
+
+**정차 오차 기록지**
+
+`config/stop_error_sheet.template.csv`를 비공개 위치에 복사해 도착 1회당 한 줄을 쓴다. 좌표 열은 없다. AMCL 차이(로봇 자체 추정)와 바닥 십자에서 잰 테이프 값(독립 측정)을 따로 적는다. `python3 -m amr_navigation.stop_error 기록.csv`가 지점·접근 방향별 평균·최대 오차와 A 기준(0.08 m·0.10 rad) 초과, 미측정, 실패를 나눠 보여 준다. HOME·S1부터 접근 방향마다 같은 목표를 반복한다. 실측 전에는 waypoints.yaml과 d.json을 만들지 않는다.
+
 ## 1. PR #63 검토 의견
 
 | # | 위치 | 의견 |

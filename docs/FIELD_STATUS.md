@@ -279,6 +279,17 @@ ARM64 UTM의 Jazzy 모의 응답에서 Nav2 접수·취소 확인·결과를 읽
 
 **다음 작업** — A는 이 문서와 [연결 절차](../experiments/classroom_prep/real_field/README.md)를 먼저 확인한다. C와 실물 감시기·기본 드라이버 전환 및 양륜 시험을, D와 같은 지도에서의 실측·판정 근거를 대조한다. 합성 시험의 센서, 승인의 시각, 장치 수신 내역을 현장 값으로 사용하지 않는다. 무적재 한 구간과 별도 HOME을 먼저 확인한다.
 
+## 12월 28일 · D 도킹 우회·목표 종료·정차 오차 준비
+
+공용 PC 로컬 도메인, 기체 미연결, 기준 main `b340eb7`. 상세는 [D 실차 Nav2 문서](../ros2_ws/src/amr_navigation/REAL_NAV2.md) 0절.
+
+| 항목 | 결과 | 남은 일 |
+|---|---|---|
+| 도킹 서버 우회 | 기본 launch는 `/cmd_vel` 발행자 2개(collision_monitor, docking_server). D의 `real_navigation.launch.py`로 리매핑안·제외안 모두 collision_monitor 단독, 5개 노드 TwistStamped 확인 | A·C와 채택안 결정 [초안-팀합의필요]. D 제안은 첫 왕복 제외안 |
+| 목표 종료 대조 | 정상·취소·ABORTED·A 중단에서 상·하위 UUID 구분, 하위가 상위보다 늦게 끝난 사례 0. 정상·취소는 종료 뒤 0 도달·창 밖 명령 0. A 중단 3회 PASS, 송신 3회·중복 0, A 종료 중 기존 목표 계속 실행 후 같은 UUID 조회로 복원 | 공항 SIM은 `/cmd_vel`에 docking_server가 있고 `Twist`라 실차 경로 근거와 분리. 감속 판정 `settled=false`는 상위 입력·GID 부재로 보류. 공항 G8 정차 오차 10.6 cm |
+| 공용 PC SIM 종료 코드 1 | 원인: 시험이 SIGINT를 `ros2 launch`에만 보내 노드에 전달되지 않음. 프로세스 그룹 전달로 정상 도착·왕복·취소 3회 종료 코드 0 | A가 `trial.py` 한 줄 수정 여부 결정 |
+| 정차 오차 | 지점·접근 방향별 기록지 양식과 요약 도구 준비 | 현장 조율 후 HOME·S1 실측. 그 후에만 waypoints.yaml·d.json 비공개 전달 |
+
 ## 12월 24일 · D 검토 인수와 후속 P0
 
 **병합 기준** — D 정지 근거 #66 → 다섯 지점 #64 → 명령 지연·구간 한도 #65 순서로 #63의 통합 브랜치에 반영했다. 아래는 그 위에서 확인한 후속 결과다. 실차·공용 PC에 접속하거나 현장 프로그램을 바꾸지 않았다.

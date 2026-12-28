@@ -17,6 +17,7 @@ boxes as lethal; at the end it loads the scenario map again.
 """
 
 import argparse
+import json
 import math
 import os
 import platform
@@ -28,6 +29,7 @@ import time
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import approach_core  # noqa: E402
 import bench_core as core  # noqa: E402
 
 BENCH_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -349,7 +351,9 @@ def main(argv=None):
             extra = {'set_map': switcher, 'variant_map_versions': switcher.versions}
         print(f'{exp_id}: {len(scenarios.runs)} runs x {len(configs)} planners x ({args.warmup} warmup + '
               f'{args.repeat}) on {versions["map_version"]}, {versions["config_version"]}', flush=True)
-        rows = core.run_trials(scenarios, configs, planner, repeat=args.repeat, warmup=args.warmup,
+        # every distinct returned path is kept for approach_report.py (clearance, last approach heading)
+        recorder = approach_core.PathRecorder(planner, lambda: switcher.current if switcher is not None else '')
+        rows = core.run_trials(scenarios, configs, recorder, repeat=args.repeat, warmup=args.warmup,
                                run_mode=args.run_mode, experiment_id=exp_id, **versions, **extra)
         if switcher is not None:
             try:      # leave map_server as the launch file started it; the measured rows are already complete
@@ -379,6 +383,10 @@ def main(argv=None):
                 'bench_env': os.environ.get('BENCH_ENV'), 'python': platform.python_version(),
                 'platform': platform.platform(), 'cpu_count': os.cpu_count(), 'git_commit': git_commit(args.git_commit)}}
     out = core.write_results(os.path.join(args.out, exp_id), rows, summary, meta)
+    with open(os.path.join(out, 'paths.json'), 'w', encoding='utf-8') as f:
+        json.dump({'experiment_id': exp_id, 'frame_id': scenarios.frame_id, 'paths': recorder.as_list()}, f,
+                  ensure_ascii=False, separators=(',', ':'))
+        f.write('\n')
     print(core.render_summary_md(summary, meta))
     missed = [s['scenario_id'] + '/' + s['planner_id'] for s in summary if s['expectation_met'] != s['trials']]
     if missed:
