@@ -39,6 +39,29 @@ def fault_overlaps(message, samples):
         yield a, b, overlap
 
 
+def cycle_summary(message):
+    """Match by monotonic intervals. Stop writes and sample IDs need not align."""
+    writes = set(re.findall(
+        r'write=\d+ start_ns=(\d+) selected_ns=(\d+) decided_ns=(\d+) '
+        r'returned_ns=(\d+) ok=[01]\b', message))
+    cycles = re.findall(
+        r'cycle_fail seq=\d+ last_checked=\d+ wake_age_us=(\d+) '
+        r'ack_age_us=(\d+) cycle_ns=(\d+)\.\.(\d+)', message)
+    for row in dict.fromkeys(cycles):
+        wake, ack, begin, end = map(int, row)
+        if not 0 < begin < end or max(wake, ack) * 1000 > end - begin:
+            continue
+        calls = []
+        for stamp in writes:
+            start, selected, decided, returned = map(int, stamp)
+            if begin <= start <= selected <= decided <= returned <= end:
+                calls.append((returned - decided) / 1e6)
+        longest = f'{max(calls):.3f}' if calls else 'unknown'
+        yield (f'cycle_ms={(end-begin)/1e6:.3f} wake_ms={wake/1000:.3f} '
+               f'ack_age_ms={ack/1000:.3f} writes_in_cycle={len(calls)} '
+               f'max_decision_to_return_ms={longest}')
+
+
 class Observe:
     def __init__(self):
         self.runs = []
@@ -77,10 +100,11 @@ def main():
     for name, result, t1, t2, duration, detail in probe.runs:
         gaps = [s for s in samples if s[0] < t2 and s[1] > t1]
         longest = max([s[2] for s in gaps], default=0)
-        if longest or result != 'passed':
-            print(f'{result} {name} window={t1:.5f}..{t2:.5f} '
-                  f'call_ms={1e3*duration:.1f} max_probed_gap_ms={1e3*longest:.1f}')
+        print(f'{result} {name} window={t1:.5f}..{t2:.5f} '
+              f'call_ms={1e3*duration:.1f} max_probed_gap_ms={1e3*longest:.1f}')
         if result == 'failed':
+            for summary in cycle_summary(detail):
+                print('  ' + summary)
             for a, b, overlap in fault_overlaps(detail, gaps):
                 print(f'  fault_ns={a}..{b} window_ms={(b-a)/1e6:.2f} '
                       f'probe_overlap_ms={overlap/1e6:.2f}')
