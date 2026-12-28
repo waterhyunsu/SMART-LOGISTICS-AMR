@@ -93,3 +93,59 @@ def test_boundary_pairs_are_not_joined_or_discarded():
     result = evidence(scan, calibration())
     assert result.other == (0, 1, 358, 359)
     assert result.near == (0, 1, 46, 47, 358, 359)
+
+
+@pytest.mark.parametrize('gap', [45, 48])
+@pytest.mark.parametrize('missing', [0., inf, nan])
+def test_shadow_pair_labels_but_preserves_veto(gap, missing):
+    from .recurring import shadow_pairs
+    templates = calibration()
+    scan = frame(changes={gap: missing})
+    before = scan.ranges
+    pair, = shadow_pairs(scan, templates)
+    assert pair.beams == (46, 47) and pair.missing == (gap,)
+    assert scan.ranges is before and evidence(scan, templates).near == (46, 47)
+    assert not classify(scan, templates)
+    assert not fit({'first': window(changes={gap: missing}), 'second': window()})
+
+
+@pytest.mark.parametrize('changes', [
+    {i: 0. for i in range(37, 46)}, {44: .20}, {45: .01}, {46: .165, 47: .18},
+    {46: .19}, {47: .12}, {48: .22}, {48: inf}, {45: -1.},
+])
+def test_shadow_pair_rejects_obstacles_or_wider_uncertainty(changes):
+    from .recurring import shadow_pairs
+    assert not shadow_pairs(frame(changes={45: inf, **changes}), calibration())
+
+
+def test_shadow_retains_whole_gap_and_never_bridges_a_positive_echo():
+    from .recurring import shadow_pairs
+    missing = dict.fromkeys(range(41, 46), nan)
+    template = calibration()
+    pair, = shadow_pairs(frame(changes=missing), template)
+    assert pair.missing == tuple(range(41, 46))
+    for i in missing:
+        assert not shadow_pairs(frame(changes={**missing, i: .14}), template)
+    assert not shadow_pairs(frame(changes=missing), template * 2)
+
+
+def test_fixed_shadow_needs_three_windows_next_to_measured_pairs():
+    from .recurring import fixed_shadows
+    templates = calibration()
+    scans = [frame(changes={44: nan, 45: nan}) for _ in range(90)]
+    shadow, = fixed_shadows(scans, templates)
+    assert shadow.degrees == (43, 44, 45) and shadow.windows == 3
+    assert not fixed_shadows(scans[:-1], templates)
+    assert not fixed_shadows([scans[0]]*90, templates)
+    assert not fixed_shadows(scans[:60] + window()*3, templates)
+    assert not fixed_shadows(scans[:60] + [frame() for _ in range(30)], templates)
+    assert not fixed_shadows([frame(changes={46: nan, 47: nan}) for _ in scans], templates)
+
+
+def test_intermittent_echo_requires_independently_persistent_blindness():
+    from .recurring import fixed_shadows
+    scans = [frame(changes={45: nan} if i % 30 < 6 else {45: nan, 46: nan, 47: nan})
+             for i in range(90)]
+    assert fixed_shadows(scans, calibration())
+    scans[:10] = [frame() for _ in range(10)]
+    assert not fixed_shadows(scans, calibration())

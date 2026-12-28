@@ -1,0 +1,116 @@
+// One inherited socketpair per reservation. The supervisor, not the client,
+// pins the mode, sources and plan. The observer supplies independent inputs.
+#pragma once
+#include "leg_worker.hpp"
+#include <memory>
+#include <poll.h>
+#include <sstream>
+#include <sys/socket.h>
+
+namespace moveit_guard::continuous {
+template<class Bytes>
+std::string link_hex(const Bytes & value) {
+  const char digits[] = "0123456789abcdef";
+  std::string out;
+  for (unsigned char byte : value) {
+    out += digits[byte >> 4];
+    out += digits[byte & 15];
+  }
+  return out;
+}
+
+template<class Device, class Observe>
+bool serve_leg(int fd, const std::string & mode, Device & device,
+               const Binding & sources, const LegPlan & leg, Observe observe) {
+  using Worker = LegWorker<Device>;
+  std::unique_ptr<Worker> worker;
+  auto fail = [&] {
+    if (worker) worker->invalidate();
+    shutdown(fd, SHUT_RDWR);
+    return false;
+  };
+  auto reply = [&](const std::string & data) {
+    return send(fd, data.data(), data.size(), MSG_NOSIGNAL|MSG_DONTWAIT) == ssize_t(data.size());
+  };
+  int type = 0, family = 0;
+  socklen_t size = sizeof(int);
+  const auto limit = estimate_leg(leg);
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_SEQPACKET ||
+      getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &family, &size) || family != AF_UNIX ||
+      (mode != "BENCH" && mode != "REAL") || !limit || sources.goal != leg.goal_id)
+    return fail();
+  bool bound = false, revoked = false, confirmed = false;
+  uint64_t sequence = 0;
+  int64_t last_read = 0;
+  try {
+    for (;;) {
+      pollfd p{fd, POLLIN, 0};
+      if (poll(&p, 1, bound ? 180 : 5000) != 1 || p.revents != POLLIN) return fail();
+      char buf[512];
+      auto n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT|MSG_TRUNC);
+      if (n <= 0 || n > ssize_t(sizeof(buf))) return fail();
+      std::istringstream in(std::string(buf, n));
+      std::string op;
+      if (!(in >> op)) return fail();
+      if (!bound) {
+        std::string tag, goal, gid, plan, revision;
+        double length, distance;
+        int duration;
+        if (op != "bind" || !(in >> tag >> goal >> gid >> plan >> revision
+                                 >> length >> distance >> duration) || !in.eof() ||
+            tag != mode || goal != link_hex(sources.goal) || gid != link_hex(sources.navigator) ||
+            plan != link_hex(leg.plan_id) || revision != leg.revision || length != leg.planned_m ||
+            distance != limit->distance_m || duration != limit->duration_s ||
+            !reply("bound " + mode)) return fail();
+        bound = true;
+        continue;
+      }
+      if (op == "revoke" && in.eof() && worker && !revoked) {
+        worker->revoke();
+        revoked = true;
+        continue;
+      }
+      uint64_t seq;
+      if (!(in >> seq)) return fail();
+      if (op == "release" && in.eof() && revoked && confirmed && seq == sequence) {
+        auto r = worker->receipt();
+        if (!r || r->sequence != seq || r->stop.state != StopState::confirmed ||
+            r->stop.last_read_at != last_read || local_time().mono-last_read >= 180000000)
+          return fail();
+        worker.reset();
+        return !device.guard_fault.load() && reply("released");
+      }
+      int64_t stamp = 0;
+      double remaining = 0.;
+      if (seq != ++sequence || !seq || (revoked ? op != "stop" :
+          (op != "tick" || !(in >> stamp >> remaining) || stamp <= 0 ||
+           !(remaining >= 0 && remaining <= 5))) || !in.eof()) return fail();
+      auto frame = observe(seq, revoked);
+      const auto now = local_time().mono;
+      if (!frame.sample || frame.sample->read_at <= last_read ||
+          (revoked && (frame.active || frame.manual || frame.command || frame.plan)) ||
+          (!revoked && (!frame.active || stamp > now || now-stamp >= 180000000)))
+        return fail();
+      if (!revoked)
+        frame.plan = PlanSample{leg.goal_id, leg.plan_id, leg.revision, stamp, remaining};
+      if (!worker) worker = std::make_unique<Worker>(device, sources, leg, std::move(frame));
+      else if (!worker->submit(seq, std::move(frame))) return fail();
+      std::optional<Receipt> receipt;
+      while (!(receipt = worker->receipt())) {
+        if (local_time().mono-now >= 65000000) return fail();
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+      }
+      const auto & stop = receipt->stop;
+      if (receipt->sequence != seq || stop.goal != leg.goal_id ||
+          stop.navigator != sources.navigator || stop.state == StopState::fault ||
+          stop.last_read_at <= last_read || stop.checked_at-now >= 65000000) return fail();
+      confirmed = stop.state == StopState::confirmed;
+      last_read = stop.last_read_at;
+      std::ostringstream out;
+      out << (confirmed ? "confirmed " : "pending ") << seq << ' ' << stop.zero_ack_at
+          << ' ' << last_read << ' ' << stop.checked_at;
+      if (!reply(out.str())) return fail();
+    }
+  } catch (...) { return fail(); }
+}
+}  // namespace moveit_guard::continuous

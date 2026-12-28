@@ -6,6 +6,7 @@ fingerprint nor repetition by itself establishes physical post geometry.
 """
 from dataclasses import dataclass
 from statistics import median
+from math import inf, isnan
 
 from .field import NEAR_M
 from .occlusion import Scan, wrap
@@ -126,3 +127,107 @@ def evidence(scan: Scan, templates) -> PairEvidence:
         else:
             other.append(i)
     return PairEvidence(near, pairs, tuple(single), tuple(unknown), tuple(other))
+
+
+@dataclass(frozen=True)
+class ShadowPair:
+    """A narrow recurring echo with one missing flank, never free space."""
+    beams: tuple[int, int]
+    missing: tuple[int, ...]
+    template: Template
+
+
+def shadow_pairs(scan: Scan, templates) -> tuple[ShadowPair, ...]:
+    """Use only independently learned two-sided templates, never learn from gaps.
+
+    Require two individual range matches, a bounded one-sided gap and a directly
+    observed far return beyond it. Preserve the gap and all stop evidence.
+    """
+    if len(scan.ranges) * scan.step < 355 or scan.step > ANGLE_DEG:
+        return ()
+    templates = tuple(templates)
+    out = []
+    rays = scan.ranges
+
+    def far(r):
+        return scan.valid(r) and r > NEAR_M
+
+    for i in range(2, len(rays) - 3):
+        a, b = rays[i:i + 2]
+        if not (scan.valid(a) and scan.valid(b) and max(a, b) <= NEAR_M
+                and abs(a - b) <= .012):
+            continue
+        left, right = i-1, i+2
+        if far(rays[left]) == far(rays[right]):
+            continue
+        direction = -1 if far(rays[right]) else 1
+        outer = left if direction < 0 else right
+        gap = []
+        # Report the entire unknown arc. Do not bridge another positive hit,
+        # a partial sweep boundary or more than eight degrees of missing rays.
+        while 0 <= outer < len(rays) and len(gap) * scan.step < 8.:
+            if rays[outer] not in (0., inf) and not isnan(rays[outer]):
+                break
+            gap.append(outer)
+            outer += direction
+        if (not gap or len(gap) * scan.step > 8. or not 0 <= outer < len(rays)
+                or not far(rays[outer])):
+            continue
+        center = wrap(scan.angle(i) + scan.step / 2)
+        matched = [t for t in templates if t.matches(center, a) and t.matches(center, b)]
+        if len(matched) == 1:
+            out.append(ShadowPair((i, i + 1), tuple(sorted(gap)), matched[0]))
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class FixedShadow:
+    """Repeated blind bearings adjacent to a known pair. Not a clearance mask."""
+    template: Template
+    degrees: tuple[int, ...]
+    windows: int
+
+
+def fixed_shadows(scans, templates, *, window=30) -> tuple[FixedShadow, ...]:
+    """Require persistence in every complete window and at least three windows.
+
+    Count at most once per sweep and degree. Do not infer empty rays across
+    partial sweeps, use a missing return as a range, or modify a stop input.
+    """
+    from collections import Counter
+    if type(window) is not int or window < 30:
+        raise ValueError('need at least 30 sweeps per window')
+    if len(scans) < 3*window or len({id(s) for s in scans}) != len(scans):
+        return ()
+    templates = tuple(templates)
+    stable = None
+    blocks = len(scans)//window
+    for start in range(0, blocks*window, window):
+        counts, missing = Counter(), Counter()
+        for scan in scans[start:start+window]:
+            # Missingness and echo frequency are independent. A post can
+            # obscure rays even when its own return is intermittent.
+            if scan.step > ANGLE_DEG or len(scan.ranges)*scan.step < 355:
+                continue
+            empty = set()
+            for i, value in enumerate(scan.ranges):
+                if value not in (0., inf) and not isnan(value):
+                    continue
+                angle = wrap(scan.angle(i))
+                for bearing in range(round(angle)-1, round(angle)+2):
+                    if abs(angle-bearing) <= scan.step/2:
+                        empty.add(int(wrap(bearing)))
+            missing.update(empty)
+            votes = set()
+            for pair in shadow_pairs(scan, templates):
+                for index in pair.missing:
+                    # Only a ray centre within half a beam votes for an integer bearing.
+                    angle = wrap(scan.angle(index))
+                    for bearing in range(round(angle)-1, round(angle)+2):
+                        if abs(angle-bearing) <= scan.step/2:
+                            votes.add((pair.template, int(wrap(bearing))))
+            counts.update(votes)
+        seen = {key for key, count in counts.items() if count >= MIN_FRAMES and missing[key[1]] >= .8*window}
+        stable = seen if stable is None else stable & seen
+    return tuple(FixedShadow(t, tuple(sorted(b for k, b in stable if k == t)), blocks)
+                 for t in templates if any(k == t for k, _ in stable))

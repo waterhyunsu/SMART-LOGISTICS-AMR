@@ -31,7 +31,9 @@ python3 -m pytest -q experiments/classroom_prep/real_field/test_bench_watchdog.p
 
 ### 실차 관제 연동에 남은 계약 [초안-팀합의필요]
 
-[PlannedDriver](../../classroom_prep/real_field/planned_driver.py)와 기체의 `LegWorker`를 잇는 실차 전송 계층은 아직 없다. 다음은 연결 시 지켜야 할 조건이다.
+[PlannedDriver](../../classroom_prep/real_field/planned_driver.py)와 기체의 `LegWorker` 사이에 [LocalWatchdog](../../classroom_prep/real_field/local_watchdog.py)와 [serve_leg](local_link.hpp)를 추가했다. 같은 Linux 호스트에서 상위 프로그램이 넘겨준 전용 AF_UNIX SOCK_SEQPACKET 소켓 쌍만 사용한다. `field_runtime.local_control_session`은 한 목표용이다. 종료 뒤 복귀하려면 새 예약과 별도 연결이 필요하다. 소켓 경로 공개, 자동 승인, TCP 전달은 지원하지 않는다.
+
+C++ 측은 독립적으로 확인한 바인딩과 계획, SDK 및 관측 콜백이 필요하다. 관제 요청은 속도와 승인을 제공하지 않는다. 각 응답 대기는 최대 75ms로 제한한다. 시험용 콜백은 가상 포트 전용이다. [정지 검사](stationary_link.cpp)는 inspect 요청만 처리해 120회 읽고 종료한다. 정지 검사 결과로 제동을 증명할 수 없다. 실차 입력 콜백·감독 프로세스·장치 독립 정지 검증은 미완료이며 기본 브링업에는 연결하지 않는다.
 
 | 관제 | 기체와 대조할 값 |
 |---|---|

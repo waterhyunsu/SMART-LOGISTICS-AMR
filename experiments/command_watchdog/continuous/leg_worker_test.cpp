@@ -5,6 +5,7 @@
 #include "turtlebot3_node/dynamixel_sdk_wrapper.hpp"
 #endif
 #include "leg_worker.hpp"
+#include "local_link.hpp"
 #include "ros_input.hpp"
 #include <iostream>
 #include <poll.h>
@@ -222,6 +223,11 @@ int main(int argc, char **argv) {
 #else
     TestSDK sdk;
 #endif
+    if (std::string(argv[1]) == "link") {
+      return serve_leg(1, "BENCH", sdk, sources, leg, [&](uint64_t seq, bool stopping) {
+        return observe(sdk, seq, !stopping);
+      }) ? 0 : 3;
+    }
     trial(sdk, argv[1]);
     CHECK(sdk.guard_fault == (std::string(argv[1]) != "normal"));
     return 0;

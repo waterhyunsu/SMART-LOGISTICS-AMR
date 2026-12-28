@@ -341,3 +341,19 @@ def control_session(node, watchdog, files, revision, *, directory, radius_m,
                     runtime._planner.abort()
     finally:
         runtime.owner.close()
+
+
+@contextmanager
+def local_control_session(node, channel, files, revision, **settings):
+    """One REAL reservation on an inherited socket. Close on all exit paths.
+
+    The supervisor must start a fresh device-side serve_leg with independently
+    verified inputs for each goal. No connection to the stationary probe or
+    automatic return leg is created here.
+    """
+    from .local_watchdog import LocalWatchdog
+
+    with channel:
+        port = LocalWatchdog(channel, mode='REAL')
+        with control_session(node, port, files, revision, **settings) as session:
+            yield session

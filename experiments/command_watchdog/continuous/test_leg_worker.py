@@ -143,7 +143,7 @@ def check_writes(board, mode):
 
 
 @pytest.fixture(scope='module')
-def staged_worker(tmp_path_factory):
+def sdk_build(tmp_path_factory):
     if os.getenv('MOVEIT_TEST_SDK_LEG') != '1':
         pytest.skip('opt-in single-writer staged SDK PTY test')
     from experiments.command_watchdog.stage_driver import stage
@@ -152,11 +152,29 @@ def staged_worker(tmp_path_factory):
     driver = tmp/'node'
     stage(Path(os.environ['TB3_SOURCE']), driver)
     lib = sdk/'build/linux64'
-    return compile_test(
-        tmp, 'leg_worker_test.cpp', '-DMOVEIT_SDK_PTY', *jazzy(),
+    return lambda source: compile_test(
+        tmp_path_factory.mktemp('sdk_bin'), source, '-DMOVEIT_SDK_PTY', *jazzy(),
         f'-I{driver}/include', f'-isystem{sdk}/include',
         link=[driver/'src/dynamixel_sdk_wrapper.cpp', f'-L{lib}', f'-Wl,-rpath,{lib}',
               '-ldxl_x64_cpp', '-L/opt/ros/jazzy/lib', '-lrcutils'])
+
+
+@pytest.fixture(scope='module')
+def staged_worker(sdk_build):
+    return sdk_build('leg_worker_test.cpp')
+
+
+def test_stationary_link(sdk_build):
+    from experiments.command_watchdog.mock_opencr import MockOpenCR
+    from experiments.classroom_prep.real_field.local_watchdog import inspect_stationary
+    binary = sdk_build('stationary_link.cpp')
+    host, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    with MockOpenCR() as board, host, child, subprocess.Popen(
+            [binary], stdin=board._slave, stdout=child) as proc:
+        child.close()
+        assert inspect_stationary(host, mode='BENCH')[0] == 120
+        assert proc.wait(timeout=2) == 0
+        assert not board.commands
 
 
 @pytest.mark.parametrize('mode', [
@@ -182,3 +200,90 @@ def test_single_writer(staged_worker, mode):
         assert child.returncode == 0, output
         assert not board.drop_next_stop_ack
         check_writes(board, mode)
+
+
+@pytest.mark.parametrize('case', ['normal', 'disconnect', 'late', 'wrong_plan', 'seq', 'wrong_mode'])
+def test_local_link(staged_worker, case):
+    from experiments.command_watchdog.mock_opencr import MockOpenCR
+    from experiments.classroom_prep.real_field.budget_bench import LegBudget, estimate
+    from experiments.classroom_prep.real_field.planned_driver import Binding, Heartbeat
+    from experiments.classroom_prep.real_field.local_watchdog import LocalWatchdog
+
+    host, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    leg = LegBudget('01'+'00'*15, '02'+'00'*15, 'other' if case == 'wrong_plan' else 'synthetic',
+                    1.2, *estimate(1.2), time.monotonic())
+    binding = Binding(leg, b'n'*16)
+    with MockOpenCR() as board, host, child, subprocess.Popen(
+            [staged_worker, 'link'], stdin=board._slave, stdout=child) as proc:
+        child.close()
+        port = LocalWatchdog(host, mode='REAL' if case == 'wrong_mode' else 'BENCH')
+        try:
+            if case in ('wrong_plan', 'wrong_mode'):
+                assert not port.bind(binding)
+                assert proc.wait(timeout=2) == 3
+                assert not any(v or w for _, v, w in board.commands)
+                return
+            assert port.bind(binding)
+            for seq in range(1, 11):
+                # Even a constant observed zero cannot drive this test's independent source.
+                beat = Heartbeat(binding, seq, time.monotonic(), 1.2, (0., 0.))
+                report = port.exchange(beat)
+                assert report and report.seq == seq and report.state == 'pending', seq
+                time.sleep(.02)
+            if case == 'disconnect':
+                port.close()
+            elif case == 'seq':
+                assert port.exchange(beat) is None
+            elif case == 'late':
+                assert port.exchange(Heartbeat(binding, 11, time.monotonic()-.2, 1.2, (0., 0.))) is None
+            else:
+                port.revoke(leg.goal_id)
+                for seq in range(11, 15):
+                    time.sleep(.02)
+                    report = port.stopped(binding, seq)
+                    assert report and report.state == ('confirmed' if seq == 14 else 'pending')
+                assert port.release(binding)
+            assert proc.wait(timeout=2) == (0 if case == 'normal' else 3)
+            check_writes(board, 'close')
+        finally:
+            port.close()
+
+
+def test_planned_driver_to_worker(staged_worker):
+    from types import SimpleNamespace
+    from experiments.command_watchdog.mock_opencr import MockOpenCR
+    from experiments.classroom_prep.real_field.local_watchdog import LocalWatchdog
+    from experiments.classroom_prep.real_field.planned_driver import PlannedDriver, Progress
+    from experiments.classroom_prep.real_field.progress import ProgressFrame, PlanUpdate
+
+    goal, plan = '01'+'00'*15, '02'+'00'*15
+    ticket = SimpleNamespace(goal_uuid=goal, map_revision='synthetic')
+    path = ((0., 0.), (1.2, 0.))
+    host, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    with MockOpenCR() as board, host, child, subprocess.Popen(
+            [staged_worker, 'link'], stdin=board._slave, stdout=child) as proc:
+        child.close()
+        port = LocalWatchdog(host, mode='BENCH')
+        driver = PlannedDriver(port, lambda a, b: True, clock=time.monotonic)
+        try:
+            initial = time.monotonic()
+            update = PlanUpdate(goal, plan, 'synthetic', initial, path)
+            for i in range(1, 11):
+                stamp = time.monotonic()
+                pose = (0., 0., 0.)
+                cmd = (0., 0.) if i < 8 else (.03, .04)
+                frame = ProgressFrame(goal, plan, 'synthetic', initial, i, stamp, pose,
+                                      i, stamp, cmd, pose[:2])
+                assert driver.prepare(Progress(frame, update if i == 1 else None),
+                                      ticket, pose, (1.2, 0., 0.), (plan, path, initial))
+                assert driver.bind(goal, b'n'*16) if i == 1 else driver.advance()
+                time.sleep(.02)
+            driver.revoke(goal)
+            for _ in range(4):
+                time.sleep(.02)
+                assert driver.observe_stop()
+            assert driver.release(goal)
+            assert proc.wait(timeout=2) == 0
+            check_writes(board, 'close')
+        finally:
+            port.close()
