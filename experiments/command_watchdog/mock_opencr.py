@@ -3,6 +3,7 @@
 No hardware port or ROS graph is opened. Logs record packets received, not
 physical motion. Wheel feedback is synthetic, with no dynamics or braking model.
 """
+import math
 import os
 import pty
 import select
@@ -45,7 +46,8 @@ def _status(data=b"", error=0):
 class MockOpenCR:
     """Create a fresh PTY pair in a with block. Pass only board.port to the test."""
 
-    def __init__(self):
+    def __init__(self, *, waffle_geometry=False):
+        self._waffle_geometry = waffle_geometry
         self.commands = []
         self.heartbeats = []
         self.wheels = []
@@ -165,7 +167,14 @@ class MockOpenCR:
                 self.commands.append((now, linear, angular))
                 self._update_wheels(now)
                 if not self.hold_wheels or linear or angular:
-                    self._velocity = (linear * 25 - angular * 3, linear * 25 + angular * 3)
+                    if self._waffle_geometry:
+                        # Match _update_wheels' 8 ticks/s per simulated register unit.
+                        # Waffle Pi, 33 mm radius, 287 mm separation, 4096 ticks/turn.
+                        unit = 8 * math.tau * .033 / 4096
+                        self._velocity = tuple(round((linear + side*.1435*angular)*.01/unit)
+                                               for side in (-1, 1))
+                    else:
+                        self._velocity = (linear * 25 - angular * 3, linear * 25 + angular * 3)
             if address == 19:
                 self.heartbeats.append(time.monotonic())
             memory[address:address + len(data)] = data

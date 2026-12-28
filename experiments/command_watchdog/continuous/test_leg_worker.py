@@ -101,6 +101,7 @@ def exchange(board, request, lose_ack):
 
 
 @pytest.mark.parametrize('mode', [
+    'near', 'blind', 'foreign-command', 'foreign-goal', 'late-nav',
     'normal', 'gap', 'busy', 'interlock', 'silence', 'close', 'ack-loss', 'late',
     'stale-first', 'cancel-wait', 'missing', 'cached',
 ])
@@ -187,6 +188,7 @@ def test_stationary_link(sdk_build):
 
 
 @pytest.mark.parametrize('mode', [
+    'near', 'blind', 'foreign-command', 'foreign-goal', 'late-nav',
     'normal', 'gap', 'missing', 'cached', 'late', 'stale-first', 'silence', 'close', 'ack-loss',
 ])
 def test_single_writer(staged_worker, mode):
@@ -302,3 +304,45 @@ def test_planned_driver_to_worker(staged_worker):
 
 def test_release_snapshot(tmp_path):
     subprocess.run([compile_test(tmp_path, 'release_snapshot_test.cpp')], check=True, timeout=3)
+
+
+@pytest.mark.skipif(os.getenv('MOVEIT_TEST_TWO_LEGS') != '1', reason='~110s PTY endurance trial')
+def test_two_pty_legs(staged_worker):
+    """Fresh PTY per leg, nominal turnaround pose. No localization or Nav2."""
+    from experiments.command_watchdog.mock_opencr import MockOpenCR
+    for direction in ('out75', 'back75'):
+        with MockOpenCR(waffle_geometry=True) as board:
+            proc = subprocess.run([staged_worker, direction], stdin=board._slave,
+                                  timeout=105, text=True, capture_output=True)
+            assert proc.returncode == 0, (direction, proc.stderr)
+            moving = [i for i, (_, v, w) in enumerate(board.commands) if v or w]
+            assert moving[0] >= 7
+            from itertools import groupby
+            phases = [key for key, _ in groupby((v, w) for _, v, w in
+                                                board.commands[moving[0]:moving[-1]+1])]
+            assert phases == ([(3, 0)] if direction == 'out75' else [(0, 10), (3, 0), (0, 10)])
+            end = board.commands[moving[-1]+1][0]
+            straight = sum(b[0] - a[0] for a, b in zip(board.commands, board.commands[1:])
+                           if a[1] == 3)
+            assert 24 < straight < 26
+            assert sum(t > end and not any(pair) for t, *pair in board.wheels) >= 4
+
+
+def test_stationary_creep(sdk_build):
+    from experiments.command_watchdog.mock_opencr import MockOpenCR
+    from experiments.classroom_prep.real_field.local_watchdog import inspect_stationary
+
+    class Creep(MockOpenCR):
+        def _update_wheels(self, now):
+            self._position[1] += 1  # zero velocity register, slowly changing encoder
+            super()._update_wheels(now)
+
+    binary = sdk_build('stationary_link.cpp')
+    host, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    with Creep() as board, host, child, subprocess.Popen(
+            [binary], stdin=board._slave, stdout=child) as proc:
+        child.close()
+        with pytest.raises(ValueError, match='missing stationary response'):
+            inspect_stationary(host, mode='BENCH')
+        assert proc.wait(timeout=2) == 6
+        assert len(board.wheels) == 4 and not board.commands

@@ -6,7 +6,7 @@
 #endif
 #include "leg_worker.hpp"
 #include "local_link.hpp"
-#include "ros_input.hpp"
+#include "nav_frame.hpp"
 #include <iostream>
 #include <poll.h>
 #include <sys/socket.h>
@@ -16,9 +16,9 @@ using namespace std::chrono_literals;
 
 namespace {
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (false)
-const Binding sources{Goal{1}, Gid(16,'v'),
+Binding sources{Goal{1}, Gid(16,'v'),
   {Gid(16,'r'), Gid(16,'j'), Gid(16,'i'), Gid(16,'o')}, Gid(16,'l'), Gid(16,'n')};
-const LegPlan leg{sources.goal, Goal{2}, "synthetic", 1.2};
+LegPlan leg{sources.goal, Goal{2}, "synthetic", 1.2};
 
 #ifdef MOVEIT_SDK_PTY
 using TestSDK = robotis::turtlebot3::DynamixelSDKWrapper;
@@ -65,7 +65,7 @@ struct TestSDK {
 
 #endif
 
-Input observe(TestSDK & sdk, int seq, bool active) {
+Input observe(TestSDK & sdk, int seq, bool active, const std::string & fault = "") {
   const auto t = local_time();
   sdk.read_data_set();
   const ros_input::OpenCRFrame frame(sdk, t.mono, t.wall);
@@ -89,21 +89,78 @@ Input observe(TestSDK & sdk, int seq, bool active) {
   imu.orientation.w = odom.pose.pose.orientation.w = 1;
   odom.pose.pose.position.x = .033 * (joints.position[0] + joints.position[1]) / 2;
 
-  Input input;
-  frame.match(input, joints, imu, odom);
-  input.sources = sources;
-  input.publishers = 1;
-  input.unique_sensors = input.telemetry_ok = input.localized = input.watchdog_ok = true;
-  input.clearance_ok = input.interlocks_ok = true;
-  input.active = active;
-  input.scan = Scan{t.wall, true, 0};
-  if (active) {
-    input.plan = PlanSample{leg.goal_id, leg.plan_id, leg.revision, t.mono,
-                            leg.planned_m - input.sample->x};
-    input.command = Twist{leg.goal_id, sources.sender, sources.navigator, t.wall,
-                          seq < 8 ? 0. : .03, seq < 8 ? 0. : (seq%20 < 10 ? .04 : -.04)};
-    if (seq == 6) input.manual = Approval{leg.goal_id, t.mono, leg.plan_id};
+  // PTY-only reverse leg. Integrate both wheel positions in the same
+  // synthetic world as the outbound leg, starting at its nominal target.
+  const bool returning = leg.goal_id == Goal{3};
+  const double pi = std::acos(-1.);
+  const double travel = odom.pose.pose.position.x;
+  const double yaw = .033 * (joints.position[1] - joints.position[0]) / .287;
+  if (returning) {
+    static double previous = 0, x = .75, y = 0;
+    x += (travel-previous)*std::cos(yaw);
+    y += (travel-previous)*std::sin(yaw);
+    previous = travel;
+    odom.pose.pose.position.x = x;
+    odom.pose.pose.position.y = y;
+    imu.orientation.z = odom.pose.pose.orientation.z = std::sin(yaw/2);
+    imu.orientation.w = odom.pose.pose.orientation.w = std::cos(yaw/2);
   }
+
+  static ros_input::NavFrame receiver(sources);  // one process per leg
+  auto origin = [](char id) {
+    rmw_gid_t from{};
+    std::fill_n(from.data, sizeof(from.data), id);
+    return from;
+  };
+  auto & feedback = receiver.feedback();
+  feedback.capture(frame);
+  feedback.joints(joints, origin('j'));
+  feedback.raw(imu, origin('r'));
+  feedback.odometry(odom, origin('o'));
+  feedback.corrected(imu, origin('i'));
+  sensor_msgs::msg::LaserScan laser;
+  laser.header = joints.header;
+  laser.header.frame_id = "base_scan";
+  laser.angle_increment = 2 * std::acos(-1.) / 360;
+  laser.angle_max = 359 * laser.angle_increment;
+  laser.range_min = .16f;
+  laser.range_max = 6.f;
+  laser.ranges.assign(360, 2.f);
+  if (fault == "near") laser.ranges[305] = .155f;
+  receiver.laser(laser, fault != "blind", origin('l'));
+  Input metadata;
+  metadata.sources = sources;
+  metadata.publishers = 1;
+  metadata.unique_sensors = metadata.localized = metadata.watchdog_ok = true;
+  metadata.clearance_ok = metadata.interlocks_ok = true;
+  metadata.active = active;
+  if (active) {
+    using Status = action_msgs::msg::GoalStatus;
+    static const auto accepted = joints.header.stamp.sec - 1;
+    Status entry;
+    entry.status = Status::STATUS_EXECUTING;
+    entry.goal_info.goal_id.uuid = leg.goal_id;
+    entry.goal_info.stamp.sec = accepted;
+    ros_input::GoalEvidence proof{leg.goal_id, sources.navigator, origin('n'), action_msgs::msg::GoalStatusArray{}};
+    proof.status.status_list.push_back(entry);
+    geometry_msgs::msg::TwistStamped cmd;
+    cmd.header = joints.header;
+    cmd.twist.linear.x = seq < 8 ? 0. : .03;
+    cmd.twist.angular.z = seq < 8 ? 0. : (seq%20 < 10 ? .04 : -.04);
+    if (leg.planned_m == .75) cmd.twist.angular.z = 0;
+    static bool aligning = false;
+    if (returning && travel >= .75) aligning = true;
+    if (returning && seq >= 8 && (yaw < pi || aligning)) {
+      cmd.twist.linear.x = 0;
+      cmd.twist.angular.z = .10;
+    }
+    if (fault == "foreign-goal") proof.status.status_list.front().goal_info.goal_id.uuid[0]++;
+    receiver.velocity(cmd, proof, origin(fault == "foreign-command" ? 'x' : 'v'));
+    if (seq == 6) metadata.manual = Approval{leg.goal_id, t.mono, leg.plan_id};
+  }
+  auto input = receiver.observe(local_time().mono, metadata, !active);
+  if (active) input.plan = PlanSample{leg.goal_id, leg.plan_id, leg.revision, t.mono,
+                                      std::max(0., leg.planned_m - travel)};
   return input;
 }
 
@@ -153,7 +210,14 @@ void trial(TestSDK & sdk, const std::string & mode) {
   accepted(1);
   int seq = 1;
   const int moving_until = mode == "normal" ? 63 : 10;
-  while (seq < moving_until) {
+  const bool straight = leg.planned_m == .75;
+  auto pending = [&] {
+    if (!straight) return seq < moving_until;
+    if (mode == "out75") return latest.sample->x < .75;
+    return latest.sample->x > .002 || std::abs(latest.sample->yaw) > .005;
+  };
+  while (pending()) {
+    CHECK(seq < 4800);
     std::this_thread::sleep_for(20ms);
     ++seq;
     latest = observe(sdk, seq, true);
@@ -175,7 +239,13 @@ void trial(TestSDK & sdk, const std::string & mode) {
     sdk.block = false;
   } else
 #endif
-  if (mode == "missing" || mode == "cached") {
+  if (mode == "near" || mode == "blind") {
+    std::this_thread::sleep_for(20ms);
+    CHECK(driver.submit(seq+1, observe(sdk, seq+1, true, mode)));
+    wait_until(locked);
+    auto receipt = driver.receipt();
+    CHECK(receipt && receipt->reason == Reason::obstacle);
+  } else if (mode == "missing" || mode == "cached") {
     std::this_thread::sleep_for(20ms);
     auto next = observe(sdk, seq+1, true);
     if (mode == "missing") next.sample.reset();
@@ -183,10 +253,10 @@ void trial(TestSDK & sdk, const std::string & mode) {
     CHECK(driver.submit(seq+1, next) == (mode == "cached"));
   } else if (mode == "gap") {
     CHECK(!driver.submit(seq+2, observe(sdk, seq+2, true)));
-  } else if (mode == "interlock") {
+  } else if (mode == "interlock" || mode == "foreign-command" || mode == "foreign-goal") {
     std::this_thread::sleep_for(20ms);
     try {
-      observe(sdk, seq+1, true);
+      observe(sdk, seq+1, true, mode);
       CHECK(false);
     } catch (const std::invalid_argument &) {
       driver.invalidate();
@@ -208,9 +278,26 @@ void trial(TestSDK & sdk, const std::string & mode) {
         CHECK(r->leg.plan_id == leg.plan_id && r->leg.revision == leg.revision);
         CHECK(r->stop.state == (i == 3 ? StopState::confirmed : StopState::pending));
       }
+      if (straight) {
+        if (mode == "out75") CHECK(latest.sample->x >= .75 && latest.sample->x < .755);
+        else CHECK(std::hypot(latest.sample->x, latest.sample->y) < .01 &&
+                   std::abs(latest.sample->yaw) <= .005);
+        return;
+      }
       if (mode == "normal") return;
-      CHECK(mode == "late");
-      CHECK(driver.submit(seq+1, observe(sdk, seq+1, true)));
+      CHECK(mode == "late" || mode == "late-nav");
+      if (mode == "late") {
+        // Exercise the writer independently of the receiver's earlier latch.
+        auto stale = observe(sdk, seq+1, false);
+        stale.active = true;
+        stale.command = latest.command;
+        CHECK(driver.submit(seq+1, stale));
+      } else try {
+        observe(sdk, seq+1, true);
+        CHECK(false);
+      } catch (const std::invalid_argument &) {
+        driver.invalidate();
+      }
     }
   }
   wait_until(locked);
@@ -239,6 +326,16 @@ int main(int argc, char **argv) {
       return serve_leg(1, "BENCH", sdk, sources, leg, [&](uint64_t seq, bool stopping) {
         return observe(sdk, seq, !stopping);
       }) ? 0 : 3;
+    }
+    if (std::string(argv[1]) == "out75" || std::string(argv[1]) == "back75") {
+      if (std::string(argv[1]) == "back75") {
+        sources.goal = leg.goal_id = Goal{3};
+        leg.plan_id = Goal{4};
+      }
+      leg.planned_m = .75;
+      trial(sdk, argv[1]);
+      CHECK(!sdk.guard_fault);
+      return 0;
     }
     trial(sdk, argv[1]);
     CHECK(sdk.guard_fault == (std::string(argv[1]) != "normal"));

@@ -171,3 +171,18 @@ python3 -m experiments.command_watchdog.continuous.pty_timing -q \
 ```
 
 시간 민감 시험은 같은 VM에서 먼저 단독으로 측정하고 병행 부하는 별도 결과로 보관한다. 실패 시 요청·응답 크기, 회차, 가장 최근 읽기와 쓰기 확인 이후의 시간, 독립 프로세스의 관측 공백을 확인한다. `reason`은 `session.hpp`의 Reason 순번이다. SDK 응답 없음과 VM 전체 실행 지연은 함께 일어날 수 있다. 병행 실패를 성공으로 바꾸거나 자동으로 구동 권한을 되살리지 않는다.
+
+### 12월 28일 · 직접 Nav2 입력 준비와 75cm 가상 포트 시험
+
+[NavFrame](nav_frame.hpp)은 한 목표에 고정된 발행자, 실행 중 UUID, 원본 시각, 속도, 스캔과 같은 보드 읽기에서 나온 네 센서 메시지를 검사한다. 새 입력이 이전 입력을 덮어쓰거나 정지 이후 명령이 오면 해당 수신기를 폐기한다. 호출자는 변환 예외 발생 즉시 작업자를 무효화해야 한다. 현재 연결 대상은 가상 포트 시험이다. 실차에서 쓸 구독자·승인·정지 감독 프로세스를 대신하지 않는다.
+
+기존 SDK 가상 포트 환경에서 아래 옵션으로 장기 시험을 실행한다.
+
+```bash
+MOVEIT_TEST_GUARD_PTY=1 MOVEIT_TEST_SDK_LEG=1 MOVEIT_TEST_TWO_LEGS=1 \
+  python3 -m pytest -q experiments/command_watchdog/continuous/test_leg_worker.py
+```
+
+전진 75cm와 복귀에 서로 다른 목표 ID와 새 가상 포트를 사용한다. 복귀 시작은 명목상 도착점이다. 복귀 시 제자리 반 바퀴, 직진, 원래 방향 정렬 순으로 가상 엔코더를 적분한다. 각 구간의 0 응답 이후 정지 표본을 검사한다. 바퀴당 모의 단위는 8 tick/s, 바퀴 반경 33mm, 윤거 287mm를 사용한다. 이 옵션은 PTY에서만 사용한다. 실제 Nav2 경로 추종, 마찰, 제동 거리, 기체의 물리적 복귀 오차는 측정하지 않는다.
+
+[scan_audit](scan_audit.cpp)는 동일한 원본 스캔 변환기로 근접점과 최대 시각 간격을 집계한다. 신뢰하는 동일 세션의 Jazzy LaserScan CDR 앞에 각 메시지의 바이트 수를 little-endian uint32로 붙여 표준 입력으로 전달한다. 여러 기록을 시각 역순으로 이어 붙이지 않는다. 종료 코드 0은 해석 성공만 뜻하며 출력의 motion_authorized는 항상 false다. [재생 시험](test_scan_audit.py)에 빌드와 입력 예시가 있다.
