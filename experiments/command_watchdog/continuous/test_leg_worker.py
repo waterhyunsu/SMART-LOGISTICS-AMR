@@ -101,7 +101,7 @@ def exchange(board, request, lose_ack):
 
 
 @pytest.mark.parametrize('mode', [
-    'near', 'blind', 'foreign-command', 'foreign-goal', 'late-nav',
+    'post', 'near', 'blind', 'foreign-command', 'foreign-goal', 'late-nav',
     'normal', 'gap', 'busy', 'interlock', 'silence', 'close', 'ack-loss', 'late',
     'stale-first', 'cancel-wait', 'missing', 'cached',
 ])
@@ -188,7 +188,7 @@ def test_stationary_link(sdk_build):
 
 
 @pytest.mark.parametrize('mode', [
-    'near', 'blind', 'foreign-command', 'foreign-goal', 'late-nav',
+    'post', 'near', 'blind', 'foreign-command', 'foreign-goal', 'late-nav',
     'normal', 'gap', 'missing', 'cached', 'late', 'stale-first', 'silence', 'close', 'ack-loss',
 ])
 def test_single_writer(staged_worker, mode):

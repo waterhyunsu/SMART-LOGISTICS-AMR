@@ -120,18 +120,28 @@ inline Scan scan(const sensor_msgs::msg::LaserScan & msg, bool independently_cov
       declared < emitted-epsilon || declared > emitted+step+epsilon)
     throw std::invalid_argument("inconsistent scan geometry");
 
-  unsigned hits = 0;
+  unsigned hits = 0, candidates = 0;
   bool has_data = false;
-  for (float r : msg.ranges) {
+  for (size_t i = 0; i < n; ++i) {
+    const float r = msg.ranges[i];
     // Even a positive value below range_min must not become free space.
-    if (r > 0 && r <= .30f) ++hits;
+    if (r > 0 && r <= .30f) {
+      ++hits;
+      // Sensor-frame profile from recurring.post_labels_1228, not a free ray.
+      const double a = std::nearbyint(std::remainder(msg.angle_min + i*step, turn)*360/turn);
+      const double mm = std::nearbyint(double(r)*1000);
+      if ((a >= -58 && a <= -54 && mm >= 155 && mm <= 165) ||
+          (a >= 56 && a <= 59 && mm >= 162 && mm <= 163) ||
+          (a >= 120 && a <= 121 && mm == 164) ||
+          (a >= 122 && a <= 124 && mm >= 192 && mm <= 196)) ++candidates;
+    }
     if (r > 0 && r >= msg.range_min && r <= msg.range_max) has_data = true;
   }
   // Do not derive coverage from an empty near set. Even a full sweep may
   // contain unseen regions. The independent coverage verdict is mandatory.
   const bool usable = independently_covered && has_data && msg.range_min <= .30f &&
                       n * step >= 355./360.*turn && step <= turn/180.+epsilon;
-  return {detail::stamp(msg.header), usable, hits};
+  return {detail::stamp(msg.header), usable, hits, candidates};
 }
 
 struct BoardRead {

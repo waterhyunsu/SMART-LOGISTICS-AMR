@@ -42,7 +42,7 @@ def test_replay_keeps_subminimum(audit):
     result = audit(record(1, .155)+record(2)+record(3, .30)+record(5, float('inf')))
     assert result.returncode == 0
     assert json.loads(result.stdout) == dict(motion_authorized=False, frames=4, near_frames=2,
-                                             points=2, longest_without_hit=1, max_gap_ns=2)
+                                             post_candidates=0, post_only=0, points=2, longest_without_hit=1, max_gap_ns=2)
 
 
 def test_reject_unordered_or_truncated(audit):
@@ -50,3 +50,21 @@ def test_reject_unordered_or_truncated(audit):
                  record(1, frame='odom'), b'\\xff'*4):
         result = audit(data)
         assert result.returncode == 2 and not result.stdout
+
+
+def test_controller_matches_stationary_profile(audit):
+    from experiments.lidar_occlusion.occlusion import Scan
+    from experiments.lidar_occlusion.recurring import post_labels_1228
+
+    for index in (302, 305, 306, 56, 59, 120, 121, 122, 124, 125):
+        for value in (.155, .162, .164, .174, .182, .195, .25, .74):
+            msg = cdr.deserialize_message(record(1)[4:], sensor.LaserScan)
+            msg.ranges[index] = value
+            expected = post_labels_1228(Scan.from_laserscan(msg))
+            payload = cdr.serialize_message(msg)
+            result = audit(struct.pack('<I', len(payload)) + payload)
+            assert result.returncode == 0
+            report = json.loads(result.stdout)
+            assert report['post_candidates'] == report['post_only'] == len(expected)
+            assert report['points'] == int(value <= .30)
+            assert not report['motion_authorized']

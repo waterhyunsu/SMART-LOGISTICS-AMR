@@ -159,6 +159,9 @@ void vetoes() {
   veto([](Input& i){ i.clearance_ok=false; }, Reason::obstacle);
   veto([](Input& i){ i.scan->coverage_ok=false; }, Reason::obstacle);
   veto([](Input& i){ i.scan->raw_near_hits=1; }, Reason::obstacle);
+  veto([](Input& i){ i.scan->raw_near_hits=i.scan->post_candidates=1; }, Reason::post_unverified);
+  veto([](Input& i){ i.scan->raw_near_hits=2; i.scan->post_candidates=1; }, Reason::obstacle);
+  veto([](Input& i){ i.scan->post_candidates=1; }, Reason::sensor);
   veto([](Input& i){ i.ack--; }, Reason::ack);
   veto([](Input& i){ i.ack_at=0; }, Reason::ack);
   veto([](Input& i){ i.telemetry_ok=false; }, Reason::sensor);

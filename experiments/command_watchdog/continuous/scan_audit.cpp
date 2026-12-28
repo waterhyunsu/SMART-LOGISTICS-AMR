@@ -9,6 +9,7 @@ int main() try {
   using Laser = sensor_msgs::msg::LaserScan;
   rclcpp::Serialization<Laser> decode;
   int64_t last = 0, max_gap = 0;
+  size_t candidates = 0, post_only = 0;
   size_t frames = 0, close = 0, points = 0, run = 0, longest = 0;
   while (std::cin.peek() != EOF) {
     unsigned char h[4];
@@ -27,12 +28,15 @@ int main() try {
     last = s.stamp;
     ++frames;
     points += s.raw_near_hits;
+    candidates += s.post_candidates;
+    if (s.raw_near_hits && s.post_candidates == s.raw_near_hits) ++post_only;
     if (s.raw_near_hits) {++close; run = 0;}
     else longest = std::max(longest, ++run);
   }
   if (!frames || std::cin.bad()) return 2;
   std::cout << R"({"motion_authorized":false,"frames":)" << frames
             << R"(,"near_frames":)" << close << R"(,"points":)" << points
+            << R"(,"post_candidates":)" << candidates << R"(,"post_only":)" << post_only
             << R"(,"longest_without_hit":)" << longest
             << R"(,"max_gap_ns":)" << max_gap << "}\n";
   return 0;  // Parsed successfully. No coverage decision.

@@ -126,7 +126,8 @@ Input observe(TestSDK & sdk, int seq, bool active, const std::string & fault = "
   laser.range_min = .16f;
   laser.range_max = 6.f;
   laser.ranges.assign(360, 2.f);
-  if (fault == "near") laser.ranges[305] = .155f;
+  if (fault == "near" || fault == "post") laser.ranges[305] = .155f;
+  if (fault == "near") laser.ranges[304] = .25f;
   receiver.laser(laser, fault != "blind", origin('l'));
   Input metadata;
   metadata.sources = sources;
@@ -239,12 +240,12 @@ void trial(TestSDK & sdk, const std::string & mode) {
     sdk.block = false;
   } else
 #endif
-  if (mode == "near" || mode == "blind") {
+  if (mode == "post" || mode == "near" || mode == "blind") {
     std::this_thread::sleep_for(20ms);
     CHECK(driver.submit(seq+1, observe(sdk, seq+1, true, mode)));
     wait_until(locked);
     auto receipt = driver.receipt();
-    CHECK(receipt && receipt->reason == Reason::obstacle);
+    CHECK(receipt && receipt->reason == (mode == "post" ? Reason::post_unverified : Reason::obstacle));
   } else if (mode == "missing" || mode == "cached") {
     std::this_thread::sleep_for(20ms);
     auto next = observe(sdk, seq+1, true);
