@@ -124,3 +124,34 @@ A의 BENCH에서 같은 목표와 상태 발행자에 대한 정지 결과를 �
 - `"$work/route_budget" --estimate 4.5`는 `Session`과 같은 산식으로 예산 JSON을 출력한다. 6.65rad 회전 제한은 두 시도 방식 모두 유지한다. 경로를 임의 분할하거나 정지·재승인을 생략하지 않는다. 이 시험은 Nav2나 드라이버를 실행하지 않으며 통과 결과는 현장 허용값으로 사용할 수 없다.
 
 합성 시각 및 응답을 사용한다. 실제 목표 도착, 무선·직렬 장애 시 제동, 감시 프로세스 정지, 기구 여유는 실물 검증 전이다.
+
+### 구간 감시기와 SDK를 한 쓰기 경로로 검증
+
+기본 socketpair 시험에 더해, 별도 빌드의 Jazzy SDK 래퍼가 MockOpenCR의
+새 PTY만 읽고 쓰는 경로를 검사한다. `LegWorker → DriverCycle → write_guarded`
+하나만 사용한다. 같은 장치에 C의 별도 OpenCrBridge 작업자를 같이 띄우지 않는다.
+실차 드라이버의 쓰기 권한 전환이나 장치 독립 제동을 검증하는 시험은 아니다.
+
+Jazzy 환경에서 저장소 루트를 기준으로 `TB3_SOURCE`는 해시 검사를 통과하는
+turtlebot3_node 소스 폴더, `DXL_CPP`는 linux64 라이브러리를 빌드한
+DynamixelSDK의 c++ 폴더로 지정한다. 원본 드라이버는 수정하지 않는다.
+
+```bash
+MOVEIT_TEST_SDK_LEG=1 python3 -m pytest -q \
+  experiments/command_watchdog/continuous/test_leg_worker.py -k single_writer
+```
+
+정상 조건은 비영 명령 56회, 1초 초과 갱신, 철회 후 0 응답과 새 양륜 정지
+표본 4개를 확인한다. 나머지 8개는 순번 건너뜀, 표본 누락·재사용, 정지 후
+재입력, 만료된 첫 표본, 입력 단절, 종료와 정지 응답 유실이다. 정상 동작의
+시간 초과는 실패로 보존한다. ROS 센서와 진행량은 합성 입력이다.
+
+간헐적 응답 누락을 조사할 때는 같은 시험 환경에서 아래처럼 별도 프로세스로
+호스트 지연을 대조할 수 있다. 5ms마다 깨어나 15ms 초과 간격 또는 2ms 초과
+시계 편차를 기록한다. 시험 실패 구간과 겹친 시각을 표시하며 pytest의 실패
+코드는 유지한다. 겹친 시간만으로 SDK 오류나 기체의 고장 원인을 단정하지 않는다.
+
+```bash
+MOVEIT_TEST_SDK_LEG=1 python3 -m experiments.command_watchdog.continuous.pty_timing \
+  -q experiments/command_watchdog/continuous/test_leg_worker.py -k single_writer
+```

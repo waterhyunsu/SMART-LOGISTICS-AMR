@@ -10,7 +10,7 @@ import signal
 import threading
 import subprocess
 from tempfile import TemporaryDirectory
-from time import monotonic, time_ns
+from time import monotonic, thread_time, time_ns
 from uuid import uuid4
 
 from .isolation import require_isolation
@@ -111,6 +111,28 @@ class Paths:
                         for goal in required))
 
 
+@contextmanager
+def observe_gc(session):
+    """Measure collections during navigation without changing the GC policy."""
+    start = None
+
+    def observe(phase, info):
+        nonlocal start
+        if phase == 'start':
+            start = monotonic()
+        elif phase == 'stop' and start is not None:
+            duration = milliseconds(monotonic() - start)
+            if duration > session.timing.get('max_gc_ms', 0.):
+                session.timing.update(max_gc_ms=duration, peak_gc_generation=info['generation'])
+            start = None
+
+    gc.callbacks.append(observe)
+    try:
+        yield
+    finally:
+        gc.callbacks.remove(observe)
+
+
 def guarded_spin(session, spin, now, zero):
     """Bound the requested wait and recheck after synchronous callbacks."""
     if not session.started or session.reason:
@@ -120,11 +142,26 @@ def guarded_spin(session, spin, now, zero):
     if not session.check(wall, sim, phase='before_spin'):
         zero()
         return
+    cpu = thread_time()
     spin(session.wait_budget(wall, sim))
     end = monotonic()
-    session.timing['spin_ms'] = milliseconds(end - wall)
-    if not session.reason and not session.check(end, now(), phase='post_spin'):
+    after = now()
+    # The deadline check and stop take precedence over diagnostics.
+    if not session.reason and not session.check(end, after, phase='post_spin'):
         zero()
+    timing = session.timing
+    timing['spin_ms'] = milliseconds(end - wall)
+    if timing['spin_ms'] > timing.get('max_spin_ms', 0.):
+        timing.update(max_spin_ms=timing['spin_ms'],
+                      peak_spin_cpu_ms=milliseconds(thread_time() - cpu),
+                      peak_spin_sim_ms=milliseconds(after - sim))
+    previous_wall, previous_sim = session.clock_observed or (wall, sim)
+    gap = milliseconds(end - previous_wall)
+    timing['max_clock_gap_ms'] = max(timing.get('max_clock_gap_ms', 0.), gap)
+    if after != previous_sim:
+        session.clock_observed = end, after
+    elif session.clock_observed is None:
+        session.clock_observed = previous_wall, previous_sim
 
 
 @contextmanager
@@ -358,7 +395,8 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
             raise RuntimeError('invalid or repeated NavigateToPose goal ID')
         goal_ids.add(identifier)
         result = handle.get_result_async()
-        wait(lambda: result.done() or session.reason, session.goal_timeout + 3, 'motion')
+        with observe_gc(session):
+            wait(lambda: result.done() or session.reason, session.goal_timeout + 3, 'motion')
         stopped_at = monotonic()
         session.stop('result')
         session.stopped = 0

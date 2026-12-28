@@ -46,8 +46,7 @@ async def _link(port, token, mode, revision, database, e_navigation):
                                      transport=transport, trust_env=False) as client:
             yield client
         return
-    # #61 is a separate E branch. Injection is explicit; an incompatible E module
-    # must never silently switch to a mock or a different upstream.
+    # An incompatible E module must never silently switch to another upstream.
     db = import_module('.db', e_navigation.__package__).Database(database)
     remote = e_navigation.HttpNavigationClient(transport.base_url, transport=transport)
     try:

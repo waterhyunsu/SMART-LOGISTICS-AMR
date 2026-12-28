@@ -121,3 +121,17 @@ def test_read_archive_and_reject_inconsistent_metadata(tmp_path):
                     [*rows, dict(end, no_clock_or_cmd_publisher=False)]):
         with pytest.raises(ValueError):
             read(invalid)
+
+
+def test_completion_delay_boundaries_do_not_count_one_interval_twice():
+    points = [Event('/odom', n*MS, n*MS, n*MS) for n in (1000, 1095, 1145, 1245)]
+    first, second, third, fourth = points
+    stats = pair_schedule(points, [(first, 920*MS), (second, 970*MS),
+                                  (third, 1140*MS), (fourth, 1240*MS)])
+    assert stats['compared_intervals'] == 3
+    assert stats['max_completion_gap_ms'] == 100
+    assert stats['single_delay_ms']['0'] == {
+        'previous_expired': 0, 'gap_at_least_100ms': 1, 'either': 1}
+    assert stats['single_delay_ms']['5'] == {
+        'previous_expired': 2, 'gap_at_least_100ms': 2, 'either': 3}
+    assert stats['expired'] == 0  # injected delays never alter measured results

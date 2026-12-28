@@ -39,7 +39,7 @@ class Stand(Virtual):
     def ns(self):
         return round(self.t*1e9)
 
-    def update(self, *, x=0., near=False):
+    def update(self, *, x=0., yaw=0., near=False):
         self.seq += 1
         self.t += .048
         challenge = self.live.begin_probe()
@@ -47,6 +47,8 @@ class Stand(Virtual):
         self.live.end_probe(challenge, self.ns()-1_000_000, self.ns()-1_000_000)
         rows = messages(self.ns()-5_000_000)
         rows['/odom'].pose.pose.position.x = x
+        angle = rows['/odom'].pose.pose.orientation
+        angle.z, angle.w = math.sin(yaw / 2), math.cos(yaw / 2)
         if near:
             rows['/scan'].ranges[1] = .16
         for topic, msg in rows.items():
@@ -54,7 +56,7 @@ class Stand(Virtual):
         data = grid()
         self.stamp(data)
         self.live.grid(data, GRID, revision=self.revision, layer='raw_occupancy')
-        self.obs = initial_observation(self.t, self.revision, (x, 0., 0.))
+        self.obs = initial_observation(self.t, self.revision, (x, 0., yaw))
         if self.nav.goal_id:
             self.obs = replace(self.obs, goal_id=self.nav.goal_id)
 
@@ -73,8 +75,8 @@ class Stand(Virtual):
         self.path.poses[-1].pose.position.x = 1.029
         self.path.poses[-1].pose.position.y = 0.
 
-    def issue(self, speed=0., **kw):
-        issued = runtime.Issued(self.goal, self.seq, self.t, (speed, 0.))
+    def issue(self, speed=0., turn=0., **kw):
+        issued = runtime.Issued(self.goal, self.seq, self.t, (speed, turn))
         self.live.step(self.obs, issued=issued, **kw)
 
     def start(self):
@@ -331,3 +333,115 @@ def test_output_with_shared_gid_cannot_be_pinned(rig, other):
     rig.update()
     rig.live.step(rig.obs)
     assert not rig.live.owner.context()['waypoints']
+
+
+def test_e_http_real_round_trip_without_ros_or_devices(tmp_path, monkeypatch):
+    """Real E routes and Nav2Transport, with the action client and sensors simulated."""
+    from concurrent.futures import Future
+    import sqlite3
+
+    import rclpy.action
+    from action_msgs.msg import GoalStatus
+    from builtin_interfaces.msg import Time
+    from nav2_msgs.action import NavigateToPose
+
+    from . import nav2_transport
+
+    rig = Stand()
+    distance = 1.029
+    files, rig.revision = packet(tmp_path/'input',
+                                 extra={**EXTRA, 'G2': dict(x=distance, y=0., yaw=0.)})
+    monkeypatch.setattr(runtime, 'time', SimpleNamespace(monotonic_ns=rig.ns, time_ns=rig.ns))
+    monkeypatch.setattr(nav2_transport, 'time', SimpleNamespace(monotonic=lambda: rig.t))
+    status = SimpleNamespace(endpoint_gid=b'n'*16)
+    node = rig.node
+    node.get_publishers_info_by_topic.side_effect = lambda name: [
+        rig.output if name == '/cmd_vel' else status]
+    node.count_services.return_value = 1
+    node.resolve_topic_name.return_value = '/navigate_to_pose'
+    node.get_clock.return_value.now.return_value.to_msg.return_value = Time(sec=10)
+    client = Mock()
+    client.server_is_ready.return_value = True
+    monkeypatch.setattr(rclpy.action, 'ActionClient', lambda *a: client)
+
+    def leg(target, start, end):
+        prepare(rig.client, target, rig.revision).raise_for_status()
+        rig.proposal = rig.live.pending()
+        assert action(rig.client, rig.proposal).status_code == 409
+        plan = rig.stamp(path())
+        for pose, x in zip(plan.poses, (start, end)):
+            rig.stamp(pose)
+            pose.pose.position.x = x
+            pose.pose.orientation.z, pose.pose.orientation.w = 0., 1.
+        receipt = rig.live.approve(rig.proposal, plan, PLANNER).result(timeout=5)
+        assert receipt['state'] == 'ACCEPTED'
+        rig.goal = receipt['goal_uuid']
+        accepted = client.send_goal_async.return_value = Future()
+        rig.update(x=start)
+        rig.obs = replace(rig.obs, goal_id=None)
+        rig.issue()
+        (goal,), kwargs = client.send_goal_async.call_args
+        assert isinstance(goal, NavigateToPose.Goal) and goal.pose.pose.position.x == end
+        uid = kwargs['goal_uuid']
+        assert bytes(uid.uuid).hex() == rig.goal
+        handle = Mock(accepted=True, goal_id=uid)
+        result = handle.get_result_async.return_value = Future()
+        accepted.set_result(handle)
+        rig.update(x=start)
+        rig.issue()
+        assert rig.client.get(ROOT).json()['receipt']['state'] == 'NAVIGATING'
+
+        def rotate(x, direction):
+            # One synthetic half-turn in 629 frames of 50 ms.
+            for i in range(629):
+                yaw = math.pi * (i if direction > 0 else 629-i) / 629
+                rig.update(x=x, yaw=yaw)
+                rig.issue(turn=direction * math.pi / (629*.05))
+
+        if target == 'HOME':
+            rotate(start, 1)
+        for i in range(686):
+            rig.update(x=start+(end-start)*i/686, yaw=math.pi if target == 'HOME' else 0.)
+            rig.issue(.03)
+        if target == 'HOME':
+            rotate(end, -1)
+        rig.update(x=end)
+        rig.issue()
+        assert rig.revoked and not rig.released
+        result.set_result(NavigateToPose.Impl.GetResultService.Response(
+            status=GoalStatus.STATUS_SUCCEEDED))
+        for _ in range(50):
+            rig.update(x=end)
+            rig.live.step(rig.obs)
+            if rig.state() == 'ARRIVED':
+                break
+        assert rig.released and rig.state() == 'ARRIVED'
+        assert rig.client.get(ROOT).json()['receipt']['state'] == 'ARRIVED'
+        return rig.proposal.command_id, rig.goal
+
+    with runtime.control_session(
+            node, rig, files, rig.revision, directory=tmp_path, radius_m=.04,
+            sensor_gids=SOURCES, grid_gid=GRID, planner_gid=PLANNER) as (rig.live, (port, key)):
+        rig.nav = rig.live._transport
+        with httpx.Client(base_url=f'http://127.0.0.1:{port}', trust_env=False,
+                          headers={'Authorization': 'Bearer ' + key}) as rig.client:
+            rig.update()
+            rig.live.step(rig.obs)
+            assert rig.client.get(ROOT).json()['context']['mode'] == 'REAL'
+            first = leg('G2', 0., distance)
+            assert rig.client.get(ROOT).json()['context']['waypoints'] == ['HOME']
+            # Receipt alone does not release the previous observation's UUID.
+            assert not rig.live.owner.can_plan('HOME')
+            rig.update(x=distance)
+            rig.live.step(replace(rig.obs, goal_id=None))
+            assert rig.live.owner.can_plan('HOME')
+            # The virtual board relinquished the first binding.
+            rig.revoked = rig.released = False
+            del rig.halt
+            second = leg('HOME', distance, 0.)
+            assert first[0] != second[0] and first[1] != second[1]
+            assert client.send_goal_async.call_count == 2
+            assert rig.client.get(ROOT).json()['context']['waypoints'] == []
+    with sqlite3.connect(tmp_path/'operator.db') as db:
+        assert db.execute('SELECT waypoint_id, attempts, state FROM nav_commands ORDER BY rowid'
+                          ).fetchall() == [('G2', 1, 'ARRIVED'), ('HOME', 1, 'ARRIVED')]

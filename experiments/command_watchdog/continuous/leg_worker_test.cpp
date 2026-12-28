@@ -1,5 +1,9 @@
-// No port paths. The Python fixture owns the private MockOpenCR and relays
-// synchronous register reads and guarded writes over its local socketpair.
+// The fixture owns a fresh PTY. No caller-supplied device paths.
+// Default socket relay or opt-in staged SDK. Only LegWorker owns writes.
+#ifdef MOVEIT_SDK_PTY
+#include <unistd.h>
+#include "turtlebot3_node/dynamixel_sdk_wrapper.hpp"
+#endif
 #include "leg_worker.hpp"
 #include "ros_input.hpp"
 #include <iostream>
@@ -15,6 +19,9 @@ const Binding sources{Goal{1}, Gid(16,'v'),
   {Gid(16,'r'), Gid(16,'j'), Gid(16,'i'), Gid(16,'o')}, Gid(16,'l'), Gid(16,'n')};
 const LegPlan leg{sources.goal, Goal{2}, "synthetic", 1.2};
 
+#ifdef MOVEIT_SDK_PTY
+using TestSDK = robotis::turtlebot3::DynamixelSDKWrapper;
+#else
 struct TestSDK {
   std::atomic<bool> guard_fault{false};
   std::atomic<bool> block{false}, waiting{false};
@@ -54,6 +61,8 @@ struct TestSDK {
     return result;
   }
 };
+
+#endif
 
 Input observe(TestSDK & sdk, int seq, bool active) {
   const auto t = local_time();
@@ -140,6 +149,7 @@ void trial(TestSDK & sdk, const std::string & mode) {
   }
   wait_until([&] {return driver.healthy();});
   if (mode == "close") return;
+#ifndef MOVEIT_SDK_PTY
   if (mode == "busy" || mode == "cancel-wait") {
     std::this_thread::sleep_for(20ms);
     sdk.block = true;
@@ -150,7 +160,9 @@ void trial(TestSDK & sdk, const std::string & mode) {
     if (mode == "busy") CHECK(!driver.submit(seq+2, latest));
     else driver.revoke();
     sdk.block = false;
-  } else if (mode == "missing" || mode == "cached") {
+  } else
+#endif
+  if (mode == "missing" || mode == "cached") {
     std::this_thread::sleep_for(20ms);
     auto next = observe(sdk, seq+1, true);
     if (mode == "missing") next.sample.reset();
@@ -194,12 +206,22 @@ void trial(TestSDK & sdk, const std::string & mode) {
 }  // namespace
 
 int main(int argc, char **argv) {
+#ifdef MOVEIT_SDK_PTY
+  const char * name = ttyname(STDIN_FILENO);
+  if (argc != 2 || !name || std::string(name).rfind("/dev/pts/", 0) != 0) return 2;
+#else
   int type = 0, family = 0;
   socklen_t size = sizeof(int);
   if (argc != 2 || getsockopt(0, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_SEQPACKET ||
       getsockopt(0, SOL_SOCKET, SO_DOMAIN, &family, &size) || family != AF_UNIX) return 2;
+#endif
   try {
+#ifdef MOVEIT_SDK_PTY
+    TestSDK sdk({name, 200, 1000000, 2.0f});
+    sdk.init_read_memory(10, 172);
+#else
     TestSDK sdk;
+#endif
     trial(sdk, argv[1]);
     CHECK(sdk.guard_fault == (std::string(argv[1]) != "normal"));
     return 0;

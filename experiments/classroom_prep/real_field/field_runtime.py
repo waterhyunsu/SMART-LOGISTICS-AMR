@@ -314,7 +314,12 @@ class FieldRuntime:
 @contextmanager
 def control_session(node, watchdog, files, revision, *, directory, radius_m,
                     sensor_gids, grid_gid, planner_gid, planner_status_gid=None, e_navigation=None):
-    """Yield the local owner and the operator login. Never log the login."""
+    """Serve the E navigation routes in-process. Never fall back to MOCK or A-only."""
+    if e_navigation is None:
+        # Resolve the merged E module before opening the owner or binding ports.
+        # Import only the route adapter, not E's app or its demo endpoints.
+        from web_control.app import navigation as e_navigation
+
     root = Path(directory)
     if (not root.is_dir() or root.is_symlink() or root.stat().st_mode & 0o077
             or any((p/'.git').exists() for p in (root.resolve(), *root.resolve().parents))):

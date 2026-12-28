@@ -11,11 +11,11 @@ import time
 import pytest
 
 
-def compile_test(directory, source, *args):
+def compile_test(directory, source, *args, link=()):
     exe = directory / 'probe'
     subprocess.run(['g++', '-std=c++17', '-pthread', '-Wall', '-Wextra', '-Werror', '-pedantic',
                     '-fsanitize=undefined', '-fno-sanitize-recover=all', *args,
-                    Path(__file__).with_name(source), '-o', exe], check=True)
+                    Path(__file__).with_name(source), *link, '-o', exe], check=True)
     return exe
 
 
@@ -61,11 +61,14 @@ def test_virtual_leg(leg, end):
 def worker(tmp_path_factory):
     if os.getenv('MOVEIT_TEST_GUARD_PTY') != '1':
         pytest.skip('opt-in Jazzy PTY timing test')
+    return compile_test(tmp_path_factory.mktemp('worker'), 'leg_worker_test.cpp', *jazzy())
+
+
+def jazzy():
     names = ('action_msgs unique_identifier_msgs geometry_msgs nav_msgs sensor_msgs std_msgs '
              'builtin_interfaces rmw rcutils rosidl_runtime_cpp rosidl_runtime_c '
              'rosidl_typesupport_interface').split()
-    return compile_test(tmp_path_factory.mktemp('worker'), 'leg_worker_test.cpp',
-                        *(f'-I/opt/ros/jazzy/include/{n}' for n in names))
+    return [f'-I/opt/ros/jazzy/include/{n}' for n in names]
 
 
 def exchange(board, request, lose_ack):
@@ -119,17 +122,63 @@ def test_worker(worker, mode):
                 host.sendall(exchange(board, request, lose))
             assert p.wait(timeout=2.) == 0, p.stderr.read()
         assert lost == (mode == 'ack-loss')
-        active = [i for i, (_, v, w) in enumerate(board.commands) if v or w]
-        if mode == 'stale-first':
-            assert board.commands and not active
-            return
-        assert active and min(active) >= 7 and max(active) + 1 < len(board.commands)
-        assert len(active) == (56 if mode == 'normal' else 3)
-        assert all((v, abs(w)) == (3, 4) for _, v, w in board.commands[min(active):max(active)+1])
-        first_zero = board.commands[max(active)+1][0]
-        if mode == 'normal':
-            assert first_zero - board.commands[min(active)][0] > 1.
-            stopped = sum(t > first_zero and not any(wheels) for t, *wheels in board.wheels)
-            assert stopped >= 4
-        if mode == 'silence':
-            assert first_zero - board.commands[max(active)][0] < .18
+        check_writes(board, mode)
+
+
+def check_writes(board, mode):
+    active = [i for i, (_, v, w) in enumerate(board.commands) if v or w]
+    if mode == 'stale-first':
+        assert board.commands and not active
+        return
+    assert active and min(active) >= 7 and max(active) + 1 < len(board.commands)
+    assert len(active) == (56 if mode == 'normal' else 3)
+    assert all((v, abs(w)) == (3, 4) for _, v, w in board.commands[min(active):max(active)+1])
+    first_zero = board.commands[max(active)+1][0]
+    if mode == 'normal':
+        assert first_zero - board.commands[min(active)][0] > 1.
+        stopped = sum(t > first_zero and not any(wheels) for t, *wheels in board.wheels)
+        assert stopped >= 4
+    if mode == 'silence':
+        assert first_zero - board.commands[max(active)][0] < .18
+
+
+@pytest.fixture(scope='module')
+def staged_worker(tmp_path_factory):
+    if os.getenv('MOVEIT_TEST_SDK_LEG') != '1':
+        pytest.skip('opt-in single-writer staged SDK PTY test')
+    from experiments.command_watchdog.stage_driver import stage
+    tmp = tmp_path_factory.mktemp('single_writer')
+    sdk = Path(os.environ['DXL_CPP']).resolve()
+    driver = tmp/'node'
+    stage(Path(os.environ['TB3_SOURCE']), driver)
+    lib = sdk/'build/linux64'
+    return compile_test(
+        tmp, 'leg_worker_test.cpp', '-DMOVEIT_SDK_PTY', *jazzy(),
+        f'-I{driver}/include', f'-isystem{sdk}/include',
+        link=[driver/'src/dynamixel_sdk_wrapper.cpp', f'-L{lib}', f'-Wl,-rpath,{lib}',
+              '-ldxl_x64_cpp', '-L/opt/ros/jazzy/lib', '-lrcutils'])
+
+
+@pytest.mark.parametrize('mode', [
+    'normal', 'gap', 'missing', 'cached', 'late', 'stale-first', 'silence', 'close', 'ack-loss',
+])
+def test_single_writer(staged_worker, mode):
+    from experiments.command_watchdog.mock_opencr import MockOpenCR
+    with MockOpenCR() as board:
+        with subprocess.Popen([staged_worker, mode], stdin=board._slave,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as child:
+            try:
+                if mode == 'ack-loss':
+                    deadline = time.monotonic() + 3
+                    while not any(v or w for _, v, w in board.commands):
+                        assert child.poll() is None and time.monotonic() < deadline
+                        time.sleep(.002)
+                    board.drop_next_stop_ack = True
+                output, _ = child.communicate(timeout=6)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+        assert child.returncode == 0, output
+        assert not board.drop_next_stop_ack
+        check_writes(board, mode)

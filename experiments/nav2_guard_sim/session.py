@@ -58,6 +58,7 @@ class Session:
         self.accepted_at = None
         self.reason = None
         self.timing = {}
+        self.clock_observed = None
 
     def stop(self, reason, **details):
         if not self.reason:

@@ -5,7 +5,7 @@ request until the synthetic exercise ends. No controller or velocity publisher.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 import math
 from pathlib import Path
 import tempfile
@@ -83,20 +83,34 @@ def _preview(request, stamp):
     return Path(header=a.header, poses=[a, b])
 
 
-def _planner(b):
-    import rclpy
+@contextmanager
+def _client_loop(node):
+    """Register once for planning and both legs. Never spin the planner node here."""
+    from rclpy.executors import SingleThreadedExecutor
+    executor = SingleThreadedExecutor(context=node.context)
+    try:
+        if not executor.add_node(node):
+            raise RuntimeError('bench client could not join executor')
+        try:
+            yield executor.spin_once
+        finally:
+            executor.remove_node(node)
+    finally:
+        executor.shutdown()
+
+
+def _planner(b, spin):
     status = b.node.resolve_topic_name('/compute_path_to_pose') + '/_action/status'
     end = time.monotonic()+5.
     while time.monotonic() < end:
         pubs = b.node.get_publishers_info_by_topic(status)
         if len(pubs) == 1:
             return PlanRequest(b.node, bytes(pubs[0].endpoint_gid))
-        rclpy.spin_once(b.node, timeout_sec=.01)
+        spin(timeout_sec=.01)
     raise RuntimeError('missing planner')
 
 
-def _leg(b, child, owner, port, console, api, worker, planner, name, *, interrupt):
-    import rclpy
+def _leg(b, child, owner, port, console, api, worker, planner, name, *, interrupt, spin):
     from nav_msgs.msg import Odometry
 
     point = POINTS[name]
@@ -129,7 +143,7 @@ def _leg(b, child, owner, port, console, api, worker, planner, name, *, interrup
         raise RuntimeError('wrong pending request')
     plan_id = planner.begin(intent, point)
     while (result := planner.poll()) is None:
-        rclpy.spin_once(b.node, timeout_sec=.002)
+        spin(timeout_sec=.002)
     path, stamp = read_action_path(result.path, time.time_ns(), time.monotonic_ns())
     if result.proposal != intent or path != (pose[:2], point[:2]):
         raise RuntimeError('preview does not match proposal')
@@ -144,7 +158,7 @@ def _leg(b, child, owner, port, console, api, worker, planner, name, *, interrup
                 break
         if time.monotonic()-stamp >= .18:
             raise RuntimeError('local reservation unavailable')
-        rclpy.spin_once(b.node, timeout_sec=.002)
+        spin(timeout_sec=.002)
     if ticket.command_id != intent.command_id or ticket.goal_uuid == plan_id:
         raise RuntimeError('unrelated reservation')
     goal = ticket.goal_uuid
@@ -154,10 +168,16 @@ def _leg(b, child, owner, port, console, api, worker, planner, name, *, interrup
     previous = ZERO
     next_tick = time.monotonic()
     last_tick, longest = next_tick, 0.
+    peak_spin = peak_cpu = 0.
+    peak_observe = observe_cpu = peak_lookup = 0.
     cancellation = None
     while time.monotonic() - stamp < 125:
         while (remaining := next_tick - time.monotonic()) > 0:
-            rclpy.spin_once(b.node, timeout_sec=min(.01, remaining))
+            start, cpu = time.monotonic(), time.thread_time()
+            spin(timeout_sec=min(.01, remaining))
+            interval = time.monotonic() - start
+            if interval > peak_spin:
+                peak_spin, peak_cpu = interval, time.thread_time() - cpu
         next_tick = time.monotonic() + .05
         if steps % 20 == 0:
             b.check()
@@ -180,12 +200,20 @@ def _leg(b, child, owner, port, console, api, worker, planner, name, *, interrup
         last_tick = now
         frame = ProgressFrame(goal, plan_id, REV, stamp, steps, now, pose, steps, now,
                               cmd, pose[:2])
+        before, cpu = time.monotonic(), time.thread_time()
         observe(goal if steps > 1 else None, Progress(frame, update))
+        elapsed = time.monotonic() - before
+        if elapsed > peak_observe:
+            peak_observe, observe_cpu = elapsed, time.thread_time() - cpu
         update = None
         previous = cmd
+        before = time.monotonic()
         status = owner.get(intent.command_id)['state']
+        peak_lookup = max(peak_lookup, time.monotonic() - before)
         if status in ('ACCEPTED', 'NAVIGATING', 'CANCELING'):
             continue
+        print(f"BENCH {name}: peak observe {peak_observe*1000:.1f}ms "
+              f"(CPU {observe_cpu*1000:.1f}ms), peak lookup {peak_lookup*1000:.1f}ms", flush=True)
         last = port.last or {}
         expected = 'CANCELED' if interrupt else 'ARRIVED'
         if (status != expected or not child.done.is_set() or not port.revoked
@@ -194,6 +222,7 @@ def _leg(b, child, owner, port, console, api, worker, planner, name, *, interrup
                 or (not interrupt and (i != len(profile) or abs(last['distance_m'] - 1.2) > .002))
                 or (interrupt and (not cancellation or not 0 < last['distance_m'] < .1))):
             raise RuntimeError(f"unexpected {status} at tick {steps}, watchdog={last.get('reason')}, "
+                               f"peak spin {peak_spin*1000:.1f}ms (CPU {peak_cpu*1000:.1f}ms), "
                                f"max owner gap {longest*1000:.1f}ms, call {(time.monotonic()-now)*1000:.1f}ms")
         if request.result(timeout=2)['goal_uuid'] != goal:
             raise RuntimeError('wrong HTTP reservation')
@@ -204,7 +233,8 @@ def _leg(b, child, owner, port, console, api, worker, planner, name, *, interrup
             raise RuntimeError('operator receipt differs')
         print(f"BENCH {name}: {status}, {last['distance_m']:.3f} synthetic m, "
               f"{last['elapsed_s']:.2f} virtual s, {steps} owner ticks, "
-              f"max owner gap {longest*1000:.1f}ms, wheels confirmed", flush=True)
+              f"max owner gap {longest*1000:.1f}ms, "
+              f"peak spin {peak_spin*1000:.1f}ms (CPU {peak_cpu*1000:.1f}ms), wheels confirmed", flush=True)
         return goal
     raise RuntimeError('continuous bench timeout')
 
@@ -214,8 +244,9 @@ def verify(*, e_navigation=None, interrupt=False):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         binary = build(folder)
-        with bench(child=child, preview=_preview) as b, closing(MemoryWatchdog(binary, time.monotonic)) as port:
-            planner = _planner(b)
+        with (bench(child=child, preview=_preview) as b, _client_loop(b.node) as spin,
+              closing(MemoryWatchdog(binary, time.monotonic)) as port):
+            planner = _planner(b, spin)
             transport = Nav2Transport(b.node, lambda x, y: (x, y) in {p[:2] for p in POINTS.values()})
             driver = PlannedDriver(port, lambda a, b: all(
                 -.05 <= x <= 1.25 and abs(y) < .05 for x, y in (a, b)), clock=time.monotonic)
@@ -229,7 +260,8 @@ def verify(*, e_navigation=None, interrupt=False):
                             headers={'Authorization': 'Bearer '+secret},
                             trust_env=False, timeout=2.) as api:
                         route = ('S1',) if interrupt else ('S1', 'HOME')
-                        ids = {_leg(b, child, owner, port, console, api, worker, planner, name, interrupt=interrupt)
+                        ids = {_leg(b, child, owner, port, console, api, worker, planner, name,
+                                    interrupt=interrupt, spin=spin)
                                for name in route}
                         if (len(ids) != len(route) or len(child.seen) != len(route)
                                 or ids & child.seen or len(b.received) != len(route)):

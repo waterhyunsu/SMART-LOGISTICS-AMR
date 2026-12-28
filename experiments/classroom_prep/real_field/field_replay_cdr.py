@@ -114,9 +114,20 @@ def pair_schedule(events, completions):
     arrivals = [e.steady for e, _ in completions]
     spans = [e.steady - first[e.stamp] for e, _ in completions]
     gaps = [b - a for a, b in zip(arrivals, arrivals[1:])]
-    held = [at - stamp for at, (_, stamp) in zip(arrivals[1:], completions) if stamp is not None]
-    if min(gaps) <= 0 or not held:
+    # Compare a *single* delayed owner callback against both limits. This is
+    # a sensitivity test, not board ACK evidence. Never interpolate frames.
+    intervals = [(gap, when - source) for gap, when, (_, source)
+                 in zip(gaps, arrivals[1:], completions) if source is not None]
+    if min(gaps) <= 0 or not intervals:
         return None
+    held = [age for _, age in intervals]
+
+    def delay_case(ms):
+        delay = ms * 1_000_000
+        expired = [age + delay >= DEADLINE_NS for _, age in intervals]
+        over_gap = [gap + delay >= 100_000_000 for gap, _ in intervals]
+        return dict(previous_expired=sum(expired), gap_at_least_100ms=sum(over_gap),
+                    either=sum(a or b for a, b in zip(expired, over_gap)))
 
     def phases(period):
         # One release per timer slot for *every* consecutive pair. Ignore
@@ -128,6 +139,9 @@ def pair_schedule(events, completions):
                 median_staging_ms=median(spans)/1e6, max_staging_ms=max(spans)/1e6,
                 last_topic=dict(Counter(e.topic for e, _ in completions)),
                 overlaps=sum(span >= gap for span, gap in zip(spans[1:], gaps)),
+                max_completion_gap_ms=max(gap for gap, _ in intervals)/1e6,
+                compared_intervals=len(intervals),
+                single_delay_ms={str(ms): delay_case(ms) for ms in (0, 5, 10, 25, 50)},
                 max_previous_ms=max(held)/1e6, expired=sum(v >= DEADLINE_NS for v in held),
                 clean_20hz_phases=phases(50_000_000), clean_40hz_phases=phases(25_000_000))
 

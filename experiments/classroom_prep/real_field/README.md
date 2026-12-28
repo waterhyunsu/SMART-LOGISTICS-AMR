@@ -52,7 +52,7 @@ DB는 모드와 지도·지점 버전별로 분리한다. 식별값이 없거나
 
 ## 연속 구간을 관제에 연결하는 방법
 
-[현장 서버 구성](field_runtime.py)의 `control_session`은 같은 PC에서 A의 HTTP 서버와 [관제 화면](WEB_HANDOFF.md)을 함께 연다. 외부 접속은 열지 않는다. 두 접속키와 두 장부를 분리한다. E의 #61 서버 모듈을 지정할 수 있다. 현장 장치·위치·인증 자료를 모의 입력으로 채우는 실행기는 제공하지 않는다.
+[현장 서버 구성](field_runtime.py)의 `control_session`은 같은 PC에서 A의 HTTP 서버와 [관제 화면](WEB_HANDOFF.md)을 함께 연다. 외부 접속은 열지 않는다. 두 접속키와 두 장부를 분리한다. 기본값은 저장소의 E 무적재 API를 내부에서 호출한다. E 모듈을 불러오지 못하면 시작하지 않는다. 현장 장치·위치·인증 자료를 모의 입력으로 채우는 실행기는 제공하지 않는다.
 
 | 단계 | 현장 프로그램이 제공할 입력 | 거절·종료 조건 |
 |---|---|---|
@@ -79,7 +79,7 @@ python3 -m experiments.classroom_prep.real_field.bench_continuous --interrupt
 python3 -m experiments.classroom_prep.real_field.bench_continuous
 ```
 
-E의 #61 사본을 사용할 때는 해당 `web_control` 경로를 `PYTHONPATH` 앞에 추가하고 `WEB_CONTROL_NO_APP=1`과 `--with-e`를 사용한다. [BENCH](bench_continuous.py)는 실제 Jazzy bt_navigator를 실행한다. 합성 지점을 잇는 계획 응답과 FollowPath 수신기를 사용하며, 실제 속도 토픽이나 직렬 장치를 열지 않는다. 가상 장치의 50ms 단위 거리·시간과 PC에서 측정한 응답 간격을 구분한다. [별도 강의실 SIM](../../nav2_guard_sim/README.md)은 물리 엔진과 다른 속도 설정을 사용한다.
+통합 관제 시험에서는 저장소의 `web_control` 경로를 `PYTHONPATH` 앞에 추가하고 `WEB_CONTROL_NO_APP=1`과 `--with-e`를 사용한다. [BENCH](bench_continuous.py)는 실제 Jazzy bt_navigator를 실행한다. 합성 지점을 잇는 계획 응답과 FollowPath 수신기를 사용하며, 실제 속도 토픽이나 직렬 장치를 열지 않는다. 가상 장치의 50ms 단위 거리·시간과 PC에서 측정한 응답 간격을 구분한다. [별도 강의실 SIM](../../nav2_guard_sim/README.md)은 물리 엔진과 다른 속도 설정을 사용한다.
 
 **현장 연결 전 확인** — PC와 기체 사이에 인증된 시각 질의·응답, 목표별 발행자와 명령 순번, 장치 시각과 소유자 시각의 대응이 필요하다. 기존 v5와 새 감시기를 같은 포트에 동시에 연결하지 않는다. 독립 감시기는 PC 또는 주기 입력이 사라져도 직접 정지해야 한다. 이 코드에는 실물 SDK 연결과 기체의 자동 실행 설정이 없다. 실측 지도·지점과 무선 단절·바닥 제동 증거를 확인하기 전에는 실차 시험을 시작하지 않는다.
 
