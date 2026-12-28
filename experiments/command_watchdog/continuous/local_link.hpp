@@ -119,11 +119,10 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
         frame.plan = PlanSample{leg.goal_id, leg.plan_id, leg.revision, stamp, remaining};
       if (!worker) worker = std::make_unique<Worker>(device, sources, leg, std::move(frame));
       else if (!worker->submit(seq, std::move(frame))) return fail();
-      std::optional<Receipt> receipt;
-      while (!(receipt = worker->receipt())) {
-        if (local_time().mono-started >= 65000000) return fail();
-        std::this_thread::sleep_for(std::chrono::microseconds(250));
-      }
+      const auto deadline = std::chrono::steady_clock::time_point(
+          std::chrono::nanoseconds(started)) + std::chrono::milliseconds(65);
+      auto receipt = worker->wait_receipt(seq, deadline);
+      if (!receipt) return fail();
       const auto & stop = receipt->stop;
       if (receipt->sequence != seq || stop.goal != leg.goal_id ||
           stop.navigator != sources.navigator || stop.state == StopState::fault ||

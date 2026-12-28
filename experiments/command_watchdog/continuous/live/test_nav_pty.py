@@ -149,7 +149,12 @@ def trial(binary, b, capture, case):
     for sub in subscriptions:
         node.destroy_subscription(sub)
     node.destroy_publisher(pub)
-    wait_for(lambda: not node.count_publishers('virtual_twist'))
+    # The publisher can disappear before DDS removes the two process nodes.
+    # Wait only for our exited child's names in this namespace. The outer
+    # bench still rejects unexpected nodes, domains and velocity publishers.
+    owned = {(name, node.get_namespace()) for name in ('pump_pty', 'pump_odom')}
+    wait_for(lambda: not node.count_publishers('virtual_twist') and
+             owned.isdisjoint(node.get_node_names_and_namespaces()))
 
 
 @pytest.mark.parametrize('case', ['ok', 'no_grant', 'wrong', 'wrong_plan', 'stale', 'duplicate'])

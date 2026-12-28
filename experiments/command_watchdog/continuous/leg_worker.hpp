@@ -29,7 +29,10 @@ class LegWorker {
   Device & device_;
   const LegPlan leg_;
   DriverCycle cycle_;
-  mutable std::mutex writer_, mailbox_;
+  mutable std::timed_mutex writer_;
+  mutable std::mutex mailbox_;
+  std::condition_variable completed_;
+  bool exited_ = false;
   std::condition_variable wake_;
   std::optional<Input> pending_;
   uint64_t submitted_ = 1, checked_ = 0;
@@ -56,7 +59,7 @@ class LegWorker {
       const bool closing = closing_;
       lock.unlock();  // Never block callbacks behind SDK I/O.
 
-      std::lock_guard<std::mutex> writer(writer_);
+      std::lock_guard<std::timed_mutex> writer(writer_);
       const auto now = local_time();
       if (!frame && !failed_.load() && !device_.guard_fault.load() && cycle_.current(now)) {
         if (closing && cycle_.stop_report(now).state == StopState::confirmed) return;
@@ -94,6 +97,7 @@ class LegWorker {
       if (frame) {
         std::lock_guard<std::mutex> commit(mailbox_);
         checked_ = sequence;
+        completed_.notify_all();
       }
     }
   }
@@ -101,7 +105,12 @@ class LegWorker {
 public:
   LegWorker(Device & device, Binding binding, LegPlan plan, Input initial)
     : device_(device), leg_(std::move(plan)), cycle_(std::move(binding), leg_),
-      pending_(std::move(initial)), worker_([this] {run();}) {}
+      pending_(std::move(initial)), worker_([this] {
+        run();
+        std::lock_guard<std::mutex> lock(mailbox_);
+        exited_ = true;
+        completed_.notify_all();
+      }) {}
   LegWorker(const LegWorker &) = delete;
   LegWorker & operator=(const LegWorker &) = delete;
 
@@ -139,15 +148,38 @@ public:
   // May be called from heartbeat_if under the SDK lock. Never wait here:
   // write_guarded selects only after taking that same lock.
   bool healthy() const {
-    std::unique_lock<std::mutex> writer(writer_, std::try_to_lock);
+    std::unique_lock<std::timed_mutex> writer(writer_, std::try_to_lock);
     return writer && !failed_.load() && !device_.guard_fault.load() &&
            cycle_.can_heartbeat(local_time());
   }
 
   // Do not expose the preceding ACK during an in-flight transaction.
   std::optional<Receipt> receipt() const {
-    std::unique_lock<std::mutex> writer(writer_, std::try_to_lock);
+    std::unique_lock<std::timed_mutex> writer(writer_, std::try_to_lock);
     if (!writer) return std::nullopt;
+    return snapshot();
+  }
+
+  // Only the owner waits. Never hold the mailbox while acquiring writer_.
+  // The caller owns the absolute deadline, including sensor acquisition.
+  std::optional<Receipt> wait_receipt(uint64_t seq, std::chrono::steady_clock::time_point end) {
+    using Clock = std::chrono::steady_clock;
+    {
+      std::unique_lock<std::mutex> lock(mailbox_);
+      if (!seq || seq != submitted_ ||
+          !completed_.wait_until(lock, end, [&] {return checked_ >= seq || exited_;}))
+        return std::nullopt;
+    }
+    std::unique_lock<std::timed_mutex> writer(writer_, std::defer_lock);
+    if (Clock::now() >= end || !writer.try_lock_until(end)) return std::nullopt;
+    auto r = snapshot();
+    if (Clock::now() >= end || !r ||
+        (r->sequence != seq && r->stop.state != StopState::fault)) return std::nullopt;
+    return r;
+  }
+
+private:
+  std::optional<Receipt> snapshot() const {
     std::lock_guard<std::mutex> lock(mailbox_);
     if (!failed_.load() && (checked_ != submitted_ || revoke_pending_ ||
         (cycle_.state() == State::ended && cycle_.reason() == Reason::none)))
@@ -157,6 +189,7 @@ public:
     return Receipt{checked_, leg_, std::move(report), cycle_.reason()};
   }
 
+public:
   ~LegWorker() {
     {
       std::lock_guard<std::mutex> lock(mailbox_);

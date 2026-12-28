@@ -260,15 +260,15 @@ void trial(TestSDK & sdk, const std::string & mode) {
     return;
   }
   auto accepted = [&](uint64_t seq) {
-    std::optional<Receipt> r;
-    wait_until([&] {
-      r = driver.receipt();
-      check_receipt(r, seq);
-      return r && r->sequence == seq;
-    });
+    auto r = driver.wait_receipt(seq, std::chrono::steady_clock::now() + 1s);
+    check_receipt(r, seq);
+    CHECK(r && r->sequence == seq);
     return r;
   };
   auto previous = accepted(1);
+  const auto expired = std::chrono::steady_clock::now();
+  CHECK(!driver.wait_receipt(1, expired));
+  CHECK(!driver.wait_receipt(2, expired + 1s));
   int seq = 1;
   const int moving_until = mode == "normal" ? 63 : 10;
   const bool straight = leg.planned_m == .75;
@@ -310,6 +310,9 @@ void trial(TestSDK & sdk, const std::string & mode) {
     CHECK(driver.submit(seq+1, latest));
     wait_until([&] {return sdk.waiting.load();});
     CHECK(!driver.receipt() && !driver.healthy());
+    auto timed_out = driver.wait_receipt(seq+1, std::chrono::steady_clock::now() + 2ms);
+    if (timed_out) sdk.block = false;
+    CHECK(!timed_out);
     if (mode == "busy") CHECK(!driver.submit(seq+2, latest));
     else driver.revoke();
     sdk.block = false;
@@ -328,6 +331,9 @@ void trial(TestSDK & sdk, const std::string & mode) {
     else next.sample = latest.sample;
     CHECK(driver.submit(seq+1, next) == (mode == "cached"));
   } else if (mode == "gap") {
+    // A signalled ACK may arrive in the same OpenCR millisecond. Inject
+    // the sequence gap on a fresh board tick, not a duplicate timestamp.
+    std::this_thread::sleep_for(20ms);
     CHECK(!driver.submit(seq+2, observe(sdk, seq+2, true)));
   } else if (mode == "interlock" || mode == "foreign-command" || mode == "foreign-goal") {
     std::this_thread::sleep_for(20ms);
@@ -362,6 +368,8 @@ void trial(TestSDK & sdk, const std::string & mode) {
       }
       if (mode == "normal") return;
       CHECK(mode == "late" || mode == "late-nav");
+      // Isolate stale input rejection from duplicate board timestamps.
+      std::this_thread::sleep_for(20ms);
       if (mode == "late") {
         // Exercise the writer independently of the receiver's earlier latch.
         auto stale = observe(sdk, seq+1, false);
