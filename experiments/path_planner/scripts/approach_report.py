@@ -174,12 +174,15 @@ def render_svg(grid, run, entries, scale=120.0):
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{w:.0f}" height="{h + 24:.0f}" '
            f'viewBox="0 0 {w:.0f} {h + 24:.0f}">', f'<rect width="{w:.0f}" height="{h + 24:.0f}" fill="#fff"/>']
     for j in range(grid.height):
-        for i in range(grid.width):
-            state = grid.state(i, j)
+        i = 0
+        while i < grid.width:  # one rect per run of equal cells in a row keeps the file small
+            state, first = grid.state(i, j), i
+            while i < grid.width and grid.state(i, j) == state:
+                i += 1
             if state != ac.FREE:
                 fill = '#343a40' if state == ac.OCCUPIED else '#dee2e6'
-                out.append(f'<rect x="{i * r:.1f}" y="{h - (j + 1) * r:.1f}" width="{r:.1f}" height="{r:.1f}" '
-                           f'fill="{fill}"/>')
+                out.append(f'<rect x="{first * r:.1f}" y="{h - (j + 1) * r:.1f}" width="{(i - first) * r:.1f}" '
+                           f'height="{r:.1f}" fill="{fill}"/>')
     for algorithm, planner_id, paths in entries:
         for p in paths:
             pts = ' '.join(f'{a:.1f},{b:.1f}' for a, b in (px(x, y) for x, y in p['poses']))
