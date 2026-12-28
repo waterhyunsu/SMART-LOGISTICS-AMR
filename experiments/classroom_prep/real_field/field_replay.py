@@ -108,10 +108,16 @@ class SensorWindow:
 
     def oldest_ns(self, wall_ns, steady_ns):
         """Oldest timing evidence in PC monotonic ns, never a motor permit."""
+        refs = self.references_ns(wall_ns, steady_ns)
+        return min(refs.values()) if refs else None
+
+    def references_ns(self, wall_ns, steady_ns):
+        """Snapshot each contributing monotonic reference for offline attribution."""
         if (not self._advance(wall_ns, steady_ns) or not self._feedback
                 or self._last.keys() != REQUIRED):
             return None
-        return min(self._feedback[1], self._last['/scan'][1], self._last['/battery_state'][1])
+        return {'feedback': self._feedback[1], '/scan': self._last['/scan'][1],
+                '/battery_state': self._last['/battery_state'][1]}
 
     def matched_ns(self, stamp):
         """Only the exact completed tuple, even with newer parts in flight."""

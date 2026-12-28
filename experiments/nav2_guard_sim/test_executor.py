@@ -97,3 +97,10 @@ def test_clean_navigation_fails_if_launch_died(run):
     run.launch.return_value.returncode = 1
     with pytest.raises(RuntimeError, match='simulation launch or node error'):
         trial.main()
+
+
+def test_gazebo_timeout_cannot_hide_ros_launch_error(run):
+    run.launch.return_value.returncode = 1
+    run.finish.side_effect = RuntimeError('Gazebo timeout')
+    with pytest.raises(RuntimeError, match='Gazebo timeout / simulation launch or node error'):
+        trial.main()

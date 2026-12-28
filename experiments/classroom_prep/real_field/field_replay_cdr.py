@@ -146,6 +146,23 @@ def pair_schedule(events, completions):
                 clean_20hz_phases=phases(50_000_000), clean_40hz_phases=phases(25_000_000))
 
 
+def held_sources(snapshots):
+    """Attribute prior age at the next completion. A refresh cannot undo expiry."""
+    if len(snapshots) < 2 or any(a[0] >= b[0] for a, b in zip(snapshots, snapshots[1:])):
+        return None
+    report = {}
+    for topic in snapshots[0][1]:
+        rows = [(when - prev[topic], cur[topic] > prev[topic])
+                for (_, prev), (when, cur) in zip(snapshots, snapshots[1:])]
+        cases = {}
+        for ms in (0, 5, 10, 25, 50):
+            hits = [advanced for age, advanced in rows if age + ms*1_000_000 >= DEADLINE_NS]
+            cases[str(ms)] = dict(expired=len(hits), newer_reference=sum(hits))
+        report[topic] = dict(max_previous_ms=max(age for age, _ in rows)/1e6,
+                             single_delay_ms=cases)
+    return report
+
+
 def summarize(events):
     """Separate a strict complete run from a post-startup timing comparison."""
     streams = {t: [e for e in events if e.topic == t] for t in sorted(REQUIRED)}
@@ -170,7 +187,7 @@ def summarize(events):
             'max_gap_ms': max(gaps) / 1e6 if gaps else None,
         }
     max_held = None
-    history, completions = [], []
+    history, completions, snapshots = [], [], []
     for e in events:
         args = e.topic, e.stamp, e.wall, e.steady
         if e.problem:
@@ -182,9 +199,12 @@ def summarize(events):
             if oldest is not None:
                 max_held = max(max_held or 0, e.steady - oldest)
             comparison.observe(*args)
-            refreshed = comparison.oldest_ns(e.wall, e.steady)
+            refs = comparison.references_ns(e.wall, e.steady)
+            refreshed = min(refs.values()) if refs else None
             if e.topic in PAIRED and comparison.matched_ns(e.stamp) is not None:
                 completions.append((e, refreshed))
+                if refreshed is not None:
+                    snapshots.append((e.steady, refs))
             if refreshed is not None:
                 history.append((e.steady, refreshed))
     near = sum(e.near for e in events)
@@ -202,6 +222,7 @@ def summarize(events):
         'strict_first_fault': strict.reason,
         'post_startup_first_fault': comparison.reason,
         'post_startup_max_held_ms': None if max_held is None else max_held / 1e6,
+        'held_sources': held_sources(snapshots) if not comparison.reason else None,
         'pair_schedule': pair_schedule(events, completions) if not comparison.reason else None,
         'simulated_post_startup': {f'{hz}hz': owner_ticks(history, 1000 // hz) for hz in (20, 40)}
         if history and not comparison.reason else None,

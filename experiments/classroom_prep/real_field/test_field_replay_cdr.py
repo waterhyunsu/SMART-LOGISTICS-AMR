@@ -135,3 +135,20 @@ def test_completion_delay_boundaries_do_not_count_one_interval_twice():
     assert stats['single_delay_ms']['5'] == {
         'previous_expired': 2, 'gap_at_least_100ms': 2, 'either': 3}
     assert stats['expired'] == 0  # injected delays never alter measured results
+
+
+def test_held_source_attribution_retains_old_scan_despite_new_receipt():
+    # At the first usable completion the scan is 125ms old. It is refreshed
+    # before the next tuple, yet a 5ms delay still expires the prior snapshot.
+    samples = [e for e in events(count=3) if e.topic != '/scan']
+    samples.extend([Event('/scan', 925*MS, 1050*MS, 1050*MS),
+                    Event('/scan', 1090*MS, 1091*MS, 1091*MS)])
+    out = summarize(sorted(samples, key=lambda e: e.steady))
+    held = out['held_sources']
+    assert held['/scan']['max_previous_ms'] == 176
+    assert held['/scan']['single_delay_ms']['0']['expired'] == 0
+    assert held['/scan']['single_delay_ms']['5'] == dict(expired=1, newer_reference=1)
+    assert held['feedback']['single_delay_ms']['5']['expired'] == 0
+    assert held['/battery_state']['single_delay_ms']['5']['expired'] == 0
+    assert out['motion_authorized'] is False
+    assert summarize([*events(), *events(2000)])['held_sources'] is None

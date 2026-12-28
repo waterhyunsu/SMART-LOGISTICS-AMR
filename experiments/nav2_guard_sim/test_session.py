@@ -403,3 +403,15 @@ def test_gc_measurement_preserves_policy_and_cleans_up_on_exception(monkeypatch)
     assert trial.gc.callbacks == previous
     assert policy == (trial.gc.isenabled(), trial.gc.get_threshold())
     assert s.timing == dict(max_gc_ms=2., peak_gc_generation=1)
+
+
+def test_sensor_dds_timing_cannot_renew_sample_or_mix_command_metrics():
+    s = prepared()
+    s.sample('odom', 1.01, 1.01)
+    info = dict(source_timestamp=900000000, received_timestamp=901000000)
+    s.observe_sensor('odom', 906000000, info, .185)
+    s.observe_sensor('imu', 906000000, {}, .002)
+    assert s.timing == dict(odom_max_validation_ms=185., imu_max_validation_ms=2.,
+                            odom_max_receive_to_callback_ms=5., odom_max_source_to_receive_ms=1.)
+    assert not s.check(1.195, 1.02)
+    assert s.reason == 'odom'

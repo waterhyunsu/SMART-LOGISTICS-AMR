@@ -37,3 +37,12 @@ def test_owner_loop_owns_only_one_node(monkeypatch, result):
         assert executor.spin_once.call_count == 3
         executor.remove_node.assert_called_once_with(node)
     executor.shutdown.assert_called_once_with()
+
+
+def test_only_count_simultaneous_part_of_probe_gap():
+    from .bench_continuous import _overlap
+    samples = [(1., 2., 1., 0.), (3., 4., 1., 0.), (6., 8., 2., 0.)]
+    assert _overlap(2., 3., samples) == 0.
+    assert _overlap(1.5, 3.25, samples) == .5
+    assert _overlap(6.25, 6.75, samples) == .5
+    assert _overlap(1., 2., []) == 0.

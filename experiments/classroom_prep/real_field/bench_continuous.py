@@ -99,6 +99,64 @@ def _client_loop(node):
         executor.shutdown()
 
 
+@contextmanager
+def _timing_probe():
+    """BENCH diagnostic only. No ROS node, shared lock or writes on the timed path."""
+    import gc
+    import multiprocessing
+    from experiments.command_watchdog.continuous.pty_timing import watch
+
+    ctx = multiprocessing.get_context('spawn')
+    ready, done = ctx.Event(), ctx.Event()
+    reader, writer = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=watch, args=(ready, done, writer), daemon=True)
+    pauses = []
+    collections = []
+    started = None
+
+    def observe(phase, info):
+        nonlocal started
+        if phase == 'start':
+            started = time.monotonic()
+        elif started is not None:
+            collections.append((started, time.monotonic()))
+            started = None
+
+    process.start()
+    writer.close()
+    try:
+        if not ready.wait(5):
+            raise RuntimeError('independent timing probe unavailable')
+        gc.callbacks.append(observe)
+        try:
+            yield pauses
+        finally:
+            gc.callbacks.remove(observe)
+            done.set()
+            if reader.poll(3):
+                samples = reader.recv()
+                for phase, begin, end in pauses:
+                    gap = _overlap(begin, end, samples)
+                    collection = _overlap(begin, end, collections)
+                    print(f'BENCH {phase}: duration {(end-begin)*1000:.1f}ms, '
+                          f'overlap probe {gap*1000:.1f}ms, GC {collection*1000:.1f}ms',
+                          flush=True)
+            else:
+                print('BENCH timing probe missing', flush=True)
+    finally:
+        done.set()
+        reader.close()
+        process.join(1)
+        if process.is_alive():
+            process.terminate()
+            process.join(1)
+
+
+def _overlap(begin, end, intervals):
+    return max((min(end, b) - max(begin, a) for a, b, *_ in intervals
+                if a < end and b > begin), default=0.)
+
+
 def _planner(b, spin):
     status = b.node.resolve_topic_name('/compute_path_to_pose') + '/_action/status'
     end = time.monotonic()+5.
@@ -110,7 +168,7 @@ def _planner(b, spin):
     raise RuntimeError('missing planner')
 
 
-def _leg(b, child, owner, port, console, api, worker, planner, name, *, interrupt, spin):
+def _leg(b, child, owner, port, console, api, worker, planner, name, *, interrupt, spin, pauses=None):
     from nav_msgs.msg import Odometry
 
     point = POINTS[name]
@@ -176,6 +234,8 @@ def _leg(b, child, owner, port, console, api, worker, planner, name, *, interrup
             start, cpu = time.monotonic(), time.thread_time()
             spin(timeout_sec=min(.01, remaining))
             interval = time.monotonic() - start
+            if pauses is not None and interval >= .05:
+                pauses.append((name + ' spin', start, start + interval))
             if interval > peak_spin:
                 peak_spin, peak_cpu = interval, time.thread_time() - cpu
         next_tick = time.monotonic() + .05
@@ -203,6 +263,8 @@ def _leg(b, child, owner, port, console, api, worker, planner, name, *, interrup
         before, cpu = time.monotonic(), time.thread_time()
         observe(goal if steps > 1 else None, Progress(frame, update))
         elapsed = time.monotonic() - before
+        if pauses is not None and elapsed >= .05:
+            pauses.append((name + ' observe', before, before + elapsed))
         if elapsed > peak_observe:
             peak_observe, observe_cpu = elapsed, time.thread_time() - cpu
         update = None
@@ -239,7 +301,7 @@ def _leg(b, child, owner, port, console, api, worker, planner, name, *, interrup
     raise RuntimeError('continuous bench timeout')
 
 
-def verify(*, e_navigation=None, interrupt=False):
+def verify(*, e_navigation=None, interrupt=False, pauses=None):
     child = Capture()
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -261,7 +323,7 @@ def verify(*, e_navigation=None, interrupt=False):
                             trust_env=False, timeout=2.) as api:
                         route = ('S1',) if interrupt else ('S1', 'HOME')
                         ids = {_leg(b, child, owner, port, console, api, worker, planner, name,
-                                    interrupt=interrupt, spin=spin)
+                                    interrupt=interrupt, spin=spin, pauses=pauses)
                                for name in route}
                         if (len(ids) != len(route) or len(child.seen) != len(route)
                                 or ids & child.seen or len(b.received) != len(route)):
@@ -276,8 +338,13 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--with-e', action='store_true')
     parser.add_argument('--interrupt', action='store_true')
+    parser.add_argument('--timing', action='store_true', help='compare slow callbacks with a separate 5ms timer')
     args = parser.parse_args()
     e = None
     if args.with_e:
         import app.navigation as e
-    verify(e_navigation=e, interrupt=args.interrupt)
+    if args.timing:
+        with _timing_probe() as delays:
+            verify(e_navigation=e, interrupt=args.interrupt, pauses=delays)
+    else:
+        verify(e_navigation=e, interrupt=args.interrupt)

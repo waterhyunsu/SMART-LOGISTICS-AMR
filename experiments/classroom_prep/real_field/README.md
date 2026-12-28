@@ -77,6 +77,8 @@ Jazzy와 빌드한 프로젝트 환경, 테스트용 Python 의존성을 준비�
 ```bash
 python3 -m experiments.classroom_prep.real_field.bench_continuous --interrupt
 python3 -m experiments.classroom_prep.real_field.bench_continuous
+# 선택 계측. 느린 호출과 다른 프로세스 지연 및 Python GC 구간을 대조한다.
+python3 -m experiments.classroom_prep.real_field.bench_continuous --timing
 ```
 
 통합 관제 시험에서는 저장소의 `web_control` 경로를 `PYTHONPATH` 앞에 추가하고 `WEB_CONTROL_NO_APP=1`과 `--with-e`를 사용한다. [BENCH](bench_continuous.py)는 실제 Jazzy bt_navigator를 실행한다. 합성 지점을 잇는 계획 응답과 FollowPath 수신기를 사용하며, 실제 속도 토픽이나 직렬 장치를 열지 않는다. 가상 장치의 50ms 단위 거리·시간과 PC에서 측정한 응답 간격을 구분한다. [별도 강의실 SIM](../../nav2_guard_sim/README.md)은 물리 엔진과 다른 속도 설정을 사용한다.
@@ -134,3 +136,10 @@ python3 -m pytest -q experiments/classroom_prep/real_field/test_progress.py
 - **발행자 검사**는 전용 로컬 도메인 88의 임의 이름공간에서만 동작한다. CMake와 rclcpp로 임시 빌드한 수신기가 같은 메시지에서 읽은 GID와 직렬화 본문을 전용 소켓으로 넘긴다. Python은 경로별 단독 발행자와 대조한 뒤 D의 관측기 콜백 13개에 연결한다. 이름이 같은 발행자 교체·식별값 누락·0 뒤 비영 입력은 REVIEW를 유지한다. 합성 주행 입력만 사용한다. 여러 송신자가 있는 실제 Nav2 경로의 허용 목록과 각 발행자의 역할은 현장에서 확인해야 한다.
 - **진행 관측**은 [progress.py](progress.py)의 ProgressObserver에 목표·계획·지도 버전과 첫 경로·목표를 고정한다. 첫 정지 표본과 실제 재계획 시에만 PlanUpdate를 넣는다. 각 ProgressFrame은 같은 단조 시계에서 시간순으로 짝을 이룬 원본 오도메트리, 발행 명령, 해당 시각의 지도상 위치를 요구한다. 별도 누적 거리와 회전 절댓값, 현재 위치에서 남은 경로를 계산한다. sample 결과는 None인 경우까지 그대로 owner.step의 plan에 넣는다. 누락·모호한 경로·시각 역행을 발견한 뒤 같은 관측기를 다시 사용하지 않는다.
 - 진행 검사의 1Hz 경로와 20Hz 표본은 합성 조건이다. 실제 비동기 스트림 짝짓기, 위치 정합, 지도 여유 검사와 기체 응답은 확인하지 않았다. 현장 v5와 운영 서버의 제한은 유지한다.
+
+### BENCH 지연 판독
+
+`--timing`은 별도 프로세스에서 5ms 간격으로 단조 시계를 확인한다.
+50ms 이상 걸린 실행기 호출과 관측 처리마다 독립 측정의 공백(15ms 초과 또는 시계 차이 변화 2ms 초과) 및 GC 구간과 겹친 최장 시간을 출력한다.
+겹침은 같은 시간대에 지연이 있었음을 뜻한다. 원인이 같다는 증거나 중단 무효화 근거로 사용하지 않는다.
+계측 없이 같은 조건으로도 실행하고, 출력된 최종 상태와 프로세스 종료 코드를 함께 확인한다.

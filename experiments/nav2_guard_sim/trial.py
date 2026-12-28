@@ -253,7 +253,8 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
                 raise RuntimeError('unexpected simulator publisher on ' + topic)
 
     def watch(topic):
-        def receive(msg):
+        def receive(msg, info):
+            entered, epoch = monotonic(), time_ns()
             check_source('/' + topic)
             stopped = False
             if topic == 'odom':
@@ -267,7 +268,10 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
                     session.stop('invalid imu')
             elif not any(isfinite(r) and 0 < msg.range_min <= r <= msg.range_max for r in msg.ranges):
                 session.stop('invalid scan')
-            session.sample(topic, monotonic(), seconds(msg.header.stamp), stopped=stopped)
+            # Validation cannot renew a sample. Account for time in graph
+            # lookups against its lease even if /clock stopped advancing.
+            session.sample(topic, entered, seconds(msg.header.stamp), stopped=stopped)
+            session.observe_sensor(topic, epoch, info, monotonic() - entered)
         return receive
 
     def command(msg, info):
@@ -463,7 +467,7 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
         return report
 
     try:
-        wait(lambda: client.server_is_ready() and endpoints(node) and settled(0),
+        wait(lambda: settled(0) and client.server_is_ready() and endpoints(node),
              55, 'discovery')
         states(State.PRIMARY_STATE_ACTIVE)
         wait(manager.service_is_ready, 5, 'manager')
@@ -706,7 +710,17 @@ def main():
                 # A motion failure and a bridge crash can occur in the same
                 # run. Keep the motion evidence and check the launch log too.
                 try:
-                    finish_launch(p, gazebo)
+                    try:
+                        finish_launch(p, gazebo)
+                    except Exception as teardown:
+                        # A Gazebo timeout must not hide a preceding ROS crash.
+                        log.flush()
+                        try:
+                            check_launch(args.log.read_text(errors='replace'), p.returncode,
+                                         args.round_trip)
+                        except RuntimeError as ros_error:
+                            raise RuntimeError(f'{teardown} / {ros_error}') from teardown
+                        raise
                     log.flush()
                     check_launch(args.log.read_text(errors='replace'), p.returncode, args.round_trip)
                 except Exception as shutdown:

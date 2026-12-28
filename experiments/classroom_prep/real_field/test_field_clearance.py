@@ -176,3 +176,23 @@ def test_offline_sim_geometry_replay_uses_matching_map_and_scenario(source, tmp_
     (folders[1]/'map.yaml').write_bytes(mapping.read_bytes() + b'\n')
     with pytest.raises(ValueError):
         audit(mapping, draft, folders, radius_m=.05)
+
+
+def test_repeated_segment_reuses_only_valid_geometry(scene, monkeypatch):
+    from unittest.mock import Mock
+    sweep, grid, now = scene
+    check = Mock(wraps=sweep._raster._geometry_free)
+    monkeypatch.setattr(sweep._raster, '_geometry_free', check)
+    a, b = (0., .1), (.85, .1)
+    assert sweep.update(grid) and sweep(a, b)
+    now[0] += .05
+    assert sweep.update(replace(grid, stamp=now[0])) and sweep(a, b)
+    assert check.call_count == 1
+    assert not sweep((False, .1), b)
+    assert not sweep(list(a), b)
+    now[0] += .05
+    assert sweep.update(replace(obstacle(grid, 10, 4, -1), stamp=now[0]))
+    assert not sweep(a, b) and check.call_count == 2
+    assert sweep(a, a)
+    now[0] += .181
+    assert not sweep(a, a)

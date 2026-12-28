@@ -51,6 +51,10 @@ def _touches(ax, ay, bx, by, left, bottom, right, top, radius):
             min(ay, by) <= top and max(ay, by) >= bottom and min(sides) <= 0 <= max(sides))
 
 
+def _valid_segment(a, b):
+    return all(type(p) is tuple and len(p) == 2 and all(map(_number, p)) for p in (a, b))
+
+
 class _Raster:
     def __init__(self, meta, image, radius_m):
         if not _number(radius_m) or radius_m <= 0:
@@ -86,8 +90,11 @@ class _Raster:
         return bytes(blocked)
 
     def free(self, a, b, mask):
-        if not all(type(p) is tuple and len(p) == 2 and all(map(_number, p)) for p in (a, b)):
+        if not _valid_segment(a, b):
             return False
+        return self._geometry_free(a, b, mask)
+
+    def _geometry_free(self, a, b, mask):
         ax, ay = a[0] - self.x0, a[1] - self.y0
         bx, by = b[0] - self.x0, b[1] - self.y0
         r = self.radius
@@ -128,6 +135,7 @@ class SweptClearance:
             self._raster = _Raster(meta, image, radius_m)
         self.revision, self._clock = revision, clock
         self._mask = None
+        self._clear_segments = set()
         self._last = self._stamp = 0
         self._failed = False
 
@@ -147,6 +155,8 @@ class SweptClearance:
             return False
         if not self._time_ok():
             return False
+        if self._mask != mask:
+            self._clear_segments.clear()
         self._mask, self._stamp = mask, _ns(grid.stamp)
         return self.current()
 
@@ -154,4 +164,15 @@ class SweptClearance:
         return self._stamp > 0 and self._time_ok()
 
     def __call__(self, a, b):
-        return self.current() and self._raster.free(a, b, self._mask) and self.current()
+        # Repeated plan suffixes share geometry only within one identical
+        # occupancy mask. Never cache freshness or a failed validation.
+        if not self.current() or not _valid_segment(a, b):
+            return False
+        key = (a, b)
+        if key not in self._clear_segments:
+            if not self._raster._geometry_free(a, b, self._mask):
+                return False
+            if len(self._clear_segments) >= 512:
+                self._clear_segments.clear()
+            self._clear_segments.add(key)
+        return self.current()

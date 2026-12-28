@@ -447,3 +447,50 @@ def test_screen_reconnect_and_cancel(tmp_path, trip, width, height):
         assert len(trip.nav.sent) == 1
         assert [url.split('/')[-1] for url in requests] == ['prepare', 'submit', 'cancel']
         browser.close()
+
+
+def test_repeated_poll_is_read_only_and_review_cannot_become_arrival(tmp_path, trip, monkeypatch):
+    with panel(trip.app, tmp_path/'web.db') as (fc, client):
+        prepare(client)
+        p = fc.pending()
+        fc.grant_and_submit(p, trip.app.grant).result(timeout=4)
+        trip.app.halt()
+        held = client.get(ROOT).json()['receipt']
+        assert held['state'] == 'REVIEW'
+        writes = fc._db.total_changes
+        assert client.get(ROOT).json()['receipt'] == held
+        assert fc._db.total_changes == writes
+        # A late arrival, even with a higher revision, cannot clear REVIEW.
+        newer = dict(held, revision=held['revision'] + 1)
+        monkeypatch.setattr(trip.app, 'get', lambda cid: dict(newer, state='ARRIVED'))
+        assert client.get(ROOT).status_code == 503
+        assert fc._latest()[2] == held
+        monkeypatch.setattr(trip.app, 'get', lambda cid: dict(newer, state='CLOSED_UNCONFIRMED'))
+        assert client.get(ROOT).json()['receipt']['state'] == 'CLOSED_UNCONFIRMED'
+        assert prepare(client, 'HOME').status_code == 409
+        assert not trip.nav.sent
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+def test_higher_revision_cannot_restart_canceled_or_arrived_goal(tmp_path, trip, monkeypatch, cancel):
+    with panel(trip.app, tmp_path/'web.db') as (fc, client):
+        prepare(client)
+        p = fc.pending()
+        fc.grant_and_submit(p, trip.app.grant).result(timeout=4)
+        if cancel:
+            trip.tick()
+            trip.nav.state = 'active'
+            trip.tick(stopped=False, no_active_goal=False)
+            assert action(client, p, 'cancel').json()['state'] == 'CANCELING'
+        else:
+            finish(trip, p)
+        previous = client.get(ROOT).json()['receipt']
+        assert previous['state'] == ('CANCELING' if cancel else 'ARRIVED')
+        newer = dict(previous, revision=previous['revision'] + 1)
+        monkeypatch.setattr(trip.app, 'get', lambda cid: dict(newer, state='NAVIGATING'))
+        assert client.get(ROOT).status_code == 503
+        assert fc._latest()[2] == previous
+        if cancel:
+            # A goal may finish while cancellation is still pending.
+            monkeypatch.setattr(trip.app, 'get', lambda cid: dict(newer, state='ARRIVED'))
+            assert client.get(ROOT).json()['receipt']['state'] == 'ARRIVED'

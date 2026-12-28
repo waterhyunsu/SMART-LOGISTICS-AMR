@@ -180,8 +180,18 @@ class FieldConsole:
                      and type(receipt.get('revision')) is int and receipt['revision'] >= 1
                      and receipt.get('state') in _STATES, 503)
             if previous:
+                if receipt == previous:
+                    return  # Polling is read-only until A changes the receipt.
+                before, after = previous['state'], receipt['state']
+                # Polls can skip intermediate states. A higher revision still
+                # cannot resurrect a terminal goal or release a review hold.
                 _require(receipt['goal_uuid'] == previous['goal_uuid']
-                         and (receipt['revision'] > previous['revision'] or receipt == previous), 503)
+                         and receipt['revision'] > previous['revision']
+                         and before not in ('ARRIVED', 'FAILED', 'CANCELED', 'CLOSED_UNCONFIRMED')
+                         and (before != 'REVIEW' or after == 'CLOSED_UNCONFIRMED')
+                         and (before != 'CANCELING' or after not in (
+                             'NAVIGATING', 'WAITING_OBSTACLE', 'CANCELING'))
+                         and after != 'ACCEPTED', 503)
             with self._db as db:
                 db.execute('UPDATE field_intents SET receipt=? WHERE command_id=?',
                            (json.dumps(receipt), current.command_id))
