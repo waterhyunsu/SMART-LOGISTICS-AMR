@@ -20,6 +20,7 @@ from logistics_msgs.msg import TaskStep
 from logistics_msgs.srv import OptimizeRoute
 from rcl_interfaces.msg import ParameterDescriptor
 from mission_manager.persistence import PersistentMission
+from mission_manager.unloading import UnloadingAlerts
 
 
 class NavigationObservation(Enum):
@@ -71,6 +72,7 @@ class MissionManager(Node):
         if self.state.current and not self._fits_capacity([self.state.current]):
             self.state.close()
             raise ValueError('stored claim exceeds payload limit')
+        self.unloading = UnloadingAlerts()
         self._beams = (None, None)
         self._sample_time = None
         self._sample_step = None
@@ -302,6 +304,7 @@ class MissionManager(Node):
                     want and seen is False for want, seen in zip(expected, (first, second))):
                 self._latch_slot_alarm()
             return
+        previous = self._sample_time
         self._beams = (first, second)
         self._sample_time = now - age
         self._sample_step = (self.state.current if self.state.waiting
@@ -312,6 +315,11 @@ class MissionManager(Node):
         elif self._pending_slot_alarm or (not self.state.waiting and any(
                 seen is not None and seen != want for seen, want in zip(self._beams, expected))):
             self._latch_slot_alarm()
+
+        self.unloading.observe(self.state, self._beams == expected, previous, now, self._sample_time)
+
+    def unloading_alert(self, slots, *, record=False):
+        return self.unloading.current(self.state, slots, self._sample_time, record=record)
 
     def _latch_slot_alarm(self):
         # A failed write must not make a travel loss look like a valid handoff
@@ -340,10 +348,11 @@ class MissionManager(Node):
         wrong_slot = any(seen is not None and seen != before[i]
                          and not (self.state.waiting and i + 1 == target)
                          for i, seen in enumerate(beams))
-        ready = (self.state.waiting and not self.state.recovery_required and target is not None
-                 and self._sample_step == self.state.current and not alarm
-                 and list(beams) == after)
-        return {'jobs': jobs, 'occupied': list(beams), 'target_slot': target,
+        observed = (self.state.waiting and not self.state.recovery_required
+                    and self._sample_step == self.state.current and None not in beams)
+        ready = observed and target is not None and not alarm and list(beams) == after
+        return {**({'observed_after_arrival': observed} if self.state.waiting else {}),
+                'jobs': jobs, 'occupied': list(beams), 'target_slot': target,
                 'alarm': alarm or wrong_slot, 'handoff_ready': ready,
                 'dispatch_ready': not alarm and list(beams) == before}
 

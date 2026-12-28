@@ -62,6 +62,7 @@ class _Dispatch:
     pending_arrival: bool = False
     event_seq: int = 0
     next_lookup_at: float = 0.0
+    success_seen_at: float | None = None
     lookup: _PendingLookup | None = None
 
 
@@ -74,12 +75,11 @@ class NavigationServices:
         if manager.readiness is not None and not callable(request_stop):
             raise ValueError('monitored execution requires a stop adapter')
         self.manager = manager
-        self.boundary = NavigationDispatchBoundary(manager)
+        self.boundary = NavigationDispatchBoundary(manager, clock=lambda: monotonic())
         self.timeout = timeout_sec
         self.request_stop = request_stop
         self._stopping = None
         self._lost_slots = None
-        self._lookup_started = None
         self.dispatch_client = manager.create_client(DispatchGoal, 'dispatch_goal')
         self.lookup_client = manager.create_client(LookupGoal, 'lookup_goal')
         self.event_service = manager.create_service(
@@ -151,9 +151,7 @@ class NavigationServices:
             return None
         report = self.last_report
         ready = (report is not None and report.lookup.nav_goal_id == self._stopping
-                 and report.observation is NavigationObservation.NO_ACTIVE_GOAL
-                 and report.no_pending_dispatch and 0 <= monotonic() - self._lookup_started < 2.0
-                 and self.manager.motion_ready())
+                 and self.boundary.fresh_absence(report.lookup) and self.manager.motion_ready())
         return {'slots': sorted(self._lost_slots), 'ready': ready}
 
     def _check_stop(self):
@@ -219,6 +217,14 @@ class NavigationServices:
             detail = response.detail if response is not None else 'unmatched lookup response'
             self._hold_after_active_lookup(active, detail)
             return
+        if response.observation == LookupGoal.Response.OBS_ARRIVED:
+            # A concurrent success event may still be in flight. Do not advance
+            # from an active lookup or let repeats extend the event deadline.
+            if active.success_seen_at is None:
+                active.success_seen_at = now
+        elif active.success_seen_at is not None:
+            self._hold_after_active_lookup(active, 'execution reported after success')
+            return
         active.next_lookup_at = now + ACTIVE_LOOKUP_INTERVAL_SEC
 
     def _hold_after_active_lookup(self, active, detail):
@@ -229,6 +235,10 @@ class NavigationServices:
     def _poll_dispatch(self):
         active = self._dispatch
         if active is None:
+            return
+        if (active.success_seen_at is not None
+                and not 0 <= monotonic() - active.success_seen_at < self.timeout):
+            self._hold_after_active_lookup(active, 'missing terminal event')
             return
         awaiting_acceptance = active.receipt is not None or not active.accepted
         if ((awaiting_acceptance and not 0 <= monotonic() - active.started_at < self.timeout)
@@ -344,8 +354,6 @@ class NavigationServices:
                 self._record_lookup(lookup, NavigationObservation.UNKNOWN)
 
     def _record_lookup(self, lookup, observation, no_pending_dispatch=False):
-        # Bound the age from the request, including time spent awaiting D.
-        self._lookup_started = self._lookup[1].started_at if self._lookup else monotonic()
         self._lookup = None
         if observation is NavigationObservation.NO_ACTIVE_GOAL and not no_pending_dispatch:
             observation = NavigationObservation.UNKNOWN

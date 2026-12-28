@@ -4,9 +4,13 @@ The trusted D adapter must use the persisted UUID for the Nav2 goal and inspect
 both active goals and delayed outbound sends after a process restart.
 """
 from dataclasses import dataclass
+from time import monotonic
 from uuid import uuid4
 
 from mission_manager.node import NavigationGoal, NavigationObservation, RecoveryCheck
+
+
+RETRY_EVIDENCE_TTL_SEC = 2.0
 
 
 @dataclass(frozen=True)
@@ -31,7 +35,9 @@ class RecoveryReport:
 class NavigationDispatchBoundary:
     """Single-executor A/D bridge: persist before handing a goal to D."""
 
-    def __init__(self, manager):
+    def __init__(self, manager, *, clock=monotonic):
+        self._clock = clock
+        self._lookup_started = None
         self.manager = manager
         self._prepared = None
         self._submitted = None
@@ -98,6 +104,7 @@ class NavigationDispatchBoundary:
     def begin_recovery_lookup(self):
         """Create a new correlation ID for inspection of the persisted UUID."""
         self._absence = None
+        self._lookup_started = self._clock()
         check = self.manager.begin_recovery_check()
         self._lookup = RecoveryLookup(check, self.manager.state.nav_goal_id)
         return self._lookup
@@ -120,9 +127,14 @@ class NavigationDispatchBoundary:
             report.observation is NavigationObservation.NO_ACTIVE_GOAL else None)
         return accepted
 
+    def fresh_absence(self, lookup):
+        """Age evidence from the start of the check, including transport time."""
+        return (self._absence is not None and lookup == self._absence
+                and 0 <= self._clock() - self._lookup_started < RETRY_EVIDENCE_TTL_SEC)
+
     def approve_retry(self, lookup, *, explicitly_approved=False):
         """A authorizes one retry after trusted D absence proof; no auto-send."""
-        if (explicitly_approved is not True or self._absence is None or lookup != self._absence
+        if (explicitly_approved is not True or not self.fresh_absence(lookup)
                 or self.manager.state.recovery_required is not True):
             return None
         goal = self.manager.approve_goal_retry(lookup.check)

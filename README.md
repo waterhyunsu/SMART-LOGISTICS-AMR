@@ -258,6 +258,7 @@ LIBGL_ALWAYS_SOFTWARE=1 rviz2
 | [MOVEIT 공항 기획](docs/MOVEIT_AIRPORT.md) | 승인된 서비스 목적·시연 조건·실행 결과 (ADR-016) |
 | `docs/reference/ORIGINAL_PROPOSAL.md` | 기술 목표·역할·일정의 기준이 되는 초기 제안서 |
 | `docs/PRD.md` | 기능 요구사항 및 Priority P0/Priority P1/Priority P2 우선순위 |
+| [로봇 상태 흐름과 재개 기획서](docs/ROBOT_STATE_FLOW.md) | 주문 접수부터 HOME 복귀까지의 흐름, 미하역 알림 화면, 중단 후 재개 조건 |
 | `docs/ARCHITECTURE.md` | 승인된 시스템 아키텍처 v1.0 |
 | `docs/INTERFACES.md` | 공통 데이터·통신 계약 |
 | `docs/SIM_TO_REAL.md` | 실차 검증 및 Gate 0~5 |

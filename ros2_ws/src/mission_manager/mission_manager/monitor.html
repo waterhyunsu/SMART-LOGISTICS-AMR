@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MOVEIT · 인계 상태</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0; background:#eff4f7; color:#112f44; font:500 1rem/1.5 system-ui,sans-serif; word-break:keep-all; overflow-wrap:anywhere}
+main {width:min(94%,52rem); margin:6vh auto}
+header,footer {display:flex; justify-content:space-between; align-items:center; gap:1rem}
+header {padding:.7rem 0; border-bottom:2px solid #153449}
+b {letter-spacing:.04em}
+section {border-left:.55rem solid var(--ink); background:white; padding:clamp(1rem,4vw,3rem); margin:1rem 0}
+main {--ink:#006a5e}
+main[data-level=staff] {--ink:#a14900}
+main[data-level=control],main[data-level=hold] {--ink:#ad3026}
+#label {color:var(--ink);font-weight:750}
+h1 {font-size:clamp(1.6rem,4.6vw,3rem); line-height:1.25;margin:.65em 0 .45em}
+p {margin:0;color:#42596b;font-size:clamp(1rem,2vw,1.4rem)}
+footer {font-size:.88rem;color:#485f72}
+@media(max-height:480px) {main {margin:1vh auto} section {padding:1rem;margin:.5rem 0}}
+</style>
+<main id="panel" data-level="hold">
+<header><b>MOVEIT</b> MOCK · SIM / 인계 상태</header>
+<section aria-live="polite" aria-atomic="true">
+<div id="label">연결 중</div><h1 id="message">상태를 확인하고 있습니다</h1><p id="detail"></p>
+</section>
+<footer><span>읽기 전용 · 인계와 승인은 관제에서 진행하세요.</span><time id="stamp"></time></footer>
+</main>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+function notice(s) {
+  const g = s.current_goal;
+  const b = s.bag_slots;
+  const a = s.unloading_alert;
+  const hold = (text, hint) => ['hold','확인 필요',text,hint];
+  if (s.recovery_required) {
+    if (s.bag_resume?.ready) return hold('짐 복원 확인', '관제에서 재개 승인을 기다립니다.');
+    return hold('기존 목표 확인 중', '로봇이 계속 움직일 수 있습니다. 인계 안내가 나올 때까지 기다리세요.');
+  }
+  if (!s.waiting_confirmation && g && (!s.run_authorized || !s.ready)) {
+    return hold('주행 상태 확인 필요','기존 목표가 실행 중일 수 있습니다. 관제에 문의하세요.');
+  }
+  if (s.handoff_requires_run) return hold('관제 재승인 대기','도착을 확인했습니다. 재승인 후 새 안내를 기다리세요.');
+  if (s.mission_status === 'completed') return ['ok','미션 완료','HOME 도착','모든 인계를 마쳤습니다.'];
+  if (b?.alarm) return hold('적재함 상태 불일치','다른 칸에 변화가 있는지 관제에서 확인하세요.');
+  if (!s.ready) return hold('준비 상태 미확인','연결과 장치 상태를 관제에서 확인하세요.');
+  if (s.waiting_confirmation && !s.run_authorized) return hold('실행 승인 대기','관제에 문의하세요.');
+  if (!s.waiting_confirmation) {
+    if (!s.run_authorized) return ['ok','출발 전','실행 대기','관제에서 준비 상태를 확인하세요.'];
+    return ['ok','인계 전',g ? g.waypoint_id + ' 목표 처리 중' : '다음 목표 확인 중','도착 안내가 나올 때까지 기다리세요.'];
+  }
+  const step = s.steps.find(item => item.step_id === g.step_id);
+  const n = b?.target_slot;
+  if (!step || !b?.observed_after_arrival || ![1,2].includes(n) || b.occupied.length !== 2 ||
+      !b.occupied.every(value => typeof value === 'boolean')) {
+    return hold('센서 상태 미확인','두 칸의 최신 상태를 확인할 때까지 기다리세요.');
+  }
+  const place = g.waypoint_id + ' 도착';
+  const slot = n + '번 칸';
+  if (b.handoff_ready) return ['ok',place,slot + ' 직원 확인 대기','관제에서 인계 확인을 눌러 주세요.'];
+  if (!b.dispatch_ready) return hold('적재함 확인 중','관제 안내를 기다리세요.');
+  if (step.kind === 'PICKUP') return ['ok',place,slot + '에 짐을 실어 주세요','다른 칸은 그대로 두세요.'];
+  if (step.kind !== 'DROPOFF' || !b.occupied[n-1]) return hold('인계 상태 확인 중','관제 안내를 기다리세요.');
+  if (a && a.mission_id === s.mission_id && a.attempt_id === g.attempt_id &&
+      a.step_id === step.step_id && a.target_slot === n && a.waypoint_id === g.waypoint_id) {
+    if (a.level === 'control') return ['control',place+' · 하역 지연',slot+' 하역에 현장 지원이 필요합니다','관제 담당자는 현장 직원에게 확인해 주세요.'];
+    if (a.level === 'staff') return ['staff',place+' · 하역 재알림',slot+'의 짐이 아직 남아 있습니다','해당 칸의 짐만 꺼내 주세요.'];
+  }
+  return ['ok',place,slot+'의 짐을 꺼내 주세요','다른 칸은 그대로 두세요.'];
+}
+function show([level,label,message,detail]) {
+  byId('panel').dataset.level = level;
+  for (const [id,text] of Object.entries({label,message,detail})) {
+    if (byId(id).textContent !== text) byId(id).textContent = text;
+  }
+}
+async function poll() {
+  const start = performance.now();
+  try {
+    const response = await fetch('/v1/state', {cache:'no-store',signal:AbortSignal.timeout(900)});
+    if (!response.ok) throw Error();
+    const s = await response.json();
+    if (!s.mission_id || performance.now()-start > 900) throw Error();
+    show(notice(s));
+    byId('stamp').textContent = new Date().toLocaleTimeString('ko-KR');
+  } catch {
+    show(['hold','연결 끊김','상태를 확인할 수 없습니다','연결이 복구될 때까지 짐을 그대로 두세요.']);
+    byId('stamp').textContent = '';
+  }
+  setTimeout(poll,500);
+}
+poll();
+</script>
+</html>
