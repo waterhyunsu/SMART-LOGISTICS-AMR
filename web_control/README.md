@@ -412,3 +412,9 @@ web_control/
 ## 강의실 무적재 이동 (`/navigate`, 로컬 MOCK)
 
 현재 위치 → S1 이동·HOME 별도 요청·상태 확인·취소 화면. `docs/REAL_NAVIGATION_API.md` v1 기준, A의 로컬 MOCK만 연결한다. 실행·규칙·시험 결과·A 확인 사항은 [NAVIGATE.md](NAVIGATE.md).
+
+## 미하역 알림과 현장 연동
+
+PC와 직원 화면은 현재 하역 단계의 `a_state.unloading_alert`를 표시한다. SIM에서는 A가 단계를 결정한다. MOCK에서는 두 칸 센서를 켜고 자동 변경을 끈 뒤 하역할 칸을 점유한 채 기다린다. 30초에 직원에게 다시 안내하고 60초에 관제 지원을 요청한다. 센서 단절이나 잘못된 칸 변경이 있으면 연속 대기를 다시 측정한다. 짐을 꺼낸 뒤에도 직원 확인이 필요하다.
+
+REAL 형식의 무적재 요청은 [별도 로컬 관제 세션](../experiments/classroom_prep/real_field/E_CONSOLE.md)에서 시험한다. 기존 웹 앱의 MOCK·SIM 모드 및 물류 실행 범위는 그대로다.

@@ -113,3 +113,9 @@ body.navmode main { display: none; }
 /* 인계 화면(메인)에서 무적재 이동을 펼치는 버튼 */
 .btn.navgo { height: 64px; font-size: 22px; background: #eff6ff; color: #1d4ed8; border: 2px solid #93c5fd; }
 .btn.navgo.hide { display: none; }
+
+/* 짧은 가로 화면에서 안내가 기존 보조 문구 자리를 사용한다. */
+#unloading-alert:not([hidden]) + .sub { display: none; }
+#unloading-alert { padding: 7px 10px; border-radius: 8px; color: var(--amber); background: var(--amber-bg);
+  font-size: clamp(14px, 2vw, 17px); line-height: 1.35; font-weight: 700; word-break: keep-all; }
+#unloading-alert[data-level="control"] { color: var(--red); background: var(--red-bg); }

@@ -9,6 +9,7 @@ import math
 import threading
 import time
 from typing import Protocol
+from uuid import uuid4
 
 from mission_manager.navigation_commands import (
     Conditions, NavigationCommands, NavigationError, validate_command, validate_command_id,
@@ -114,6 +115,8 @@ class FieldNavigation:
         self._obs = self._permit = self._ticket = None
         self._sent = self._accepted = self._cancel = self._halted = False
         self._revoked = self._stop_pending = False
+        self._claiming = False
+        self._claimed_at = None
         self._endpoint = False
         self._clock_ns = clock_ns
         self._finished = self._terminal = self._window = None
@@ -137,6 +140,46 @@ class FieldNavigation:
     @property
     def mode(self):
         return self._mode
+
+    def reserve_logistics(self, mission_id):
+        """A-only exclusion, never motion permission. Serialize with nav grants."""
+        validate_command_id(mission_id)
+        with self._lock:
+            if (self._ticket or self._ledger.logistics_claim()
+                    or self._permit and self._conditions().approved):
+                raise NavigationError(409, 'owner_busy')
+            if self._origin != 'HOME' or not self._idle_at_origin():
+                raise NavigationError(409, 'not_ready')
+            token = uuid4().hex
+            self._permit = None
+            self._claiming = True
+            try:
+                reason = self._ledger.claim_logistics(mission_id, token)
+            finally:
+                self._claiming = False
+            if reason:
+                raise NavigationError(409, reason)
+            self._claimed_at = self._clock()
+            return token
+
+    def _idle_at_origin(self):
+        return (self._origin in self._points and self._fresh() and self._obs.idle()
+                and self._obs.goal_id is None and self._at(self._origin))
+
+    def finish_logistics(self, mission_id, token, *, reconciled=False):
+        """Require local mission reconciliation and a new idle pose. No HTTP route."""
+        with self._lock:
+            claim = self._ledger.logistics_claim()
+            if (reconciled is not True or not claim or self._ticket or self._origin != 'HOME'
+                    or not self._idle_at_origin()
+                    or claim != {'mission_id': mission_id, 'token': token}):
+                return False
+            if self._claimed_at is None:
+                return self._ledger.confirm_logistics_idle(token)
+            if self._obs.stamp <= self._claimed_at or not self._ledger.release_logistics(token):
+                return False
+            self._claimed_at = None
+            return True
 
     def _queue(self, ticket):
         if self._ticket is not None:
@@ -172,7 +215,7 @@ class FieldNavigation:
         obs = self._obs
         valid = self._fresh()
         grant = self._permit
-        allowed = self._sent or (
+        allowed = self._claiming or self._sent or (
             grant is not None and self._start_ok(grant[1])
             and 0 <= self._clock() - grant[2] < 2.)
         return Conditions(map_revision=self._revision, waypoints=tuple(self._points),
@@ -187,7 +230,7 @@ class FieldNavigation:
         """Local operator only. A distinct one-use grant is required per leg."""
         validate_command(command_id, waypoint_id, self._revision)
         with self._lock:
-            if (self._ticket or not self._start_ok(waypoint_id)
+            if (self._ticket or self._ledger.logistics_claim() or not self._start_ok(waypoint_id)
                     or self._ledger.context()['blocked_reason'] in ('review', 'owner_busy')):
                 raise NavigationError(409, 'not_ready')
             if self._replay:
@@ -206,6 +249,8 @@ class FieldNavigation:
             elif data['ready'] and self._permit:
                 choices = [self._permit[1]]
             data.update(mode=self._mode, waypoints=choices)
+            if self._ledger.logistics_claim():
+                data.update(ready=False, blocked_reason='owner_busy', waypoints=[])
             if not self._fresh() or data['blocked_reason'] == 'review':
                 data.update(current_pose=None, ready=False)
                 data['waypoints'] = []
@@ -432,6 +477,11 @@ class FieldNavigation:
             except Exception:
                 self._hold()
                 raise
+
+    def halt(self):
+        """Latch on local acquisition failures, before tearing down any servers."""
+        with self._lock:
+            self._hold()
 
     def close(self):
         with self._lock:

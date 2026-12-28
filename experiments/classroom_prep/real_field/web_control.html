@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MOVEIT · 무적재 이동</title>
+<style>
+  :root{font:16px/1.45 system-ui,sans-serif;color:#132e44;background:#f1f5f8}
+  *{box-sizing:border-box}
+  body{max-width:1010px;margin:auto;padding:clamp(12px,3vw,34px)}
+  header,nav,section{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  header{margin-bottom:18px}
+  b{letter-spacing:.05em;color:#006c66}
+  header span,#mode{font-weight:650}
+  #mode{margin-left:auto;font-size:.85rem;border-radius:6px;color:#fff;background:#193549;padding:5px 12px}
+  #mode.real{background:#933516}
+  article{padding:24px;background:white;border:1px solid #dbe3ea;border-radius:16px;min-width:0}
+  h1{font-size:1.35rem;margin:6px 0 18px}
+  p{margin:7px 0;color:#455d70}
+  code{display:block;overflow-wrap:anywhere;font-size:.85rem}
+  button,input{font:inherit;border:1px solid #cedae1;border-radius:9px;min-height:48px;padding:8px 16px}
+  button{font-weight:650;background:white;color:#14374c;cursor:pointer}
+  button:disabled{opacity:.5;cursor:default}
+  .primary{background:#006c66;color:white;border-color:#006c66}
+  #cancel{color:#9e291b;border-color:#d98f87}
+  #panel{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  #login{max-width:540px;margin:8vh auto}
+  #key{flex:1;min-width:170px}
+  #stops{display:grid;grid-template-columns:repeat(auto-fit,minmax(65px,1fr))}
+  #stops [aria-pressed=true]{background:#d7f1eb;border:2px solid #006c66;color:#075d59}
+  nav{margin-top:18px}
+  #alert{color:#933516;font-weight:650}
+  [hidden]{display:none!important}
+  @media(max-width:640px){#panel{grid-template-columns:1fr}}
+  @media(max-height:480px){
+    :root{font-size:14px}body{padding:10px 16px}header{margin-bottom:8px}
+    h1{margin:4px 0 10px}article{padding:13px 16px}button{min-height:44px;padding:7px 10px}
+    nav{margin-top:10px}p{margin:4px 0}
+  }
+</style>
+<header><b>MOVEIT</b><span>무적재 이동</span><span id="mode">연결 전</span></header>
+<article id="login">
+  <h1>현장 관제 연결</h1>
+  <section><input aria-label="임시 접속키" type="password" id="key" autocomplete="off" placeholder="임시 접속키">
+  <button id="connect" class="primary">연결</button></section>
+  <p>접속키는 이 탭에서만 사용합니다. 새로고침하면 다시 입력해 주세요.</p>
+</article>
+<main id="panel" hidden>
+  <article>
+    <span id="location"></span>
+    <h1 id="action">목적지 선택</h1>
+    <section id="stops"></section>
+    <nav>
+      <button id="prepare" class="primary">이동 요청 등록</button>
+      <button id="submit" class="primary" hidden>승인된 요청 전송</button>
+      <button id="discard" hidden>요청 철회</button>
+      <button id="cancel" hidden>이동 취소 요청</button>
+    </nav>
+  </article>
+  <article>
+    <span>명령 상태</span><h1 id="state" aria-live="polite"></h1>
+    <code id="cid"></code><p id="hint"></p>
+    <p>지도 버전</p><code id="revision"></code>
+  </article>
+</main>
+<p id="alert" role="alert"></p>
+<script>
+const el = id => document.getElementById(id);
+const labels = {ACCEPTED:"접수 완료",NAVIGATING:"이동 중",WAITING_OBSTACLE:"장애물 대기",
+  ARRIVED:"도착",CANCELED:"취소 완료",CANCELING:"취소 처리 중",FAILED:"이동 실패",
+  REVIEW:"현장 확인 필요",CLOSED_UNCONFIRMED:"결과 미확인으로 종료"};
+let token="", latest=null, selected="", sending=false, reading=false, last=0, sequence=0;
+async function api(path="", body) {
+  const options = {headers:{Authorization:"Bearer "+token},cache:"no-store",redirect:"error",
+    signal:AbortSignal.timeout(2500)};
+  if (path) options.method = "POST";
+  if (body) { options.headers["Content-Type"]="application/json"; options.body=JSON.stringify(body); }
+  const response=await fetch("/api/field"+path,options);
+  if (!response.ok) throw response.status;
+  return response.json();
+}
+function lock(message){
+  latest=null; selected=""; el("alert").textContent=message;
+  for (const btn of document.querySelectorAll("main button")) btn.disabled=true;
+  el("state").textContent="상태 미확인"; el("location").textContent="위치 미확인";
+  el("hint").textContent="기존 요청의 결과를 다시 조회하고 있습니다.";
+}
+function draw(data){
+  latest=data;
+  const {context:c,proposal:p,receipt:r,phase,granted}=data;
+  const prepared=phase==="PREPARED", other=c.other_state;
+  const occupied=!c.active_command_id && c.blocked_reason==="owner_busy";
+  const select=!prepared && !c.active_command_id && c.located && c.waypoints.length>0
+    && c.blocked_reason!=="review" && c.blocked_reason!=="owner_busy"
+    && (phase!=="SUBMITTED" || r?.state==="ARRIVED");
+  el("login").hidden=true; el("panel").hidden=false;
+  el("mode").textContent=c.mode==="REAL"?"REAL · 실차":"BENCH · 격리 시험";
+  el("mode").className=c.mode==="REAL"?"real":"";
+  el("location").textContent=c.located?"현재 위치 확인":"위치 미확인";
+  el("revision").textContent=c.map_revision;
+  el("action").textContent=select?"목적지 선택":prepared?"등록된 목적지":c.active_command_id?"이동 관리":"새 요청 잠금";
+  if (!select || !c.waypoints.includes(selected)) selected="";
+  const stops=el("stops");
+  const visible=prepared?[p.waypoint_id]:select?c.waypoints:[];
+  if (stops.dataset.items!==visible.join(",")){
+    stops.dataset.items=visible.join(",");
+    stops.replaceChildren(...visible.map(id=>{
+      const button=document.createElement("button"); button.textContent=id;
+      button.onclick=()=>{if(latest){selected=id; draw(latest);}};
+      return button;
+    }));
+  }
+  for (const button of stops.children){
+    button.disabled=!select;
+    button.setAttribute("aria-pressed",button.textContent===(prepared?p.waypoint_id:selected));
+  }
+  el("prepare").hidden=!select; el("prepare").disabled=!selected;
+  el("submit").hidden=!(prepared && granted); el("discard").hidden=!prepared;
+  el("cancel").hidden=!(p && c.active_command_id===p.command_id && c.can_cancel);
+  for (const id of ["submit","discard","cancel"]) el(id).disabled=false;
+  el("cid").textContent=other?c.active_command_id:p?.command_id||"";
+  el("state").textContent=occupied?"물류 작업 점유 중":other?"다른 명령 진행 중":prepared?p.waypoint_id+
+    (granted?" · 전송 가능":" · 현장 승인 대기"):r?r.waypoint_id+" · "+labels[r.state]:
+    phase==="REJECTED"?"접수 거절":select?"요청 대기":"준비 확인 필요";
+  el("hint").textContent=occupied?"물류 작업 해제 후 다시 확인하세요.":
+    prepared?"현장 담당자가 명령 번호와 목적지를 확인합니다.":
+    c.active_command_id?"취소 요청 후에도 정지와 최종 결과를 확인하세요.":
+    select?"각 구간은 별도로 승인합니다. HOME도 새 요청이 필요합니다.":"새 요청이 잠겨 있습니다.";
+}
+async function run(op){
+  if (sending || (!op && reading) || !token) return;
+  if (op && (!latest || performance.now()-last>2000)) return lock("갱신 지연 · 조작 잠금");
+  if (op) sending=true; else reading=true;
+  const seq=++sequence;
+  let note="";
+  try {
+    if (op && latest) {
+      const current=latest;
+      for (const btn of document.querySelectorAll("main button")) btn.disabled=true;
+      try {
+        if (op==="prepare") await api("/prepare",{waypoint_id:selected,map_revision:current.context.map_revision});
+        else await api("/"+current.proposal.command_id+"/"+op);
+      } catch { note="요청 응답을 확인하지 못했습니다. 아래 기록을 확인하세요."; }
+    }
+    const data=await api();
+    if (seq!==sequence) return;
+    draw(data); last=performance.now(); el("alert").textContent=note;
+  } catch(e) {
+    if (seq!==sequence) return;
+    if (e===401){token=""; el("login").hidden=false; el("panel").hidden=true;}
+    lock(e===401?"접속키를 확인하세요.":"연결 또는 상태 미확인 · 새 명령 잠금");
+  } finally {if(op) sending=false; else reading=false;}
+}
+el("connect").onclick=()=>{token=el("key").value;el("key").value="";run();};
+el("key").onkeydown=e=>{if(e.key==="Enter") el("connect").click();};
+for (const op of ["prepare","submit","discard","cancel"]) el(op).onclick=()=>run(op);
+setInterval(()=>{if(latest && performance.now()-last>2000)lock("갱신 지연 · 조작 잠금"); run();},700);
+</script>
+</html>

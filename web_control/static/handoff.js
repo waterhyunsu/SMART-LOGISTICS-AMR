@@ -267,6 +267,7 @@ function render() {
   // 시도가 바뀌거나 복구가 끝나면 이전 재출발 요청은 끝난 것
   if (H.resume && (!j.resume || j.resume.attempt !== H.resume.attempt) && H.resume.state !== 'sending') H.resume = null;
   const v = view(j, a);
+  renderUnloadingAlert(j, true);
 
 
   const route = j.route;
