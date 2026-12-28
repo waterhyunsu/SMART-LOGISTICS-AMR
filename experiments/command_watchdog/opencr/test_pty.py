@@ -103,8 +103,17 @@ def test_wire(trial, mode):
         stop = next(i for i in range(start, len(commands)) if commands[i][1:] == (0, 0))
         sent = {"tight_left": (1, 7), "tight_right": (1, -7)}.get(mode, (2, 3))
         assert all(pair[1:] == sent for pair in commands[start:stop])
-        if mode.startswith("tight"):
+        if mode in ("left", "right", "tight_left", "tight_right"):
             assert .47 <= commands[stop][0] - commands[start][0] < .7
+            # The mock must actually have reported the requested wheel held
+            # while the other advanced. A generic early fault is not evidence.
+            moving = [(l, r) for t, l, r in board.wheels
+                      if commands[start][0] < t < commands[stop][0]]
+            side = 0 if mode.endswith("left") else 1
+            assert any(pair[side] == 0 and pair[1 - side] > 0 for pair in moving), moving
+        if mode in ("lost_read", "lost_write", "lost_stop", "frozen"):
+            assert board.first_fault is not None
+            assert commands[start][0] <= board.first_fault <= commands[stop][0]
         assert all(pair[1:] == (0, 0) for pair in commands[stop:])
         if mode == "normal":
             assert commands[stop][0] - commands[start][0] > 1

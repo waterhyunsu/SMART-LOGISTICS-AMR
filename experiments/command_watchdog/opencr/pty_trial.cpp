@@ -35,6 +35,10 @@ int main(int argc, char **argv) {
   std::signal(SIGTERM, terminate_trial);
   SDK sdk({name, 200, 1000000, 2.0f});  // waffle_pi.yaml
   const bool tight = mode == "tight_left" || mode == "tight_right";
+  const bool wheel_test = tight || mode == "left" || mode == "right";
+  const bool interlock_test = mode == "torque" || mode == "button" ||
+                              mode == "battery" || mode == "calibration";
+  bool interlock_seen = false;
   OpenCrBridge<SDK> bridge(sdk, sources);
   // The duration test needs >1 s of driving. For stop-specific cases
   // allow 6 moving reads, then the zero frame and 19 more reads.
@@ -44,10 +48,25 @@ int main(int argc, char **argv) {
       std::cout << "closing" << std::endl;
       return 0;  // destructor must stop the sole writer
     }
-    auto report = bridge.report();
+    ReportCheck check;
+    auto report = bridge.report(&check);
     if (report && report->state == StopState::fault) {
-      std::cerr << "frame " << n << " guard reason " << static_cast<int>(bridge.reason())
-                << " sdk fault " << sdk.guard_fault.load() << std::endl;
+      std::cerr << "frame " << n << " guard reason " << static_cast<int>(check.reason)
+                << " sdk fault " << check.sdk_fault << " report=" << check.failure
+                << " ack_age_ns=" << check.ack_age << " read_age_ns=" << check.read_age
+                << " wheel_age_ns=" << check.wheel_age << " scan_age_ns=" << check.scan_age
+                << " wall_elapsed_ns=" << check.wall_elapsed
+                << " clock_skew_ns=" << check.skew << std::endl;
+      if (interlock_test && !interlock_seen) return 11;
+      // The writer, its idle timer or this very report may be first to
+      // observe the stall. The PTY also requires the actual wheel pattern
+      // and the stall time window. Reject unrelated SDK/ACK failures.
+      if (wheel_test) {
+        const bool detected_here = check.reason == Reason::none &&
+          std::string(check.failure) == "cycle" && !check.sdk_fault;
+        if (check.ack_age >= 100000000 || (!detected_here && check.reason != Reason::watchdog &&
+            check.reason != Reason::stall)) return 12;
+      }
       std::cout << "fault" << std::endl;
       return 0;
     }
@@ -132,6 +151,7 @@ int main(int argc, char **argv) {
           return 0;
         }
       } catch (const std::runtime_error &error) {
+        if (std::string(error.what()) == "OpenCR interlock") interlock_seen = true;
         std::cerr << "read " << n << " failed: " << error.what() << std::endl;
         if (!sdk.guard_fault || !n) return 4;
       }
