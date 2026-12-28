@@ -149,3 +149,21 @@ def test_intermittent_echo_requires_independently_persistent_blindness():
     assert fixed_shadows(scans, calibration())
     scans[:10] = [frame() for _ in range(10)]
     assert not fixed_shadows(scans, calibration())
+
+
+@pytest.mark.parametrize("distance", [.25, .75, 1.15])
+def test_target_in_previously_blind_flank_is_not_a_post(distance):
+    """A real return inside yesterday's shadow must supersede missing data."""
+    from .recurring import shadow_pairs
+    templates = calibration()
+    missing = dict.fromkeys(range(41, 46), nan)
+    blind = frame(changes=missing)
+    pair, = shadow_pairs(blind, templates)
+    for index in pair.missing:
+        scan = frame(changes={**missing, index: distance})
+        labelled = {i for p in shadow_pairs(scan, templates) for i in p.beams}
+        labelled.update(i for p in classify(scan, templates) for i in p)
+        assert index not in labelled
+        assert scan.ranges[index] == distance
+        if distance == .25:
+            assert index in evidence(scan, templates).near
