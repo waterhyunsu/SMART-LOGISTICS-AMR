@@ -296,3 +296,27 @@ class ResidualHistory:
             if min(counts.values()) >= MIN_FRAMES:
                 result[i] = counts
         return result
+
+
+# 12/28 assembly only. Rounded sensor bearings and observed surface distances,
+# not surveyed post centres, exclusion masks or visibility behind the frame.
+_POST_BANDS_1228 = (
+    ('front_right', -58, -54, 155, 165),
+    ('front_left', 56, 59, 162, 163),
+    ('rear_left', 120, 121, 164, 164),
+    ('rear_left', 122, 124, 192, 196),
+)
+
+
+def post_labels_1228(scan: Scan) -> dict[int, str]:
+    """Diagnostic labels, including subminimum returns. Never change raw hits."""
+    labels = {}
+    for i, r in enumerate(scan.ranges):
+        if not 0 < r <= NEAR_M:
+            continue
+        angle, mm = round(wrap(scan.angle(i))), round(1000*r)
+        for name, start, end, low, high in _POST_BANDS_1228:
+            if start <= angle <= end and low <= mm <= high:
+                labels[i] = name
+                break
+    return labels

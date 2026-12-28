@@ -205,3 +205,20 @@ def test_history_rejects_partial_sweeps_and_under_range():
     assert not history.support(replace(frame(), minimum=.18), ())
     partial = ResidualHistory({'a': window(), 'b': window(count=120)})
     assert not partial.support(frame(), ())
+
+
+def test_post_labels_do_not_clear_or_bridge_ranges():
+    from .recurring import post_labels_1228, stationary_labels
+
+    rays = [inf]*360
+    for i, r in [(304, .155), (57, .163), (120, .164), (123, .195),
+                 (124, .180), (122, .214), (305, .74), (306, 1.1), (303, .25),
+                 (56, nan), (160, .163)]:
+        rays[i] = r
+    scan = Scan(0., 0., 1., tuple(rays), .16)
+    before = stationary_labels(scan, ())
+    assert post_labels_1228(scan) == {304: 'front_right', 57: 'front_left',
+                                      120: 'rear_left', 123: 'rear_left'}
+    assert scan.ranges == tuple(rays)
+    assert stationary_labels(scan, ()) == before
+    assert set(before['raw_near']) == {304, 57, 120, 123, 124, 122, 303, 160}
