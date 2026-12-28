@@ -7,6 +7,7 @@
 #include "leg_worker.hpp"
 #include "local_link.hpp"
 #include "sdk_leg.hpp"
+#include <exception>
 #include <iostream>
 #include <poll.h>
 #include <sys/socket.h>
@@ -21,7 +22,40 @@ Binding sources{Goal{1}, Gid(16,'v'),
 LegPlan leg{sources.goal, Goal{2}, "synthetic", 1.2};
 
 #ifdef MOVEIT_SDK_PTY
-using TestSDK = robotis::turtlebot3::DynamixelSDKWrapper;
+using BaseSDK = robotis::turtlebot3::DynamixelSDKWrapper;
+struct TestSDK : BaseSDK {
+  using BaseSDK::BaseSDK;
+  // Written by the sole writer and inspected only after LegWorker joined.
+  // Keep earlier transactions even if the last write is a fallback zero.
+  struct Span {
+    int64_t start=0, selected=0, decided=0, returned=0;
+    bool ok=false;
+  };
+  std::array<Span, 4> recent{};
+  size_t writes=0;
+  template<class Select>
+  bool write_guarded(Select select) {
+    auto & s = recent[writes++ % recent.size()];
+    s = {};
+    s.start = local_time().mono;
+    s.ok = BaseSDK::write_guarded([&](uint8_t * data) {
+      s.selected = local_time().mono;
+      select(data);
+      s.decided = local_time().mono;
+    });
+    s.returned = local_time().mono;
+    return s.ok;
+  }
+  ~TestSDK() {
+    if (!std::uncaught_exceptions()) return;
+    for (size_t i=writes-std::min(writes,recent.size()); i<writes; ++i) {
+      const auto & s = recent[i % recent.size()];
+      std::cerr << "write=" << i+1 << " start_ns=" << s.start
+                << " selected_ns=" << s.selected << " decided_ns=" << s.decided
+                << " returned_ns=" << s.returned << " ok=" << s.ok << '\n';
+    }
+  }
+};
 #else
 struct TestSDK {
   std::atomic<bool> guard_fault{false};
@@ -234,7 +268,7 @@ void trial(TestSDK & sdk, const std::string & mode) {
     });
     return r;
   };
-  accepted(1);
+  auto previous = accepted(1);
   int seq = 1;
   const int moving_until = mode == "normal" ? 63 : 10;
   const bool straight = leg.planned_m == .75;
@@ -245,11 +279,26 @@ void trial(TestSDK & sdk, const std::string & mode) {
   };
   while (pending()) {
     CHECK(seq < 4800);
-    std::this_thread::sleep_for(20ms);
+    // Budget the read, write and receipt inside the 20 ms sample period.
+    // Rebase each tick on its actual read start. Never send catch-up frames.
+    using Clock = std::chrono::steady_clock;
+    const auto read = Clock::time_point(std::chrono::nanoseconds(latest.sample->read_at));
+    std::this_thread::sleep_until(read + 20ms);
     ++seq;
-    latest = observe(sdk, seq, true);
-    CHECK(driver.submit(seq, latest));
-    accepted(seq);
+    const auto wake = local_time().mono;
+    try {
+      latest = observe(sdk, seq, true);
+      CHECK(driver.submit(seq, latest));
+      previous = accepted(seq);
+    } catch (...) {
+      const auto now = local_time().mono;
+      const auto & last = previous->stop;
+      std::cerr << "cycle_fail seq=" << seq << " last_checked=" << previous->sequence
+                << " wake_age_us=" << (wake - last.last_read_at) / 1000
+                << " ack_age_us=" << (now - last.checked_at) / 1000
+                << " cycle_ns=" << last.last_read_at << ".." << now << '\n';
+      throw;
+    }
   }
   wait_until([&] {return driver.healthy();});
   if (mode == "close") return;

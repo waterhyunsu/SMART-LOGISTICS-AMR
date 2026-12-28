@@ -129,6 +129,19 @@ StopReport clean_stop(Trial & t) {
 }
 
 void expired_before_next_poll() {
+  // Virtual elapsed times from the PTY failures. Match the comparison
+  // point in #68: age of the previous accepted write, not serial RTT.
+  for (int age_ms : {100, 118, 150, 369, 582}) {
+    Trial t(planned);
+    t.start();
+    const auto ack = t.report().checked_at;
+    t.port.advance(ack + age_ms*ms - t.port.now.mono);
+    CHECK(t.report().checked_at == ack);
+    CHECK(t.report().state == StopState::fault);
+    CHECK(!t.driver.can_heartbeat(t.port.now));
+    CHECK(!t.step(t.input(.02)));
+    t.locked();
+  }
   { Trial t; t.start();
     for (int i=0; i<2; ++i) {
       auto in=t.input(); in.command.reset(); CHECK(t.step(in));

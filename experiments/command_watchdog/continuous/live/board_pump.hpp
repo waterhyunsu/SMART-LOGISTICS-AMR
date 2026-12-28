@@ -69,12 +69,17 @@ bool run_reserved(int fd, SDK & sdk, rclcpp::Node & node,
   NavOwner owner(node,binding,[&](const auto & read,uint64_t seq,bool stopping){
     pubs.publish(sdk,read);
     supervisor.observe(read,seq,stopping);
+    // PTY fixtures emit one scan and (unless stopping) one twist per read.
+    // Their callbacks may arrive after the synchronized odometry. Field
+    // lidar and Nav2 have independent timestamps and keep their own checks.
     do {
       exec.spin_some(std::chrono::milliseconds(2));
       if (!rclcpp::ok() || intake.failed() || intake.blocked() ||
           local_time().mono-read.read_at>=50000000)
         throw std::invalid_argument("incomplete or obstructed cycle");
-    } while (!intake.ready(read.stamp));
+    } while (!intake.ready(read.stamp) ||
+             (mode=="BENCH" && (!intake.scan_at(read.stamp) ||
+                                (!stopping && !owner.velocity_at(read.stamp)))));
     return supervisor.evidence(read,seq,stopping);
   });
   supervisor.prepare(exec);

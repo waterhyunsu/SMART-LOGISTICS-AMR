@@ -13,7 +13,7 @@ from experiments.classroom_prep.real_field.planned_driver import Binding, Heartb
 from experiments.classroom_prep.real_field.local_watchdog import LocalWatchdog
 
 
-@pytest.mark.parametrize("case", ["normal", "missing", "post", "blind"])
+@pytest.mark.parametrize("case", ["normal", "missing", "post", "blind", "missing-scan", "missing-twist"])
 def test_pump(case):
     binary = os.getenv("MOVEIT_PUMP_TEST")
     if not binary:

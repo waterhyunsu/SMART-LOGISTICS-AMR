@@ -28,7 +28,9 @@ def watch(ready, done, output):
 
 def fault_overlaps(message, samples):
     """Overlap with the failing interval only. Shared delay does not prove causality."""
-    for start, end in dict.fromkeys(re.findall(r'window_ns=(\d+)\.\.(\d+)', message)):
+    # Prefer the last accepted read through failure over just the final SDK call.
+    cycles = re.findall(r'cycle_ns=(\d+)\.\.(\d+)', message)
+    for start, end in dict.fromkeys(cycles or re.findall(r'window_ns=(\d+)\.\.(\d+)', message)):
         a, b = int(start), int(end)
         if not 0 < a < b:
             continue

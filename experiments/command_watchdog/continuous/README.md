@@ -185,6 +185,23 @@ MOVEIT_TEST_GUARD_PTY=1 MOVEIT_TEST_SDK_LEG=1 MOVEIT_TEST_TWO_LEGS=1 \
 
 전진 75cm와 복귀에 서로 다른 목표 ID와 새 가상 포트를 사용한다. 복귀 시작은 명목상 도착점이다. 복귀 시 제자리 반 바퀴, 직진, 원래 방향 정렬 순으로 가상 엔코더를 적분한다. 각 구간의 0 응답 이후 정지 표본을 검사한다. 바퀴당 모의 단위는 8 tick/s, 바퀴 반경 33mm, 윤거 287mm를 사용한다. 이 옵션은 PTY에서만 사용한다. 실제 Nav2 경로 추종, 마찰, 제동 거리, 기체의 물리적 복귀 오차는 측정하지 않는다.
 
+#### 실패 시각을 #68과 비교하는 방법
+
+저장소 루트에서 위 SDK 환경을 준비하고 외부 장치 없이 실행한다. 시간 초과를 통과로 재분류하지 않는다.
+
+```bash
+MOVEIT_TEST_GUARD_PTY=1 MOVEIT_TEST_SDK_LEG=1 MOVEIT_TEST_TWO_LEGS=1 \
+  python3 -m experiments.command_watchdog.continuous.pty_timing \
+  -q --tb=short experiments/command_watchdog/continuous/test_leg_worker.py \
+  -k 'two_pty_legs or host_kill'
+```
+
+- 시험의 20ms는 읽기 시작부터 다음 읽기 시작까지의 목표 주기다. 매번 직전 실제 시작에 맞추므로 지각분을 보충하는 연속 쓰기가 없다. 새 양륜 읽기가 두 비영 쓰기 사이에 없으면 실패한다.
+- `cycle_fail`의 `wake_age_us`는 직전 읽기 시작부터 다음 주기 기상까지, `ack_age_us`는 직전 성공 보고에 반영된 쓰기 응답부터 예외 처리까지다. 보고 조회·오류 출력 시간도 들어갈 수 있어 SDK 호출 시간과 구분한다.
+- `write`는 실패 직전 최대 네 건의 호출 순번이다. 정지용 0 쓰기도 포함되어 상위 입력 순번과 다를 수 있다. 한 행 안에서 시작 → 잠금 후 선택 진입 → 판정 종료 → SDK 반환의 단조 시각(ns)을 비교한다. `ok=1`도 기한 내 수신이나 실제 제동을 보증하지 않는다.
+- `probe_overlap_ms`는 직전 성공 표본부터 실패 처리 시각까지의 구간을 우선한다. 해당 기록이 없을 때만 읽기 또는 보고 오류 구간을 사용한다. 타이머 중첩만으로 원인을 확정하지 않는다.
+- `test_virtual_out_and_back_75cm`은 별도 50ms 고정 시계로 직진·반회전·정지를 검증한다. 실제 시계와 PTY로 측정한 시험과 별도로 집계한다.
+
 [scan_audit](scan_audit.cpp)는 동일한 원본 스캔 변환기로 근접점과 최대 시각 간격을 집계한다. 신뢰하는 동일 세션의 Jazzy LaserScan CDR 앞에 각 메시지의 바이트 수를 little-endian uint32로 붙여 표준 입력으로 전달한다. 여러 기록을 시각 역순으로 이어 붙이지 않는다. 종료 코드 0은 해석 성공만 뜻하며 출력의 motion_authorized는 항상 false다. [재생 시험](test_scan_audit.py)에 빌드와 입력 예시가 있다.
 
 ## #69 보정 IMU와 Nav2 승인 연결 재현 (BENCH 전용)

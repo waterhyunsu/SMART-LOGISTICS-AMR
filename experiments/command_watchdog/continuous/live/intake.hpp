@@ -84,6 +84,9 @@ public:
     });
   }
   Intake(const Intake &)=delete;
+  bool scan_at(int64_t stamp) const {
+    return laser_.msg && ros_input::detail::stamp(laser_.msg->header)==stamp;
+  }
   bool ready(int64_t stamp) const {
     const auto b=stamps_.find("/battery_state");
     return !failed_ && !blocked_ && !audit_only_ && pending_.size()==1 &&

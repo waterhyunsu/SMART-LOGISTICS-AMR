@@ -53,8 +53,8 @@ struct Fixture {
     l.angle_increment=2*std::acos(-1.)/360;l.angle_max=359*l.angle_increment;
     l.range_min=.16;l.range_max=6;l.ranges.assign(360,2.f);
     if (seq==11 && test=="post") l.ranges[305]=.155f;
-    laser->publish(l);
-    if (!stopping) {
+    if (seq!=11 || test!="missing-scan") laser->publish(l);
+    if (!stopping && (seq!=11 || test!="missing-twist")) {
       Cmd v;
       v.header.stamp=i.header.stamp;v.header.frame_id="base_link";
       v.twist.linear.x=seq>=8?.03:0;

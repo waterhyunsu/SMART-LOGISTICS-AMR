@@ -60,6 +60,9 @@ public:
       });
   }
   NavOwner(const NavOwner &)=delete;
+  bool velocity_at(int64_t stamp) const {
+    return velocity_ && ros_input::detail::stamp(velocity_->header)==stamp;
+  }
   Input collect(const ros_input::BoardRead & read,uint64_t seq,bool stopping,
                 ros_input::NavFrame & receiver) {
     evidence_=pump_(read,seq,stopping);

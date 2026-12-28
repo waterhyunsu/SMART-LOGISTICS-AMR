@@ -355,6 +355,31 @@ def test_release_snapshot(tmp_path):
     subprocess.run([compile_test(tmp_path, 'release_snapshot_test.cpp')], check=True, timeout=3)
 
 
+def missing_wheel_samples(commands, wheels):
+    """Count adjacent moving writes without an intervening read, as in #68."""
+    reads = iter(t for t, *_ in wheels)
+    current = next(reads, None)
+    previous = None
+    missing = 0
+    for stamp, linear, angular in commands:
+        if not (linear or angular):
+            continue
+        if previous is not None:
+            while current is not None and current <= previous:
+                current = next(reads, None)
+            missing += current is None or current >= stamp
+        previous = stamp
+    return missing
+
+
+def test_missing_wheel_samples():
+    writes = [(1, 3, 0), (2, 3, 0), (3, 0, 10), (4, 0, 0)]
+    assert missing_wheel_samples(writes, []) == 2
+    assert missing_wheel_samples(writes, [(1,), (2,), (3,)]) == 2
+    assert missing_wheel_samples(writes, [(1.1,), (1.5,), (2.7,)]) == 0
+    assert missing_wheel_samples(writes, [(1.5,), (4.1,)]) == 1
+
+
 @pytest.mark.skipif(os.getenv('MOVEIT_TEST_TWO_LEGS') != '1', reason='~110s PTY endurance trial')
 def test_two_pty_legs(staged_worker):
     """Fresh PTY per leg, nominal turnaround pose. No localization or Nav2."""
@@ -363,7 +388,9 @@ def test_two_pty_legs(staged_worker):
         with MockOpenCR(waffle_geometry=True) as board:
             proc = subprocess.run([staged_worker, direction], stdin=board._slave,
                                   timeout=105, text=True, capture_output=True)
-            assert proc.returncode == 0, (direction, proc.stderr)
+            missing = missing_wheel_samples(board.commands, board.wheels)
+            if proc.returncode or missing:
+                pytest.fail(f'{direction} exit={proc.returncode} missing_reads={missing}\n{proc.stderr}')
             moving = [i for i, (_, v, w) in enumerate(board.commands) if v or w]
             assert moving[0] >= 7
             from itertools import groupby
@@ -395,3 +422,28 @@ def test_stationary_creep(sdk_build):
             inspect_stationary(host, mode='BENCH')
         assert proc.wait(timeout=2) == 6
         assert len(board.wheels) == 4 and not board.commands
+
+
+def test_virtual_out_and_back_75cm(leg):
+    """Compare PTY phases against the same DriverCycle under a fixed 50 ms clock."""
+    for returning in (False, True):
+        ids = ['03'*16 if returning else '01'*16, 'fa'*24,
+               '04'*16 if returning else '02'*16, 'map_1']
+        # Independent legs. Rotation is 0.10 rad/s for 31.4 s per half-turn.
+        commands = ['tick .75 0 0'] * 8
+        if returning:
+            commands += ['tick .75 0 .10'] * 628
+        commands += [f'tick {.75-i*.0015:.5f} .03 0' for i in range(500)]
+        if returning:
+            commands += ['tick 0 0 .10'] * 628
+        commands += ['revoke'] * 6
+        proc = subprocess.run([leg, '--leg', *ids, '.75'], input='\n'.join(commands),
+                              text=True, capture_output=True, timeout=5)
+        rows = list(map(json.loads, proc.stdout.splitlines()))
+        assert len(rows) == len(commands)
+        assert proc.returncode == 0, next((r for r in rows if r['state'] == 'fault'), proc.stderr)
+        assert rows[-1]['state'] == 'confirmed'
+        assert rows[-1]['distance_m'] == pytest.approx(.75)
+        assert sum(r['linear_cm_s'] == 3 for r in rows) == 500
+        assert sum(r['angular_centirad_s'] == 10 for r in rows) == (1256 if returning else 0)
+        assert all(not (r['linear_cm_s'] or r['angular_centirad_s']) for r in rows[-6:])
