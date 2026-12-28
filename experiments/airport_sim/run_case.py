@@ -139,7 +139,8 @@ def validate_cached_costs(snapshot):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("policy", choices=("fifo", "optimized", "one-bag", "two-slots", "slot-stop", "one-bag-stop"))
+    parser.add_argument("policy", choices=("fifo", "optimized", "one-bag", "two-slots", "slot-stop", "one-bag-stop",
+                                          "unload-recovery", "unload-crash"))
     parser.add_argument("results", type=Path)
     capture = parser.add_mutually_exclusive_group()
     capture.add_argument("--trace-planner-acks", type=Path, metavar="PROBE_SO",
@@ -211,7 +212,8 @@ def main():
         parser.error(str(exc))
     root = args.results.resolve()
     prefix = "opt" if args.policy == "optimized" else args.policy
-    limit = {"one-bag": 1, "two-slots": 2, "slot-stop": 2, "one-bag-stop": 1}.get(args.policy)
+    limit = {"one-bag": 1, "two-slots": 2, "slot-stop": 2, "one-bag-stop": 1,
+             "unload-recovery": 2, "unload-crash": 2}.get(args.policy)
     result_path = root / (args.policy + ".json")
     snapshot = root / "cost_snapshot.json"
     check = [sys.executable, "-u", str(HERE / "verify_airport.py")]
@@ -288,10 +290,19 @@ def main():
                "-p", "use_sim_time:=true", "-p", "wait_for_nav2_before_dispatch:=true",
                "-p", f"waypoints_file:={HERE / 'assets' / 'waypoints.yaml'}"], prefix + ".d.log",
               env=dispatch_environment(child_env))
-        scenario = args.policy if limit else "multi"
-        with (root / (args.policy + ".log")).open("x") as stream:
-            subprocess.run([*check, "mission", scenario, str(snapshot), str(result_path)],
-                           stdout=stream, stderr=subprocess.STDOUT, check=True)
+        if args.policy in ("unload-recovery", "unload-crash"):
+            # The verifier restarts its own gateway. Reap both on interruption.
+            command = [sys.executable, "-u", str(HERE / "verify_unloading.py"),
+                       str(snapshot), str(result_path), args.policy]
+            with ExitStack() as verifier:
+                proc = start(verifier, command, prefix + ".log")
+                if proc.wait():
+                    raise subprocess.CalledProcessError(proc.returncode, command)
+        else:
+            scenario = args.policy if limit else "multi"
+            with (root / (args.policy + ".log")).open("x") as stream:
+                subprocess.run([*check, "mission", scenario, str(snapshot), str(result_path)],
+                               stdout=stream, stderr=subprocess.STDOUT, check=True)
     launch_log = root / (prefix + ".launch.log")
     if "process has died" in launch_log.read_text():
         raise RuntimeError(f"Check SIM process failure in {launch_log.name}")
@@ -305,7 +316,11 @@ def main():
             raise RuntimeError(f"No complete {kind} handshake recorded in {launch_log.name}")
     if args.owned_follow_plugin and not (root / f"{prefix}.actions.csv").is_file():
         raise ValueError("Independent goal observations missing from owned-stop trial")
-    save_trip_audit(root, args.policy)
+    if args.policy in ("unload-recovery", "unload-crash"):
+        from verify_unloading import audit
+        audit(result_path)
+    else:
+        save_trip_audit(root, args.policy)
 
 
 def save_trip_audit(root, policy):

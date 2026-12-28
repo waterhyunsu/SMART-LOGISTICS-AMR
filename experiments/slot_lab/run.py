@@ -17,7 +17,7 @@ import rclpy
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.parameter import Parameter
 from rclpy.signals import SignalHandlerOptions
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.routing import Mount, Route
 import uvicorn
 
@@ -74,6 +74,9 @@ def create_web(url, virtual):
     async def panel(request):
         return FileResponse(HERE / 'index.html')
 
+    async def monitor(request):
+        return RedirectResponse(url + '/monitor')
+
     async def inputs(request):
         if request.method == 'POST':
             if virtual is None:
@@ -94,7 +97,7 @@ def create_web(url, virtual):
 
     # E mounts its static site at /. Register these test-only routes before it.
     app.router.routes.insert(0, Mount('/lab', routes=[
-        Route('/', panel), Route('/inputs', inputs, methods=['GET', 'POST'])]))
+        Route('/', panel), Route('/monitor', monitor), Route('/inputs', inputs, methods=['GET', 'POST'])]))
     return app
 
 
