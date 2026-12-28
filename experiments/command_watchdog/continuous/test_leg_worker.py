@@ -213,7 +213,7 @@ def test_single_writer(staged_worker, mode):
         check_writes(board, mode)
 
 
-@pytest.mark.parametrize('case', ['normal', 'disconnect', 'slow', 'late', 'wrong_plan', 'seq', 'wrong_mode', 'bad_echo', 'debug', 'lost_motor', 'lost_lease', 'residual'])
+@pytest.mark.parametrize('case', ['normal', 'host_kill', 'disconnect', 'slow', 'late', 'wrong_plan', 'seq', 'wrong_mode', 'bad_echo', 'debug', 'lost_motor', 'lost_lease', 'residual'])
 def test_local_link(staged_worker, case):
     from experiments.command_watchdog.mock_opencr import MockOpenCR
     from experiments.classroom_prep.real_field.budget_bench import LegBudget, estimate
@@ -224,7 +224,7 @@ def test_local_link(staged_worker, case):
     leg = LegBudget('01'+'00'*15, '02'+'00'*15, 'other' if case == 'wrong_plan' else 'synthetic',
                     1.2, *estimate(1.2), time.monotonic())
     binding = Binding(leg, b'n'*16)
-    with MockOpenCR() as board, host, child, subprocess.Popen(
+    with MockOpenCR(model_heartbeat=case == 'host_kill') as board, host, child, subprocess.Popen(
             [staged_worker, 'slow-link' if case == 'slow' else 'link'], stdin=board._slave, stdout=child) as proc:
         child.close()
         port = LocalWatchdog(host, mode='REAL' if case == 'wrong_mode' else 'BENCH')
@@ -248,6 +248,21 @@ def test_local_link(staged_worker, case):
                 assert report and report.seq == seq and report.state == 'pending', seq
                 time.sleep(.02)
             assert len(board.heartbeats) == 10
+            if case == 'host_kill':
+                # Only a virtual SDK worker. Stop all host writes mid-drive.
+                assert all(board._velocity)
+                proc.kill()
+                assert proc.wait(timeout=2) < 0
+                last = board.commands[-1]
+                assert any(last[1:])
+                deadline = time.monotonic() + 1.
+                while not board.firmware_stops and time.monotonic() < deadline:
+                    time.sleep(.01)
+                assert len(board.firmware_stops) == 1
+                assert .5 <= board.firmware_stops[0] - board.heartbeats[-1] < .65
+                assert board._velocity == (0, 0)
+                assert board.commands[-1] == last and len(board.heartbeats) == 10
+                return
             if case in ('bad_echo', 'debug', 'lost_motor', 'lost_lease'):
                 if case == 'bad_echo':
                     board._memory[19] ^= 1
