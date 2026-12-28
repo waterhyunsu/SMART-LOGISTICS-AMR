@@ -26,3 +26,17 @@ if(MOVEIT_DRIVER_INCLUDE AND MOVEIT_DXL_INCLUDE AND MOVEIT_DXL_LIBRARY)
   ament_target_dependencies(bench_node rclcpp sensor_msgs nav_msgs geometry_msgs action_msgs)
   target_link_libraries(bench_node ${MOVEIT_DXL_LIBRARY})
 endif()
+
+if(TARGET bench_node)
+  foreach(dep message_filters tf2 tf2_ros std_srvs)
+    find_package(${dep} REQUIRED)
+  endforeach()
+  add_executable(nav_pty nav_pty.cpp
+    ${MOVEIT_DRIVER_INCLUDE}/../src/dynamixel_sdk_wrapper.cpp
+    ${MOVEIT_DRIVER_INCLUDE}/../src/odometry.cpp)
+  target_compile_features(nav_pty PRIVATE cxx_std_17)
+  target_include_directories(nav_pty SYSTEM PRIVATE ${MOVEIT_DRIVER_INCLUDE} ${MOVEIT_DXL_INCLUDE})
+  ament_target_dependencies(nav_pty rclcpp sensor_msgs nav_msgs geometry_msgs action_msgs
+    message_filters tf2 tf2_ros std_srvs)
+  target_link_libraries(nav_pty ${MOVEIT_DXL_LIBRARY})
+endif()

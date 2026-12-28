@@ -37,7 +37,7 @@ private:
   static constexpr auto cmd="/cmd_vel";
 
   void require_publisher(const std::string & topic,const Gid & expected) {
-    auto publishers=node_.get_publishers_info_by_topic(topic);
+    auto publishers=node_.get_publishers_info_by_topic(node_.get_node_topics_interface()->resolve_topic_name(topic));
     if (publishers.size()!=1) throw std::invalid_argument("missing or competing publisher");
     const auto & id=publishers.front().endpoint_gid();
     if (Gid(reinterpret_cast<const char *>(id.data()),id.size())!=expected)

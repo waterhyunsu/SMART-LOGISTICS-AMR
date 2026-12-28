@@ -186,3 +186,29 @@ MOVEIT_TEST_GUARD_PTY=1 MOVEIT_TEST_SDK_LEG=1 MOVEIT_TEST_TWO_LEGS=1 \
 전진 75cm와 복귀에 서로 다른 목표 ID와 새 가상 포트를 사용한다. 복귀 시작은 명목상 도착점이다. 복귀 시 제자리 반 바퀴, 직진, 원래 방향 정렬 순으로 가상 엔코더를 적분한다. 각 구간의 0 응답 이후 정지 표본을 검사한다. 바퀴당 모의 단위는 8 tick/s, 바퀴 반경 33mm, 윤거 287mm를 사용한다. 이 옵션은 PTY에서만 사용한다. 실제 Nav2 경로 추종, 마찰, 제동 거리, 기체의 물리적 복귀 오차는 측정하지 않는다.
 
 [scan_audit](scan_audit.cpp)는 동일한 원본 스캔 변환기로 근접점과 최대 시각 간격을 집계한다. 신뢰하는 동일 세션의 Jazzy LaserScan CDR 앞에 각 메시지의 바이트 수를 little-endian uint32로 붙여 표준 입력으로 전달한다. 여러 기록을 시각 역순으로 이어 붙이지 않는다. 종료 코드 0은 해석 성공만 뜻하며 출력의 motion_authorized는 항상 false다. [재생 시험](test_scan_audit.py)에 빌드와 입력 예시가 있다.
+
+## #69 보정 IMU와 Nav2 승인 연결 재현 (BENCH 전용)
+
+[시험](live/test_nav_pty.py)은 실제 Jazzy bt_navigator를 격리된 네임스페이스에 띄운다. 계획 요청과 이동 요청에서 서로 다른 UUID를 받아 [가상 보드 실행 파일](live/nav_pty.cpp)에 전달한다. 계획 서버는 고정 경로를 반환하며 FollowPath 서버는 요청만 기록한다. 실제 주행 제어기와 연결하지 않는다.
+
+1. 같은 SDK 읽기에서 원본 IMU와 양륜 상태를 발행한다. 정지 상태에서 2초 이상 작은 방향 오차를 누적시켜 ExactPairs의 보정량이 실제로 바뀌는지 확인한다. 같은 시각의 보정 IMU와 바퀴를 받은 TurtleBot3 Odometry의 방향을 보정 결과와 비교한다.
+2. Nav2 실행 중인 목표와 상태 발행자 GID를 확인한다. 별도 로컬 소켓에서 목표·계획 UUID와 단조 시각이 맞는 승인을 한 번만 받는다. 시험의 승인과 무관하게 68번째 주기부터 합성 속도를 넣는다.
+3. 정상 승인 시 가상 바퀴의 이동과 철회 후 정지를 확인한다. 승인 누락·목표 불일치·계획 불일치·만료는 처음부터 속도 0, 주행 중 중복 승인은 마지막 속도 0을 요구한다. 상위 목표와 하위 FollowPath 취소도 확인한다. 의도한 거절 전에 주기가 끊기면 실패로 집계한다.
+
+저장소 루트에서 Jazzy와 시험용 Python 환경을 준비한다. TB3_SOURCE는 stage_driver가 검증하는 TurtleBot3 패키지 원본, DXL_INCLUDE는 dynamixel_sdk 폴더의 상위 경로, DXL_LIBRARY는 해당 SDK 공유 라이브러리 절대 경로다. 실차 실행 환경과 분리해 실행한다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+work=$(mktemp -d)
+live=experiments/command_watchdog/continuous/live
+python3 -m experiments.command_watchdog.stage_driver "$TB3_SOURCE" "$work/node"
+cmake -S "$live" -B "$work/build" -DPython3_EXECUTABLE=/usr/bin/python3 \
+  -DMOVEIT_DRIVER_INCLUDE="$work/node/include" \
+  -DMOVEIT_DXL_INCLUDE="$DXL_INCLUDE" -DMOVEIT_DXL_LIBRARY="$DXL_LIBRARY"
+cmake --build "$work/build" --target nav_pty
+export PYTHONPATH="$PWD:$PWD/ros2_ws/src/mission_manager:$PWD/web_control:$PYTHONPATH"
+export MOVEIT_NAV_PTY="$work/build/nav_pty" WEB_CONTROL_NO_APP=1
+python3 -m pytest -q "$live/test_nav_pty.py"
+```
+
+가상 직렬 포트와 시험용 속도 토픽만 사용한다. 라이다, 위치 신뢰도, 시야 확보, 보드 정지 보장, 작업자 승인은 시험 입력이다. 이 프로그램을 REAL 실행기로 사용하지 않는다. Gazebo 공항 시험과 관제 BENCH는 각각 별개이며 세 결과를 합쳐 실차 왕복 성공으로 해석하지 않는다.

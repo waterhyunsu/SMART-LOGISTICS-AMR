@@ -128,7 +128,7 @@ public:
     failed_=true;
     const auto now=local_time().wall;
     for (const auto & [name, id] : ids_) {
-      const auto pubs=node_.get_publishers_info_by_topic(name);
+      const auto pubs=node_.get_publishers_info_by_topic(node_.get_node_topics_interface()->resolve_topic_name(name));
       const auto age=now-stamps_.at(name);
       if (pubs.size()!=1 || age<0 || age>=(name=="/scan"?500000000:180000000))
         throw std::invalid_argument("sensor graph or age");
