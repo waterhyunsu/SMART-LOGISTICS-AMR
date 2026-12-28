@@ -1,0 +1,51 @@
+# B 접근 방향 검토용 비교 설정 — D 의 실차 설정 초안과 같은 플래너·costmap 조건에서 use_astar 만 다르게 둔다.
+#
+# - 출처: ros2_ws/src/amr_navigation/config/nav2_real_overrides.yaml [초안-팀합의필요] 의 GridBased
+#   (NavFn, tolerance 0.0, allow_unknown false)와 robot_radius 0.22 [미확인: 상판 장착 후 실제 외곽].
+#   inflation 0.70 m / 3.0 은 Jazzy nav2_bringup 기본 nav2_params.yaml 의 global costmap 값이다(D 초안은 이 값을 바꾸지 않는다).
+# - 통합 설정의 플래너 ID 는 GridBased 이고 use_astar false 다. 여기서는 비교를 위해 NavFn 두 개를 올린다.
+#   NavFnDijkstra 가 통합 설정과 같은 조건이다.
+# - global costmap 은 static + inflation 만 쓴다. 주행 중 센서 장애물(obstacle layer)은 넣지 않는다.
+# - D 가 초안 값을 바꾸면 이 파일을 고치지 말고 새 파일을 추가한다 (config_version 이 달라진다).
+
+planner_server:
+  ros__parameters:
+    use_sim_time: false
+    expected_planner_frequency: 20.0
+    planner_plugins: ["NavFnAStar", "NavFnDijkstra"]
+    NavFnAStar:
+      plugin: "nav2_navfn_planner::NavfnPlanner"
+      tolerance: 0.0
+      use_astar: true
+      allow_unknown: false
+    NavFnDijkstra:
+      plugin: "nav2_navfn_planner::NavfnPlanner"
+      tolerance: 0.0
+      use_astar: false
+      allow_unknown: false
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      use_sim_time: false
+      update_frequency: 1.0
+      publish_frequency: 1.0
+      global_frame: map
+      robot_base_frame: base_footprint
+      robot_radius: 0.22
+      resolution: 0.05
+      track_unknown_space: true
+      always_send_full_costmap: true
+      plugins: ["static_layer", "inflation_layer"]
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        map_subscribe_transient_local: true
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 3.0
+        inflation_radius: 0.70
+
+map_server:
+  ros__parameters:
+    use_sim_time: false
+    # yaml_filename 은 launch 인자 map:=... 로 넘긴다.

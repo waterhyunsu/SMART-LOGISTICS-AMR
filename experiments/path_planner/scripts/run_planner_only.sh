@@ -19,7 +19,16 @@ LOG="$(mktemp -d)/planner_bench_launch.log"
 echo "map: $MAP"
 echo "launch log: $LOG"
 
-ros2 launch "$BENCH/launch/planner_bench.launch.py" map:="$MAP" >"$LOG" 2>&1 &
+# run_compare.py --params <file> must be the file the stack is launched with
+PARAMS=()
+ARGS=("$@")
+for i in "${!ARGS[@]}"; do
+    if [ "${ARGS[$i]}" = "--params" ] && [ -n "${ARGS[$((i + 1))]:-}" ]; then
+        PARAMS=("params_file:=$(realpath "${ARGS[$((i + 1))]}")")
+    fi
+done
+
+ros2 launch "$BENCH/launch/planner_bench.launch.py" map:="$MAP" "${PARAMS[@]}" >"$LOG" 2>&1 &
 LAUNCH_PID=$!
 cleanup() {
     # SIGINT is ignored by background jobs of a non-interactive shell, so stop ros2 launch with SIGTERM.

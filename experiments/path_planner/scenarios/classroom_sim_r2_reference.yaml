@@ -1,0 +1,30 @@
+# B 접근 방향 검토 — 공개 강의실 SIM 지도(r2_reference)의 다섯 지점, 방향별 20구간
+#
+# [초안-팀합의필요] 지도와 지점은 experiments/classroom_sim/2026-12-14/planning 의 SIM 전용 값이다.
+#   실측 강의실 지도·지점이 아니다. 실측본은 저장소 밖에서 같은 절차로 측정한다 (CLASSROOM_APPROACH.md).
+# points.<이름>: [x (m), y (m), yaw (deg)]. 모의 지점의 yaw 는 모두 0 이다.
+
+scenario_set: classroom_sim_r2_reference
+map:
+  name: r2_reference
+  yaml: ../../classroom_sim/2026-12-14/planning/maps/r2_reference.yaml   # 이 파일 기준 상대 경로
+  frame_id: map
+
+points:
+  HOME: [2.20, 2.35, 0]
+  S1:   [3.45, 2.35, 0]
+  S2:   [0.80, 1.95, 0]
+  G1:   [4.10, 3.45, 0]
+  G2:   [1.40, 0.80, 0]
+
+pairs:
+  - {id: HOME-S1, from: HOME, to: S1, reverse: true, expect: success}
+  - {id: HOME-S2, from: HOME, to: S2, reverse: true, expect: success}
+  - {id: HOME-G1, from: HOME, to: G1, reverse: true, expect: success}
+  - {id: HOME-G2, from: HOME, to: G2, reverse: true, expect: success}
+  - {id: S1-S2,   from: S1,   to: S2, reverse: true, expect: success}
+  - {id: S1-G1,   from: S1,   to: G1, reverse: true, expect: success}
+  - {id: S1-G2,   from: S1,   to: G2, reverse: true, expect: success}
+  - {id: S2-G1,   from: S2,   to: G1, reverse: true, expect: success}
+  - {id: S2-G2,   from: S2,   to: G2, reverse: true, expect: success}
+  - {id: G1-G2,   from: G1,   to: G2, reverse: true, expect: success}
