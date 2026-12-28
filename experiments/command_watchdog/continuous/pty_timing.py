@@ -6,6 +6,7 @@ Use only on a single host. Compare the same tests serially with and without a SI
 """
 import multiprocessing
 import time
+import re
 
 
 def watch(ready, done, output):
@@ -25,6 +26,17 @@ def watch(ready, done, output):
     output.send(samples)
 
 
+def fault_overlaps(message, samples):
+    """Overlap with the failing interval only. Shared delay does not prove causality."""
+    for start, end in dict.fromkeys(re.findall(r'window_ns=(\d+)\.\.(\d+)', message)):
+        a, b = int(start), int(end)
+        if not 0 < a < b:
+            continue
+        overlap = sum(max(0, min(b, round(t2 * 1e9)) - max(a, round(t1 * 1e9)))
+                      for t1, t2, *_ in samples)
+        yield a, b, overlap
+
+
 class Observe:
     def __init__(self):
         self.runs = []
@@ -35,7 +47,7 @@ class Observe:
     def pytest_runtest_logreport(self, report):
         if report.when == 'call':
             self.runs.append((report.nodeid, report.outcome, getattr(self, 'start', time.monotonic() - report.duration),
-                              time.monotonic(), report.duration))
+                              time.monotonic(), report.duration, report.longreprtext if report.failed else ""))
 
 
 def main():
@@ -60,13 +72,16 @@ def main():
         watcher.join()
     if watcher.exitcode != 0:
         raise RuntimeError('Clock observer failed')
-    for name, result, t1, t2, duration in probe.runs:
+    for name, result, t1, t2, duration, detail in probe.runs:
         gaps = [s for s in samples if s[0] < t2 and s[1] > t1]
         longest = max([s[2] for s in gaps], default=0)
         if longest or result != 'passed':
             print(f'{result} {name} window={t1:.5f}..{t2:.5f} '
                   f'call_ms={1e3*duration:.1f} max_probed_gap_ms={1e3*longest:.1f}')
         if result == 'failed':
+            for a, b, overlap in fault_overlaps(detail, gaps):
+                print(f'  fault_ns={a}..{b} window_ms={(b-a)/1e6:.2f} '
+                      f'probe_overlap_ms={overlap/1e6:.2f}')
             for begin, end, gap, skew in gaps:
                 print(f'  {begin:.5f}..{end:.5f} period_ms={1e3*gap:.1f} skew_ms={1e3*skew:.2f}')
     return rc

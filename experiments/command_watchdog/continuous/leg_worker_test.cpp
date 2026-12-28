@@ -163,9 +163,22 @@ Input synthetic(ros_input::NavFrame & receiver, const ros_input::BoardRead & boa
 
 Input observe(TestSDK & sdk, int seq, bool active, const std::string & fault = "") {
   static ros_input::NavFrame receiver(sources);  // one process per leg
+  static int64_t last_read = 0;
   const auto t = local_time();
-  sdk.read_data_set();
-  const ros_input::OpenCRFrame frame(sdk, t.mono, t.wall);
+  const auto prior = std::exchange(last_read, t.mono);
+  const bool already_faulted = sdk.guard_fault.load();
+  const auto frame = [&] {
+    try {
+      sdk.read_data_set();
+      return ros_input::OpenCRFrame(sdk, t.mono, t.wall);
+    } catch (...) {
+      const auto failed_at = local_time().mono;
+      std::cerr << "read fault seq=" << seq << " prior_fault=" << already_faulted
+                << " read_us=" << (failed_at - t.mono) / 1000
+                << " window_ns=" << (prior ? prior : t.mono) << ".." << failed_at << '\n';
+      throw;
+    }
+  }();
   receiver.feedback().capture(frame);
   auto metadata = synthetic(receiver, frame.board(), seq, active, fault);
   auto input = receiver.observe(local_time().mono, metadata, !active);
@@ -191,6 +204,7 @@ void check_receipt(const std::optional<Receipt> & r, uint64_t seq) {
     const auto now = local_time().mono;
     auto age = [now](int64_t stamp) {return stamp ? (now - stamp) / 1000000 : -1;};
     std::cerr << "receipt fault seq=" << seq << " checked=" << r->sequence
+              << " window_ns=" << r->stop.last_read_at << ".." << now
               << " reason=" << static_cast<int>(r->reason)
               << " read_age_ms=" << age(r->stop.last_read_at)
               << " ack_age_ms=" << age(r->stop.checked_at) << '\n';

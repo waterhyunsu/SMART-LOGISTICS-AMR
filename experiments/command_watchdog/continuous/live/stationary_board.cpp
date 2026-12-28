@@ -6,6 +6,20 @@
 #include <thread>
 
 using namespace moveit_guard::continuous;
+
+namespace {
+// Monotonic host durations, not board-clock timestamps. Retain the phases
+// straddling the largest board gap, so independent peaks are not added.
+struct Phases {
+  int64_t read=0, check=0, publish=0, spin=0;
+  void update(const Phases & p) {
+    read=std::max(read,p.read);
+    check=std::max(check,p.check);
+    publish=std::max(publish,p.publish);
+    spin=std::max(spin,p.spin);
+  }
+};
+}
 int main(int argc, char **argv) try {
   if (argc!=2 || !getenv("ROS_AUTOMATIC_DISCOVERY_RANGE") ||
       std::string(getenv("ROS_AUTOMATIC_DISCOVERY_RANGE"))!="LOCALHOST" ||
@@ -32,10 +46,15 @@ int main(int argc, char **argv) try {
   uint32_t last=0, peak=0;
   std::array<int32_t,2> lo{},hi{};
   unsigned count=0;
+  Phases previous, maxima, gap_previous;
+  int64_t gap_read=0, last_start=0, peak_period=0;
   const auto end=local_time().mono+26000000000LL;
   while (rclcpp::ok() && local_time().mono<end) {
     const auto t=local_time();
+    if (count) peak_period=std::max(peak_period,t.mono-last_start);
+    last_start=t.mono;
     sdk.read_data_set();
+    const auto read_end=local_time().mono;
     const ros_input::OpenCRFrame frame(sdk,t.mono,t.wall);
     const auto &b=frame.board();
     // Measure total encoder span, never forgive accumulating creep.
@@ -49,17 +68,37 @@ int main(int argc, char **argv) try {
         (count && b.board_ms<=last) || node->count_publishers("/cmd_vel") ||
         node->count_publishers("/clock")) throw std::runtime_error("stationary precondition");
     for (int i=150;i<174;++i) if (byte(i)) throw std::runtime_error("residual command");
-    if (count) peak=std::max<uint32_t>(peak,b.board_ms-last);
+    if (count && b.board_ms-last>peak) {
+      peak=b.board_ms-last;
+      gap_previous=previous;
+      gap_read=read_end-t.mono;
+    }
     last=b.board_ms;
     ++count;
+    const auto check_end=local_time().mono;
     pubs.publish(sdk,b);
+    const auto publish_end=local_time().mono;
     while (rclcpp::ok() && local_time().mono-t.mono<33000000)
       exec.spin_once(std::chrono::milliseconds(2));
+    previous={read_end-t.mono,check_end-read_end,publish_end-check_end,
+              local_time().mono-publish_end};
+    maxima.update(previous);
   }
+  const auto final_period=local_time().mono-last_start;
+  const bool complete=rclcpp::ok() && local_time().mono>=end && count>=2;
+  std::cout<<"peak_period_us="<<peak_period/1000
+           <<" read_us="<<maxima.read/1000<<" check_us="<<maxima.check/1000
+           <<" publish_us="<<maxima.publish/1000<<" spin_window_us="<<maxima.spin/1000
+           <<" gap_prev_read_us="<<gap_previous.read/1000
+           <<" gap_prev_check_us="<<gap_previous.check/1000
+           <<" gap_prev_publish_us="<<gap_previous.publish/1000
+           <<" gap_prev_spin_window_us="<<gap_previous.spin/1000
+           <<" gap_next_read_us="<<gap_read/1000<<" complete="<<complete<<"\n";
   std::cout<<"stationary_reads="<<count<<" peak_board_ms="<<peak
            <<" encoder_span="<<hi[0]-lo[0]<<","<<hi[1]-lo[1]<<" authorized=false\n";
-  rclcpp::shutdown();
-  return !count || peak>=100;
+  if (rclcpp::ok()) rclcpp::shutdown();
+  return !complete || peak>=100 || peak_period>=100000000 ||
+         maxima.read>=100000000 || final_period>=100000000;
 } catch (const std::exception &e) {
   std::cerr<<e.what()<<std::endl;
   return 3;

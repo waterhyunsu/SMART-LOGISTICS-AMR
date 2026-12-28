@@ -262,6 +262,20 @@ def test_local_link(staged_worker, case):
                 assert .5 <= board.firmware_stops[0] - board.heartbeats[-1] < .65
                 assert board._velocity == (0, 0)
                 assert board.commands[-1] == last and len(board.heartbeats) == 10
+                # Same board, fresh process. A stopped motor can still have a
+                # nonzero command register. Rebinding must not renew that command.
+                before = len(board.commands)
+                assert any(board._memory[150:154])
+                new_host, peer = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                with new_host, peer, subprocess.Popen(
+                        [staged_worker, 'link'], stdin=board._slave, stdout=peer) as retry:
+                    peer.close()
+                    fresh = LocalWatchdog(new_host, mode='BENCH')
+                    assert fresh.bind(binding)
+                    assert fresh.exchange(Heartbeat(binding, 1, time.monotonic(), 1.2, (0., 0.))) is None
+                    assert retry.wait(timeout=2) == 3
+                assert not any(v or w for _, v, w in board.commands[before:])
+                assert len(board.heartbeats) == 10 and board._velocity == (0, 0)
                 return
             if case in ('bad_echo', 'debug', 'lost_motor', 'lost_lease'):
                 if case == 'bad_echo':

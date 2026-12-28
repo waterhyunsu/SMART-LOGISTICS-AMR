@@ -308,6 +308,14 @@ _POST_BANDS_1228 = (
 )
 
 
+def post_label_mm_1228(angle: int, mm: int) -> str | None:
+    """Match one rounded return, without inferring visibility behind it."""
+    for name, start, end, low, high in _POST_BANDS_1228:
+        if start <= angle <= end and low <= mm <= high:
+            return name
+    return None
+
+
 def post_labels_1228(scan: Scan) -> dict[int, str]:
     """Diagnostic labels, including subminimum returns. Never change raw hits."""
     labels = {}
@@ -315,10 +323,9 @@ def post_labels_1228(scan: Scan) -> dict[int, str]:
         if not 0 < r <= NEAR_M:
             continue
         angle, mm = round(wrap(scan.angle(i))), round(1000*r)
-        for name, start, end, low, high in _POST_BANDS_1228:
-            if start <= angle <= end and low <= mm <= high:
-                labels[i] = name
-                break
+        name = post_label_mm_1228(angle, mm)
+        if name is not None:
+            labels[i] = name
     return labels
 
 

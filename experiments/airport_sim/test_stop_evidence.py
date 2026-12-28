@@ -43,3 +43,27 @@ def test_no_children_or_unseen_child_keeps_hold():
         p.status({'foreign': 4})
         stationary(p)
         assert not p.confirmed(3_160_000_000, 2.16)
+
+
+def test_reason_distinguishes_world_clock_from_host_delay():
+    proof = StopEvidence({'mine'})
+    assert proof.hold_reason(0, 0.) == 'motion_goal_unresolved'
+    proof.status({'mine': 5})
+    assert proof.hold_reason(0, 0.) == 'no_world_pose'
+    stationary(proof)
+    assert proof.hold_reason(3_159_999_999, 2.16) == 'pose_ahead_of_clock'
+    assert proof.hold_reason(3_410_000_001, 2.16) == 'pose_stale'
+    assert proof.hold_reason(3_160_000_000, 2.411) == 'receipt_clock_or_age'
+    assert proof.confirmed(3_160_000_000, 2.16)
+
+
+@pytest.mark.parametrize('received,pose', [
+    (2.10, (0., 0., 0.)), (float('nan'), (0., 0., 0.)),
+    (2.18, (0., 0., float('inf'))), (2.18, (0., 0.))])
+def test_bad_observation_breaks_continuity(received, pose):
+    proof = StopEvidence({'mine'})
+    proof.status({'mine': 5})
+    stationary(proof)
+    proof.position(3_180_000_000, pose, received, 3_180_000_000)
+    proof.position(3_200_000_000, (0., 0., 0.), 2.20, 3_200_000_000)
+    assert not proof.confirmed(3_200_000_000, 2.20)

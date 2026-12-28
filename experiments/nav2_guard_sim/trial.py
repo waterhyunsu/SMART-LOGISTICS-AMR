@@ -94,6 +94,9 @@ class Paths:
             goal = bytes(entry.goal_info.goal_id.uuid)
             if goal in self.previous and entry.status != self.previous[goal]:
                 raise RuntimeError('previous FollowPath status changed')
+            before = self.states.get(goal)
+            if before in (4, 5, 6) and entry.status != before:
+                raise RuntimeError('terminal FollowPath status changed')
             self.states[goal] = entry.status
 
     def active(self):
@@ -104,6 +107,17 @@ class Paths:
         return dict(follow_path_states=self.current_states(),
                     required_states=sorted(self.states.get(goal, -1) for goal in required),
                     active_count=len(self.active()))
+
+    def mismatch(self, expected, required):
+        """Classify a blocked leg without accepting aborts as cancel receipts."""
+        if any(self.states.get(goal) in (4, 5, 6) and self.states[goal] != expected
+               for goal in required):
+            return 'required_terminal_mismatch'
+        if self.active():
+            return 'still_active'
+        if required - self.states.keys():
+            return 'required_goal_missing'
+        return 'expected_terminal_missing'
 
     def finished(self, expected, required):
         return (not self.active() and expected in self.current_states()
@@ -434,7 +448,9 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
         try:
             wait(lambda: paths.finished(status, required), 3, 'FollowPath terminal state')
         except RuntimeError as exc:
-            exc.add_note(json.dumps(dict(navigate_status=status, **paths.outcome(required))))
+            exc.add_note(json.dumps(dict(navigate_status=status,
+                                         blocked_by=paths.mismatch(status, required),
+                                         **paths.outcome(required))))
             raise
         wait(lambda: settled(stopped_at), 4, 'stationary')
         if not paths.finished(status, required):
