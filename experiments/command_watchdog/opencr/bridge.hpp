@@ -54,7 +54,7 @@ class OpenCrBridge {
   Time sampled_{};
   std::atomic<Reason> reason_{Reason::none};
   std::atomic<int64_t> healthy_at_{0};
-  std::atomic<bool> closing_{false}, overrun_{false};
+  std::atomic<bool> closing_{false}, overrun_{false}, revoked_{false};
   std::thread worker_;
   std::mutex wake_mutex_;
   std::condition_variable wake_;
@@ -155,7 +155,9 @@ public:
   // Reject overload rather than queuing commands behind delayed writes.
   bool submit(Input input) {
     std::shared_ptr<Input> empty;
-    if (sdk_.guard_fault || closing_ || !std::atomic_compare_exchange_strong(
+    // Only the watchdog's internal tick may lack a new observation. A
+    // producer must not renew motion against the previous wheel sample.
+    if (!input.sample || sdk_.guard_fault || closing_ || !std::atomic_compare_exchange_strong(
           &next_, &empty, std::make_shared<Input>(std::move(input)))) {
       sdk_.guard_fault = true;
       if (empty) overrun_ = true;  // failed CAS returned the unconsumed input
@@ -199,14 +201,20 @@ public:
 
   bool input_overrun() const { return overrun_.load(); }
   Reason reason() const { return reason_.load(); }
-  void revoke() { cycle_.revoke(); healthy_at_ = 0; notify_worker(); }
+  void revoke() {
+    // A poll already returning from the SDK may still update healthy_at_.
+    revoked_ = true;
+    cycle_.revoke();
+    healthy_at_ = 0;
+    notify_worker();
+  }
   void heartbeat(uint8_t count) {
     sdk_.heartbeat_if([this] {return healthy();}, count);
   }
 
   bool healthy() const {
     const auto at = healthy_at_.load();
-    return at > 0 && !sdk_.guard_fault && board_time().mono - at < 100000000;
+    return at > 0 && !sdk_.guard_fault && !revoked_ && board_time().mono - at < 100000000;
   }
 
   // Never serve a cached confirmation past an input deadline. Access to

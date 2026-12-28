@@ -141,3 +141,14 @@ def test_process_loss_and_reconnect(trial):
         assert result.stdout.strip() == "fault"
         assert len(board.commands) > first
         assert all(not (v or w) for _, v, w in board.commands[first:])
+
+
+def test_missing_sample_before_first_motion(trial):
+    with mock_opencr.MockOpenCR() as board:
+        result = subprocess.run(
+            [trial, str(board._slave), "missing"], pass_fds=(board._slave,),
+            capture_output=True, timeout=5, check=True, text=True)
+        time.sleep(.04)
+        assert board.commands
+        assert [(v, w) for _, v, w in board.commands if v or w] == []
+        assert result.stdout.strip() == "missing locked", result.stderr

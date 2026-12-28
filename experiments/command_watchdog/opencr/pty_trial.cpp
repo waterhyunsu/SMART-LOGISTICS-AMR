@@ -82,16 +82,27 @@ int main(int argc, char **argv) {
           in.command = Twist{sources.goal, sources.sender, sources.navigator, stamp,
                              n < 9 ? 0. : (tight ? .01 : .02),
                              n < 9 ? 0. : (tight ? (mode == "tight_left" ? .07 : -.07) : .03)};
+        // A command in an external submission must never be paired with an
+        // earlier wheel sample, even inside its nominal freshness window.
+        if (n == 9 && mode == "missing") in.sample.reset();
         if (!bridge.submit(std::move(in))) {
+          if (n == 9 && mode == "missing") {
+            if (!sdk.guard_fault || bridge.healthy() || bridge.input_overrun()) return 9;
+            std::cout << "missing locked" << std::endl;
+            return 0;
+          }
           std::cerr << "frame " << n << " submit rejected pending="
                     << bridge.input_overrun() << std::endl;
           continue;
         }
         if (!n && mode == "backlog") {
           // Deterministic overload: no worker yet to consume the first input.
-          if (bridge.submit(observation()) || !bridge.input_overrun() ||
+          auto duplicate = observation();
+          duplicate.sample = Sample{f.start.mono, f.millis, stamp, stamp, stamp,
+                                    f.ticks, f.velocity, 0, 0, 0};
+          if (bridge.submit(duplicate) || !bridge.input_overrun() ||
               !sdk.guard_fault || bridge.healthy()) return 6;
-          if (bridge.submit(observation())) return 7;
+          if (bridge.submit(duplicate)) return 7;
           try { bridge.start(); } catch (const std::logic_error &) {
             std::cout << "overrun locked" << std::endl;
             return 0;
