@@ -131,6 +131,7 @@ public:
         throw std::invalid_argument("publisher changed");
     }
     auto & g=pending_.begin()->second;
+    meta.unique_sensors=true; // All six graph checks above succeeded.
     auto & q=target.feedback();
     q.raw(*g.raw.msg,g.raw.sender);
     q.joints(*g.joints.msg,g.joints.sender);

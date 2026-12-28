@@ -213,7 +213,7 @@ def test_single_writer(staged_worker, mode):
         check_writes(board, mode)
 
 
-@pytest.mark.parametrize('case', ['normal', 'disconnect', 'slow', 'late', 'wrong_plan', 'seq', 'wrong_mode'])
+@pytest.mark.parametrize('case', ['normal', 'disconnect', 'slow', 'late', 'wrong_plan', 'seq', 'wrong_mode', 'bad_echo', 'debug', 'lost_motor', 'lost_lease', 'residual'])
 def test_local_link(staged_worker, case):
     from experiments.command_watchdog.mock_opencr import MockOpenCR
     from experiments.classroom_prep.real_field.budget_bench import LegBudget, estimate
@@ -235,13 +235,30 @@ def test_local_link(staged_worker, case):
                 assert not any(v or w for _, v, w in board.commands)
                 return
             assert port.bind(binding)
+            if case == 'residual':
+                board._memory[150] = 1
+                assert port.exchange(Heartbeat(binding, 1, time.monotonic(), 1.2, (0., 0.))) is None
+                assert proc.wait(timeout=2) == 3
+                assert not board.heartbeats and not any(v or w for _, v, w in board.commands)
+                return
             for seq in range(1, 11):
                 # Even a constant observed zero cannot drive this test's independent source.
                 beat = Heartbeat(binding, seq, time.monotonic(), 1.2, (0., 0.))
                 report = port.exchange(beat)
                 assert report and report.seq == seq and report.state == 'pending', seq
                 time.sleep(.02)
-            if case == 'disconnect':
+            assert len(board.heartbeats) == 10
+            if case in ('bad_echo', 'debug', 'lost_motor', 'lost_lease'):
+                if case == 'bad_echo':
+                    board._memory[19] ^= 1
+                elif case == 'debug':
+                    board._memory[14] = 1
+                elif case == 'lost_motor':
+                    board._memory[148] = 0
+                else:
+                    board.heartbeats[-1] -= 1
+                assert port.exchange(Heartbeat(binding, 11, time.monotonic(), 1.2, (0., 0.))) is None
+            elif case == 'disconnect':
                 port.close()
             elif case == 'slow':
                 assert port.exchange(Heartbeat(binding, 11, time.monotonic(), 1.2, (0., 0.))) is None
@@ -257,6 +274,7 @@ def test_local_link(staged_worker, case):
                     assert report and report.state == ('confirmed' if seq == 14 else 'pending')
                 assert port.release(binding)
             assert proc.wait(timeout=2) == (0 if case == 'normal' else 3)
+            assert len(board.heartbeats) == 10
             check_writes(board, 'close')
         finally:
             port.close()

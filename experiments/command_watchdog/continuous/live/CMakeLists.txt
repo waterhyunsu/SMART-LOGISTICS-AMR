@@ -8,3 +8,12 @@ add_executable(live_check live_check.cpp)
 target_compile_features(live_check PRIVATE cxx_std_17)
 target_compile_options(live_check PRIVATE -Wall -Wextra -Werror)
 ament_target_dependencies(live_check rclcpp sensor_msgs nav_msgs geometry_msgs action_msgs)
+
+# Optional compile check against the separately staged guarded SDK.
+if(MOVEIT_DRIVER_INCLUDE AND MOVEIT_DXL_INCLUDE)
+  add_library(live_sdk_bridge OBJECT sdk_bridge.cpp)
+  target_compile_features(live_sdk_bridge PRIVATE cxx_std_17)
+  target_compile_options(live_sdk_bridge PRIVATE -Wall -Wextra -Werror)
+  target_include_directories(live_sdk_bridge SYSTEM PRIVATE ${MOVEIT_DRIVER_INCLUDE} ${MOVEIT_DXL_INCLUDE})
+  ament_target_dependencies(live_sdk_bridge rclcpp sensor_msgs nav_msgs geometry_msgs action_msgs)
+endif()

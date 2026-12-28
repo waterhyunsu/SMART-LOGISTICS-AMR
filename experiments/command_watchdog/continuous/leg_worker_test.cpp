@@ -27,7 +27,7 @@ struct TestSDK {
   std::atomic<bool> guard_fault{false};
   std::atomic<bool> block{false}, waiting{false};
   std::mutex serial;
-  std::array<uint8_t, 150> image{};
+  std::array<uint8_t, 174> image{};
 
   static bool exchange(const uint8_t * data, size_t length, uint8_t * reply, size_t count) {
     pollfd fd{0, POLLIN, 0};
@@ -49,6 +49,8 @@ struct TestSDK {
     if (!ok) guard_fault = true;
     return ok;
   }
+  // Socket-only test double has no board lease transport. Fail closed.
+  template<class F> void heartbeat_if(F, uint8_t) {guard_fault=true;}
   void read_data_set() {
     std::lock_guard<std::mutex> lock(serial);
     const uint8_t request = 'r';

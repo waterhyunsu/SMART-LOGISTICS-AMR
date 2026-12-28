@@ -389,3 +389,27 @@ def shadow_evidence_1228(scan: Scan, *, flank_deg=10.) -> dict[str, ShadowEviden
         result[name] = ShadowEvidence(view, min(left, default=None),
                                       min(right, default=None), samples, returns)
     return result
+
+
+def post_residuals_1228(scan: Scan) -> dict[int, str]:
+    """Annotate unmatched hits without modifying candidates or stop decisions.
+
+    Distinguish a contiguous pair within 2 mm from a separated range
+    discontinuity in the same post band. Neither proves physical identity.
+    """
+    labels = post_labels_1228(scan)
+    result = {}
+    for i, distance in enumerate(scan.ranges):
+        if i in labels or not 0 < distance <= NEAR_M:
+            continue
+        angle = round(wrap(scan.angle(i)))
+        names = {name for name, lo, hi, _, _ in _POST_BANDS_1228 if lo <= angle <= hi}
+        neighbours = [j for j in labels if labels[j] in names]
+        if any(abs(j-i) == 1 and scan.step <= ANGLE_DEG
+               and abs(distance-scan.ranges[j]) <= .002001 for j in neighbours):
+            result[i] = 'adjacent_similar_unverified'
+        elif neighbours:
+            result[i] = 'separate_return_unverified'
+        else:
+            result[i] = 'unexplained'
+    return result

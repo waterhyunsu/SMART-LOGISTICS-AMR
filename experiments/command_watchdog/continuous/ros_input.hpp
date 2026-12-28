@@ -70,17 +70,10 @@ struct GoalEvidence {
   action_msgs::msg::GoalStatusArray status;
 };
 
-inline Twist command(const geometry_msgs::msg::TwistStamped & msg, const GoalEvidence & proof,
-                     const rmw_gid_t & sender) {
+inline void require_executing(const GoalEvidence & proof, int64_t stamp) {
   using Status = action_msgs::msg::GoalStatus;
-  const auto & v = msg.twist.linear;
-  const auto & w = msg.twist.angular;
-  const auto stamp = detail::stamp(msg.header);
-  if (proof.reserved == Goal{} || gid(proof.status_sender) != proof.expected_navigator ||
-      (msg.header.frame_id != "base_link" && msg.header.frame_id != "base_footprint") ||
-      !detail::finite3(v) || !detail::finite3(w) ||
-      v.y != 0 || v.z != 0 || w.x != 0 || w.y != 0)
-    throw std::invalid_argument("unbound or nonplanar velocity");
+  if (proof.reserved == Goal{} || gid(proof.status_sender) != proof.expected_navigator)
+    throw std::invalid_argument("unbound navigator");
   bool found = false;
   for (const auto & entry : proof.status.status_list) {
     const auto & info = entry.goal_info;
@@ -95,6 +88,18 @@ inline Twist command(const geometry_msgs::msg::TwistStamped & msg, const GoalEvi
     found = true;
   }
   if (!found) throw std::invalid_argument("no executing navigator goal");
+}
+
+inline Twist command(const geometry_msgs::msg::TwistStamped & msg, const GoalEvidence & proof,
+                     const rmw_gid_t & sender) {
+  const auto & v = msg.twist.linear;
+  const auto & w = msg.twist.angular;
+  const auto stamp = detail::stamp(msg.header);
+  require_executing(proof, stamp);
+  if ((msg.header.frame_id != "base_link" && msg.header.frame_id != "base_footprint") ||
+      !detail::finite3(v) || !detail::finite3(w) ||
+      v.y != 0 || v.z != 0 || w.x != 0 || w.y != 0)
+    throw std::invalid_argument("unbound or nonplanar velocity");
   return {proof.reserved, gid(sender), gid(proof.status_sender), stamp, v.x, w.z};
 }
 

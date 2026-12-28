@@ -63,6 +63,7 @@ class MockOpenCR:
         self._stop = threading.Event()
         self._memory = bytearray(256)
         self._memory[7] = _ID
+        self._memory[148] = 1
         self._memory[149] = 1  # Mock torque flag only.
         struct.pack_into("<ii", self._memory, 42, 1220, 85)
         struct.pack_into("<f", self._memory, 80, 9.81)
@@ -146,7 +147,9 @@ class MockOpenCR:
             if self.freeze_clock or self.delay_read:
                 self.first_fault = self.first_fault or now
             if not self.freeze_clock:
-                struct.pack_into("<II", memory, 10, (us // 1000) & 0xffffffff, us & 0xffffffff)
+                struct.pack_into("<I", memory, 10, (us // 1000) & 0xffffffff)
+            # ROS2 OpenCR addresses 14/15 are debug and connection, not micros.
+            memory[15] = int(bool(self.heartbeats) and now-self.heartbeats[-1] < .5)
             self._update_wheels(now)
             self.wheels.append((now, *self._velocity))
             reply = _status(memory[address:address + length])

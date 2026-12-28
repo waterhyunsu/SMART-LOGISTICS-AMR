@@ -6,6 +6,13 @@
 
 **현재 결론** — #69 가상 시험과 정지 관측을 갱신했다. 설치된 v5 변경 없음. 강의실 HOME·S1은 공용 PC 지도에 여전히 미지정이고 실측 대조본이 없다. 재조립 후 실제 제동·단절 정지·S1 주행·HOME 복귀 미실시.
 
+## 12월 28일 · #69 하트비트와 Nav2 구독 연결
+
+- [NavOwner](../experiments/command_watchdog/continuous/live/nav_owner.hpp)는 /cmd_vel 및 NavigateToPose 상태를 구독해 단일 발행자와 실행 중 목표를 대조한다. UTM Jazzy에서 SDK 실제 타입으로 live_sdk_bridge 객체를 컴파일했다. MOVEIT_DRIVER_INCLUDE와 MOVEIT_DXL_INCLUDE는 각각 별도 준비한 보호 기능 포함 드라이버와 Dynamixel SDK의 include 폴더다. 실행 파일이나 기본 브링업에 연결하지 않았다. C가 단일 소유 드라이버에 같은 읽기의 원본 시각을 보존해 센서를 발행하고 콜백을 처리하는 Pump를 제공해야 한다. A·D와 위치, 시야, 승인 증거를 연결해야 한다. 구독 객체와 구동의 종단 간 검증은 미실시다.
+- [SDK](../experiments/command_watchdog/continuous/sdk_leg.hpp)는 초기 잔류 명령, 디버그 모드, 모터 연결, 보드 하트비트 응답을 검사한다. 정상 쓰기 확인 후에만 하트비트를 갱신한다. 가상 보드의 마이크로초 필드가 실제 디버그·연결 주소와 겹쳐 ROS 2 주소에 맞췄다. UTM과 기체의 가상 포트 포함 test_leg_worker.py 각각 54건 통과·장기 1건 생략. UTM Jazzy 메시지 메모리 시험 통과.
+- [ROBOTIS ROS 2 참고 소스](https://github.com/ROBOTIS-GIT/OpenCR/blob/master/arduino/opencr_arduino/opencr/libraries/turtlebot3_ros2/src/turtlebot3/turtlebot3.cpp)에는 500ms 감시가 있다. 설치 이미지 동일 여부 미확인. 실차 정지 시 주소 19만 한 번씩 바꾸고 읽어 주소 15가 연결에서 단절로 바뀐 마지막 연결~첫 단절 구간은 송신 응답 후 511~533, 497~518, 503~524ms였다. 바퀴 위치 불변. 구동 중 제동의 근거로 사용하지 않는다. 마지막 확인 11.41V, 속도·잔류 명령 0, 토크 켜짐. 실차 제동·단절 정지 및 75cm 왕복 미실시.
+- 정지 144장 재분석에서 왼쪽 앞 164mm는 인접한 162mm와 유사, 왼쪽 뒤 213mm는 164mm와 사이에 1782mm가 있는 분리 반사로 각각 1건이다. 물리적 정체 미확인. 후보 영역을 확대하지 않고 정지 판단에 유지했다. 라이다 자동 시험 180건 통과. 다른 시점의 직접 관측 및 독립 정지 검증이 남았다.
+
 ## 12월 28일 · #69 실제 구독과 승인 분리
 
 - [정지 진단](../experiments/command_watchdog/continuous/live/live_check.cpp)은 기체 Jazzy에서 원본·보정 IMU, 관절, 오돔, 배터리, 스캔을 구독한다. 시작 시 보정 IMU보다 먼저 수신한 불완전 묶음이 큐를 채웠다. 진단에서만 첫 보드 계열 메시지부터 최대 6초, 첫 완전 묶음 전까지만 별도 집계한다. 이 객체는 구동 입력으로 쓸 수 없다. 진단 종료 코드 0도 운행 승인이 아니다.

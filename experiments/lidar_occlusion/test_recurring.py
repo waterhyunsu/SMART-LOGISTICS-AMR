@@ -249,3 +249,18 @@ def test_shadow_flanks_do_not_fill_centre():
         assert (e.centre_samples, e.centre_returns) == (5, count)
         assert e.view.behind == 'unknown'
         assert e.view.other_near == ((305,) if r == .214 else ())
+
+
+def test_two_residuals_stay_blocking():
+    from .recurring import post_labels_1228, post_residuals_1228, post_views_1228
+    rays = [inf]*360
+    rays[57:59] = [.164, .162]
+    rays[121:124] = [.164, 1.782, .213]
+    rays[90] = .164
+    s = Scan(0., 0., 1., tuple(rays), .16)
+    assert post_residuals_1228(s) == {
+        57: 'adjacent_similar_unverified', 90: 'unexplained',
+        123: 'separate_return_unverified'}
+    assert set(post_labels_1228(s)) == {58, 121}
+    assert post_views_1228(s)['front_left'].other_near == (57,)
+    assert post_views_1228(s)['rear_left'].other_near == (123,)

@@ -37,9 +37,9 @@ std::optional<Receipt> release_snapshot(Worker & worker, int64_t last_read,
   }
 }
 
-template<class Device, class Observe>
+template<class Device, class Observe, class Refresh>
 bool serve_leg(int fd, const std::string & mode, Device & device,
-               const Binding & sources, const LegPlan & leg, Observe observe) {
+               const Binding & sources, const LegPlan & leg, Observe observe, Refresh refresh) {
   using Worker = LegWorker<Device>;
   std::unique_ptr<Worker> worker;
   auto fail = [&] {
@@ -128,6 +128,9 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
       if (receipt->sequence != seq || stop.goal != leg.goal_id ||
           stop.navigator != sources.navigator || stop.state == StopState::fault ||
           stop.last_read_at <= last_read || local_time().mono-started >= 65000000) return fail();
+      // Never extend a board lease after revocation or an unacknowledged write.
+      if (!revoked && (!refresh(*worker, started) || local_time().mono-started >= 65000000))
+        return fail();
       confirmed = stop.state == StopState::confirmed;
       last_read = stop.last_read_at;
       std::ostringstream out;
