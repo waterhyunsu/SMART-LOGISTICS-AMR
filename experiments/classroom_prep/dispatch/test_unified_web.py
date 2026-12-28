@@ -1,4 +1,4 @@
-"""E's logistics API and the future navigation caller share one isolated A/D MOCK."""
+"""E's logistics API and a navigation caller share one isolated A/D MOCK."""
 import asyncio
 import os
 from pathlib import Path
@@ -10,7 +10,7 @@ CONTEXT = '/v1/navigation/context'
 COMMANDS = '/v1/navigation/commands'
 
 
-@pytest.mark.parametrize('first', ['navigation', 'logistics', 'race', 'lost-pickup'])
+@pytest.mark.parametrize('first', ['navigation', 'logistics', 'race', 'lost-pickup', 'sync-pickup'])
 def test_unified_web_exclusion(isolated_mock, tmp_path, monkeypatch, first):
     if os.getenv('MOVEIT_WEB_TEST') == '1':
         import httpx
@@ -38,17 +38,19 @@ def test_unified_web_exclusion(isolated_mock, tmp_path, monkeypatch, first):
                 client = HttpMissionClient(str(http.make_url('/')),
                                            transport=httpx.AsyncHTTPTransport(trust_env=False))
                 web = create_app(db_path=tmp_path / 'e.sqlite', client=client, run_mode='MOCK',
+                                 auto_sync=first != 'lost-pickup',
                                  waypoints_file=BASE_DIR / 'config/waypoints.json', map_file='')
                 async with web.router.lifespan_context(web), httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=web), base_url='http://test', trust_env=False
                 ) as e:
-                    if first == 'lost-pickup':
-                        await _lost_pickup(http, e, context['map_revision'], client, monkeypatch)
+                    if first in ('lost-pickup', 'sync-pickup'):
+                        await _lost_pickup(http, e, context['map_revision'], client, monkeypatch,
+                                           overlap=first == 'sync-pickup')
                     else:
                         await check(http, e, context['map_revision'])
 
     async def check(http, e, revision):
-        # E has no /navigate proxy yet. Submit navigation directly to the same A port.
+        # Bypass the screen lock to verify exclusion at the shared A port.
         command = dict(command_id='A1', waypoint_id='S1', map_revision=revision)
         if first == 'navigation':
             move = await http.post(COMMANDS, json=command)
@@ -91,8 +93,8 @@ def test_unified_web_exclusion(isolated_mock, tmp_path, monkeypatch, first):
     asyncio.run(trial())
 
 
-async def _lost_pickup(http, e, revision, client, monkeypatch):
-    """A accepted bag one. E retries only after the second slot is ready."""
+async def _lost_pickup(http, e, revision, client, monkeypatch, *, overlap):
+    """Retry bag one manually, with or without E's automatic retry in flight."""
     from app.mission_client import MissionTimeout
     from experiments.classroom_prep.dispatch.test_unified import post, read, until
 
@@ -112,21 +114,48 @@ async def _lost_pickup(http, e, revision, client, monkeypatch):
 
     first = await pending(1)
     deliver = client.handoff
+    attempts = []
+    outcomes = []
+    syncing = asyncio.Event()
+    release = asyncio.Event()
+    late_timeout = asyncio.Event()
 
     async def lose_response(*args):
-        assert await deliver(*args) == 'accepted'
-        raise MissionTimeout('MOCK response lost after acceptance')
+        attempts.append(args)
+        number = len(attempts)
+        outcome = await deliver(*args)
+        outcomes.append(outcome)
+        if number == 1:
+            raise MissionTimeout('MOCK response lost after acceptance')
+        if overlap and number == 2:
+            # Hold the poller's reply until the operator has a definitive ACK.
+            syncing.set()
+            await release.wait()
+            late_timeout.set()
+            raise MissionTimeout('MOCK late timeout after manual retry')
+        return outcome
 
     with monkeypatch.context() as fault:
         fault.setattr(client, 'handoff', lose_response)
         missing = (await e.post('/api/handoffs', json=first)).json()
-    assert missing['status'] == 'UNCONFIRMED'
-    second = await pending(2)
-    assert first['step_id'] != second['step_id']
-    assert (await e.post('/api/handoffs', json=first)).status_code == 409
-    retry = (await e.post('/api/handoffs/' + missing['event_id'] + '/retry')).json()
-    assert retry['status'] == 'ACCEPTED' and retry['event_id'] == missing['event_id']
-    assert retry['attempts'] == 2
+        assert missing['status'] == 'UNCONFIRMED'
+        second = await pending(2)
+        assert first['step_id'] != second['step_id']
+        assert (await e.post('/api/handoffs', json=first)).status_code == 409
+        event = missing['event_id']
+        if overlap:
+            await asyncio.wait_for(syncing.wait(), 5)
+        try:
+            retry = (await e.post('/api/handoffs/' + event + '/retry')).json()
+        finally:
+            release.set()
+        if overlap:
+            await asyncio.wait_for(late_timeout.wait(), 5)
+        assert retry['status'] == 'ACCEPTED' and retry['event_id'] == event
+        assert retry['attempts'] == len(attempts)
+        assert attempts == [(event, first['mission_id'], first['step_id'])] * (3 if overlap else 2)
+        assert outcomes == ['accepted'] * len(attempts)
+        assert (await e.get('/api/handoffs')).json() == [retry]
     assert await post(http, '/v1/handoffs', dict(second, event_id=retry['event_id'])) == {
         'outcome': 'conflict'}
     state = await read(http, '/v1/state')
@@ -135,6 +164,7 @@ async def _lost_pickup(http, e, revision, client, monkeypatch):
     assert state['bag_slots']['handoff_ready']
     cmd = dict(command_id='blocked', waypoint_id='HOME', map_revision=revision)
     assert (await post(http, COMMANDS, cmd, 409))['reason'] == 'owner_busy'
-    assert (await e.post('/api/handoffs', json=second)).json()['status'] == 'ACCEPTED'
+    accepted = (await e.post('/api/handoffs', json=second)).json()
+    assert accepted['status'] == 'ACCEPTED' and accepted['event_id'] != event
     assert (await read(http, '/v1/state'))['bag_slots']['jobs'] == jobs
     assert len((await e.get('/api/handoffs')).json()) == 2

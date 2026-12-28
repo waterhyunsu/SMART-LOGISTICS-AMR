@@ -119,3 +119,32 @@ def test_web_shows_recovery_after_interrupted_logistics(tmp_path):
             assert not state['ready'] and not state['run_authorized']
             assert not state.get('robot')
             assert a.get('/v1/navigation/context').json()['blocked_reason'] == 'owner_busy'
+
+
+def test_combined_web_cannot_inherit_another_navigation_owner(monkeypatch, tmp_path):
+    from experiments.classroom_prep.operator.combined_web import pin_mock_navigation
+
+    monkeypatch.setenv('NAV_MODE', 'MOCK')
+    monkeypatch.setenv('NAV_A_URL', 'http://127.0.0.1:1')
+    for key in ('NAV_MAP_FILE', 'NAV_MAP_REVISION', 'NAV_STOPS_FILE'):
+        monkeypatch.setenv(key, 'unrelated')
+    pin_mock_navigation('http://127.0.0.1:18766')
+    assert os.environ['NAV_MODE'] == 'AUTO'
+    assert os.environ['NAV_A_URL'] == 'http://127.0.0.1:18766'
+    assert not any(key in os.environ for key in ('NAV_MAP_FILE', 'NAV_MAP_REVISION', 'NAV_STOPS_FILE'))
+
+    # This launcher also supports older E versions without the navigation routes.
+    if not (ROOT / 'web_control/app/navigation.py').is_file():
+        return
+    monkeypatch.setenv('NAV_MODE', 'MOCK')
+    monkeypatch.setenv('NAV_A_URL', 'http://127.0.0.1:1')
+    with _server('combined_mock.py', tmp_path / 'a.sqlite', '/v1/state', '--scenario', 'hold') as a:
+        with _server('combined_web.py', tmp_path / 'e.sqlite', '/api/config',
+                     '--a-port', str(a.base_url.port)) as e:
+            nav = e.get('/api/nav/config').json()
+            assert nav['backend'] == 'a_http'
+            assert nav['a_url'] == str(a.base_url).rstrip('/')
+            ctx = e.get('/api/nav/context').json()
+            cmd = dict(command_id='same_owner', waypoint_id='S1', map_revision=ctx['map_revision'])
+            assert e.post('/api/nav/commands', json=cmd).json()['state'] == 'ACCEPTED'
+            assert a.get('/v1/navigation/context').json()['active_command_id'] == cmd['command_id']

@@ -112,20 +112,45 @@ class Combined(unittest.IsolatedAsyncioTestCase):
 
     async def test_restart_never_transfers_logistics_ownership(self):
         await self.post('/v1/jobs', self.order)
+        self.assertIsNone((await self.get('/v1/state'))['recovery_reason'])
         self.assertEqual((await self.post(RUN, self.mid))['outcome'], 'accepted')
         previous = self.mid
+        previous_order = self.order
         await self.client.close()
         await self.open()
         self.assertNotEqual(previous, self.mid)
         state = await self.get('/v1/state')
         self.assertTrue(state['recovery_required'])
         self.assertEqual(state['mission_status'], 'recovery_required')
+        self.assertEqual(state['recovery_reason'], 'restart')
         self.assertFalse(state['run_authorized'] or state['ready'])
         self.assertIsNone(state.get('robot'))  # No observed HOME on restart.
         self.assertFalse(state['bag_slots']['dispatch_ready'])
         self.assertEqual(await self.post(NAV, self.command, 409), CONFLICT)
-        await self.post('/v1/jobs', self.order)
+        self.assertEqual((await self.post('/v1/jobs', previous_order, 409))['reason'],
+                         'mission_id_conflict')
+        for order in (self.order, dict(self.order, job_id='offline'), self.order):
+            self.assertEqual(await self.post('/v1/jobs', order, 409), {'error': 'recovery_pending'})
+        after = await self.get('/v1/state')
+        self.assertFalse(after['steps'] or after['jobs'] or after.get('robot'))
         self.assertEqual(await self.post(RUN, self.mid), BUSY)
+
+    async def test_job_submission_rechecks_readiness_before_registering(self):
+        receipt = await self.post('/v1/jobs', self.order)
+        self.assertEqual((await self.post(RUN, self.mid))['outcome'], 'accepted')
+        self.room.failed = True
+        new = dict(self.order, job_id='second')
+        self.assertEqual(await self.post('/v1/jobs', new, 409), {'error': 'recovery_pending'})
+        self.room.failed = False
+        self.assertEqual(await self.post('/v1/jobs', self.order), receipt)
+        self.assertEqual((await self.post('/v1/jobs', dict(self.order, dropoff='HOME'), 409))['reason'],
+                         'job_id_conflict')
+        self.assertEqual(await self.post('/v1/jobs', new, 409), {'error': 'recovery_pending'})
+        state = await self.get('/v1/state')
+        self.assertEqual(state['recovery_reason'], 'readiness_lost')
+        self.assertTrue(state['recovery_required'])
+        self.assertFalse(state['ready'] or state['run_authorized'])
+        self.assertEqual([j['job_id'] for j in state['jobs']], ['bag'])
 
     async def test_concurrent_run_and_go_admit_only_one(self):
         await self.post('/v1/jobs', self.order)
@@ -187,6 +212,7 @@ class Combined(unittest.IsolatedAsyncioTestCase):
         await self.post('/v1/handoffs', event, 503)
         state = await self.get('/v1/state')
         self.assertTrue(state['recovery_required'])
+        self.assertEqual(state['recovery_reason'], 'review_required')
         self.assertFalse(state['ready'] or state['run_authorized'])
         self.assertEqual(await self.post('/v1/handoffs', event), {'outcome': 'accepted'})
         self.assertEqual(await self.post(NAV, self.command, 409), CONFLICT)
