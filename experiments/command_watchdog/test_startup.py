@@ -32,8 +32,13 @@ FIXTURE = r'''
 using namespace std::chrono_literals;
 int64_t ms = 1000;
 namespace moveit_guard { Time sample() { return {ms*1000000, ms*1000000}; } }
-namespace rclcpp { struct Time { int64_t nanoseconds() {return ms*1000000;} }; }
+namespace rclcpp {
+namespace exceptions { struct RCLError {}; }
+bool running = true;
+bool ok() {return running;}
+struct Time { int64_t nanoseconds() {return ms*1000000;} }; }
 #define RCLCPP_ERROR(...) ((void)0)
+#define RCLCPP_WARN(...) ((void)0)
 
 struct Timer {
   std::function<void()> callback;
@@ -52,7 +57,10 @@ struct Sensor { int count = 0; void publish(rclcpp::Time, Device *) {++count;} }
 struct Guard {
   int64_t last = 1000000000;
   uint32_t board = 1000, previous = 1000;
-  void check_sources(struct TurtleBot3 &) {}
+  bool fail_graph = false;
+  void check_sources(struct TurtleBot3 &) {
+    if (fail_graph) throw rclcpp::exceptions::RCLError{};
+  }
   bool feedback(int64_t started, int64_t stamp) {
     assert(started == stamp);
     if (moveit_guard::classify_feedback(previous, board, last, stamp).reason) return false;
@@ -62,6 +70,7 @@ struct Guard {
   }
 };
 struct TurtleBot3 {
+  int64_t initial_read_started_ = 1000000000;
   bool first_periodic_read_ = true;
   Timer timer, *publish_timer_;
   Device sdk, *dxl_sdk_wrapper_ = &sdk;
@@ -90,6 +99,14 @@ int main() {
   node.timer.dispatch(1198);  // Duplicate board time after startup still fails.
   assert(node.sensor.count == 2 && node.timer.resets == 1);
 
+  TurtleBot3 closing;
+  closing.guard.fail_graph = true;
+  try {closing.timer.dispatch(1050); assert(false);}
+  catch (const rclcpp::exceptions::RCLError &) {}
+  rclcpp::running = false;
+  closing.timer.dispatch(1100);
+  assert(!closing.sdk.reads && !closing.sensor.count);
+  rclcpp::running = true;
   for (auto [host, board] : {std::pair{1098, 1000}, {1180, 1179}, {1179, 1180}}) {
     TurtleBot3 invalid;
     invalid.guard.board = board;
@@ -136,6 +153,7 @@ ORDER = r'''
 #include <string>
 int elapsed = 0, opened = -1, spins = 0, registered = 0;
 bool ready = false;
+namespace rclcpp {bool ok() {return true;}}
 namespace robotis::turtlebot3 {
 struct TurtleBot3 {
   float separation = 1, radius = 1;

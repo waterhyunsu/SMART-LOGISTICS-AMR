@@ -231,3 +231,20 @@ def fixed_shadows(scans, templates, *, window=30) -> tuple[FixedShadow, ...]:
         stable = seen if stable is None else stable & seen
     return tuple(FixedShadow(t, tuple(sorted(b for k, b in stable if k == t)), blocks)
                  for t in templates if any(k == t for k, _ in stable))
+
+
+def stationary_labels(scan: Scan, templates) -> dict:
+    """JSON labels for the passive recorder only. No filtered scan or clearance."""
+    templates = tuple(templates)
+    pairs = classify(scan, templates)
+    partial = shadow_pairs(scan, templates)
+    marked = {i for pair in pairs for i in pair}
+    marked.update(i for pair in partial for i in pair.beams)
+    # Keep even positive returns below the declared sensor minimum for review.
+    near = tuple(i for i, r in enumerate(scan.ranges) if 0 < r <= NEAR_M)
+    return {
+        'raw_near': near,
+        'pairs': pairs,
+        'shadow_pairs': tuple((p.beams, p.missing) for p in partial),
+        'unexplained': tuple(i for i in near if i not in marked),
+    }

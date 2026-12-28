@@ -167,3 +167,15 @@ def test_target_in_previously_blind_flank_is_not_a_post(distance):
         assert scan.ranges[index] == distance
         if distance == .25:
             assert index in evidence(scan, templates).near
+
+
+def test_stationary_labels_keep_obstacle_and_gap():
+    from .recurring import stationary_labels
+    scan = frame(changes={48: 0., 51: .25, 80: .01})
+    labels = stationary_labels(scan, iter(calibration()))
+    assert labels['raw_near'] == (46, 47, 51, 80)
+    assert labels['pairs'] == ()
+    assert labels['shadow_pairs'] == (((46, 47), (48,)),)
+    assert labels['unexplained'] == (51, 80)
+    assert scan.ranges[48] == 0.
+    assert stationary_labels(scan, ())['unexplained'] == labels['raw_near']
