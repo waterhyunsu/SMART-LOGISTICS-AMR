@@ -7,7 +7,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const KEY = 'moveit.navigate.v1';
 const EMBED = new URLSearchParams(location.search).has('embed');   // 인계 화면 안 (머리줄·물류 칸·인계 화면 버튼 없음)
 const P = { cfg: null, conn: false, ctx: null, ctxSent: 0, mine: null, watch: null, pick: null, sending: false, canceling: false,
-  lastArrived: null, arrAt: null, arrPending: false, log: [], replay: false, test: new URLSearchParams(location.search).has('test') };
+  log: [], replay: false, test: new URLSearchParams(location.search).has('test') };
 
 const REASON = {
   not_ready: '로봇의 출발 준비가 아직이에요. 관제 담당자에게 확인해 주세요.',
@@ -26,10 +26,13 @@ const short = (u) => (u ? `${String(u).slice(0, 8)}…` : '-');
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (v) => v.toString(16).padStart(2, '0')).join('');
 
 function note(t) { if (!t) return; P.log.unshift({ t: new Date().toLocaleTimeString('ko-KR', { hour12: false }), text: t }); P.log = P.log.slice(0, 80); }
-function save() { try { localStorage.setItem(KEY, JSON.stringify({ mine: P.mine, lastArrived: P.lastArrived, arrAt: P.arrAt, store: P.store })); } catch { /* 저장 불가여도 동작 */ } }
+function save() { try { localStorage.setItem(KEY, JSON.stringify({ mine: P.mine, store: P.store })); } catch { /* 저장 불가여도 동작 */ } }
 function load() {
-  try { Object.assign(P, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch { /* 무시 */ }
-  if (P.lastArrived && !P.arrAt) P.lastArrived = null;   // 도착 좌표 없이 저장된 지점은 지금 위치라고 볼 근거가 없음
+  try {
+    const saved = JSON.parse(localStorage.getItem(KEY) || '{}');
+    P.mine = saved.mine ?? null;
+    P.store = saved.store;
+  } catch { /* 무시 */ }
 }
 
 async function call(method, path, body) {
@@ -50,26 +53,13 @@ function take(slot, kind, res, id) {
   let c = P[slot];
   if (slot === 'watch' && c && !c.waypoint && res.http === 200 && res.body.command_id === c.id)
     c = { ...c, waypoint: res.body.waypoint_id, map: res.body.map_revision };   // 다른 단말이 만든 활성 명령: 첫 영수증으로 내용을 안다
-  const before = c?.r?.state;
   const r = N.apply(c, kind, res.http || 503, res.body, id);
   P[slot] = r.cmd; note(r.note);
-  const st = P[slot]?.r?.state;
-  if (st === 'ARRIVED' && before !== 'ARRIVED') { P.lastArrived = P[slot].waypoint; P.arrAt = null; P.arrPending = true; }   // 다음 위치 조회에서 도착 좌표를 잡음
-  if (st === 'NAVIGATING' || st === 'CLOSED_UNCONFIRMED') { P.lastArrived = null; P.arrAt = null; P.arrPending = false; }
   save();
 }
 
-// 도착 지점 표시는 로봇 좌표가 도착 때 그대로일 때만. 서버 재시작·물류 운행·다른 기기 이동으로 옮겨지면 지운다
+// 도착 영수증은 과거 기록이다. 현재 지점 표시는 같은 지도에서 확인된 현재 좌표만 사용한다.
 const ARR_TOL_M = 0.3;
-function trackArrival(ctx) {
-  if (!P.lastArrived) return;
-  const pose = ctx?.current_pose, map = ctx?.map_revision;
-  if (P.arrPending) { if (pose) { P.arrAt = { x: pose.x_m, y: pose.y_m, map }; P.arrPending = false; save(); } return; }
-  if (!P.arrAt || !pose || map !== P.arrAt.map || Math.hypot(pose.x_m - P.arrAt.x, pose.y_m - P.arrAt.y) > ARR_TOL_M) {
-    note(`로봇 위치가 ${P.lastArrived} 도착 때와 다름 → 지점 표시 지움`);
-    P.lastArrived = null; P.arrAt = null; save();
-  }
-}
 
 // 새 요청을 막는 명령: 끝나지 않은 내 명령, 없으면 E 가 결과를 아직 확인 못 한 다른 화면·직접 API 명령
 const gate = () => (!N.isDone(P.mine) || !P.watch || N.isDone(P.watch) ? P.mine : P.watch);
@@ -115,7 +105,6 @@ async function tick() {
       const r = N.applyContext(P.ctx, seq, res.body, P.cfg.nav_mode);
       if (r.mapChanged) { P.pick = null; note(`지도 버전 바뀜 → 선택 지움 (${res.body.map_revision})`); }
       P.ctx = r.ctx; P.aDown = false;
-      trackArrival(r.ctx?.body);
     } else {
       // 다른 조회가 성공해도 최신 context를 받기 전에는 조작을 잠근다.
       P.ctx = P.ctx && { ...P.ctx, body: null };
@@ -205,13 +194,16 @@ function render() {
   $('map').textContent = ctx?.map_revision ? `지도 ${ctx.map_revision}` : '지도 미확인';
   $('map').classList.toggle('hide', !P.test);
   const pose = ctx?.current_pose;
-  const sa = P.esum?.arrival;   // 이 휴대폰이 도착을 못 봤으면 E 가 본 마지막 도착 — 로봇이 그 좌표에 그대로 있을 때만
-  const atSa = sa && pose && sa.map_revision === ctx?.map_revision && Math.hypot(pose.x_m - sa.x_m, pose.y_m - sa.y_m) <= ARR_TOL_M;
   // 물류 쪽이 재시작으로 위치를 잃었으면(#56 robot 없음) 무적재 좌표가 있어도 '위치 미확인' — HOME 등으로 가정하지 않는다
   const posLost = restartLost(P.snap?.a_state);
-  $('here').textContent = !ctx ? (aDown ? '확인 불가 (서버 응답 없음)' : '-') : !pose || posLost ? '위치 미확인'
-    : P.lastArrived ? P.lastArrived : atSa ? sa.waypoint_id : (unsettled() ? (N.isDone(gate()) || ['REVIEW', 'CLOSED_UNCONFIRMED'].includes(gate()?.r?.state) || gate()?.comm === 'unconfirmed' ? '도착 미확인' : '이동 중') : coordStop(ctx) || '정지 지점 밖');   // 좌표만으로 '확인됨'이라 하지 않음 (도착 확인으로 읽힘)
-  $('pose').textContent = pose && P.test ? `추정 위치 x ${pose.x_m.toFixed(2)} m · y ${pose.y_m.toFixed(2)} m · ${pose.frame_id}` : '';
+  const poseKnown = P.conn && modeOk && !posLost && pose?.frame_id === 'map'
+    && Number.isFinite(pose.x_m) && Number.isFinite(pose.y_m);
+  const moving = unsettled() || !!ctx?.active_command_id;
+  const hereWp = poseKnown && !moving ? coordStop(ctx) : null;
+  const uncertain = ['REVIEW', 'CLOSED_UNCONFIRMED'].includes(gate()?.r?.state) || gate()?.comm === 'unconfirmed';
+  $('here').textContent = !ctx ? (aDown ? '확인 불가 (서버 응답 없음)' : '-') : !poseKnown ? '위치 미확인'
+    : moving ? (uncertain ? '도착 미확인' : '이동 중') : hereWp || '지점 미확인';
+  $('pose').textContent = poseKnown && P.test ? `추정 위치 x ${pose.x_m.toFixed(2)} m · y ${pose.y_m.toFixed(2)} m · ${pose.frame_id}` : '';
   let v = view(c);
   // 보여 줄 명령이 끝났거나 없는데 A가 막고 있으면 '이동 가능' 대신 막힌 이유를 크게 보인다
   const blk = v.say === '목적지를 고르세요' && !P.replay ? ctx?.blocked_reason : null;   // 결과(취소·도착 등) 표시는 그대로 두고 대기 화면만 바꿈
@@ -247,7 +239,6 @@ function render() {
   // 목적지: A가 준 지점만 (HOME 은 따로)
   const wps = (ctx?.waypoints || []).filter((w) => w !== 'HOME');
   // 이미 그 지점에 있으면(도착 확인 뒤 0.3 m 안에 그대로, 또는 같은 지도에서 표시 좌표 0.3 m 안) 그 지점으로는 보내지 않는다
-  const hereWp = atStop(ctx);
   if (P.pick && (!wps.includes(P.pick) || P.pick === hereWp)) P.pick = null;
   if (!P.pick && wps.length === 1 && wps[0] !== hereWp) P.pick = wps[0];   // 목적지가 하나면 미리 고르고, 여럿이면 사용자가 고른다 (특정 지점 이름에 기대지 않음)
   const html = wps.map((w) => `<button class="stop ${w === P.pick ? 'on' : ''}${w === hereWp ? ' here' : ''}" data-wp="${esc(w)}">${esc(w)}${w === hereWp ? '<small>현재</small>' : ''}</button>`).join('') || '<span class="muted">지점 없음</span>';
@@ -284,14 +275,14 @@ async function setupTools() {
   $('tools').classList.remove('hide');
   document.querySelectorAll('[data-m]').forEach((b) => b.onclick = async () => {
     await call('POST', `/api/nav/mock/${b.dataset.m}`, b.dataset.b ? JSON.parse(b.dataset.b) : {});
-    if (b.dataset.m === 'reset') { P.mine = P.watch = null; P.lastArrived = null; P.log = []; save(); }
+    if (b.dataset.m === 'reset') { P.mine = P.watch = null; P.log = []; save(); }
     tick();
   });
   $('retire').onclick = async () => { if (P.mine) await call('POST', '/api/nav/mock/retire', { command_id: P.mine.id }); tick(); };
   const ex = (await call('POST', '/api/nav/mock/examples', {})).body;
   $('ex').innerHTML = ex.map((e, i) => `<button data-i="${i}" title="${esc(e.label || `${e.command_id} → ${e.request?.waypoint_id}`)}">${e.no}</button>`).join('');
   $('ex').querySelectorAll('button').forEach((b) => b.onclick = () => {
-    if (!P.replay) { P.replay = true; P.mine = P.watch = null; P.lastArrived = null;
+    if (!P.replay) { P.replay = true; P.mine = P.watch = null;
       P.ctx = { seq: 1e9, modeOk: true, body: { mode: P.cfg.nav_mode, map_revision: 'classroom-example-01', waypoints: ['S1', 'HOME'],
         current_pose: { frame_id: 'map', x_m: 2.2, y_m: 2.35, yaw_rad: 0 }, ready: true, blocked_reason: null, active_command_id: null, can_cancel: false } };
       note('예제 재생 시작 (서버 조회 멈춤)'); }
@@ -310,7 +301,7 @@ async function setupTools() {
     } else { take('mine', 'get', { http: e.http, body: e.body }, e.command_id); msg = P.log[0]?.text; }
     $('ex-note').textContent = `예제 ${e.no}: ${msg || '변화 없음'}`; b.classList.add('done'); render();
   });
-  $('ex-clear').onclick = () => { P.replay = false; P.mine = P.watch = null; P.ctx = null; P.lastArrived = null; save();
+  $('ex-clear').onclick = () => { P.replay = false; P.mine = P.watch = null; P.ctx = null; save();
     $('ex').querySelectorAll('button').forEach((x) => x.classList.remove('done')); $('ex-note').textContent = ''; tick(); };
 }
 
@@ -432,24 +423,20 @@ function drawNavMap() {
   box.title = `지도 ${m.revision}${ctx?.map_revision ? ` · 로봇 ${ctx.map_revision}` : ''} — 눌러서 ${box.classList.contains('big') ? '작게' : '크게'}`;
 }
 
-function atStop(ctx) {
-  const t = $('here').textContent;
-  if ((ctx?.waypoints || []).includes(t)) return t;   // 도착을 확인했고 그 뒤로 0.3 m 안에 있음 (trackArrival·서버 도착 기억)
-  return unsettled() || t === '위치 미확인' ? null : coordStop(ctx);
-}
 // 결과가 확정되지 않은 명령(진행 중·REVIEW·결과 미확인·404)이 있으면 좌표만으로 지점에 있다고 보지 않는다 (#56 lost-result: S1 좌표여도 도착 미확정)
 function unsettled() {
   const c = gate();
   return !!c && (!N.isDone(c) || ['REVIEW', 'CLOSED_UNCONFIRMED'].includes(c.r?.state));
 }
 function coordStop(ctx) {
-  const pose = ctx?.current_pose, m = MAP.meta;
-  if (!pose || !m || !m.stops || ctx.map_revision !== m.revision) return null;   // 지도 버전이 같을 때만 표시 좌표로 판단
-  for (const w of ctx.waypoints || []) {
+  const pose = ctx.current_pose, m = MAP.meta || P.cfg.mock_map;
+  if (!m?.stops || !m.revision || ctx.map_revision !== m.revision) return null;
+  const matches = (ctx.waypoints || []).filter((w) => {
     const st = m.stops[w];
-    if (st && Math.hypot(pose.x_m - st.x, pose.y_m - st.y) <= ARR_TOL_M) return w;
-  }
-  return null;
+    return Number.isFinite(st?.x) && Number.isFinite(st?.y)
+      && Math.hypot(pose.x_m - st.x, pose.y_m - st.y) <= ARR_TOL_M;
+  });
+  return matches.length === 1 ? matches[0] : null;
 }
 
 function waitingHandoff(s) {
@@ -489,7 +476,6 @@ setInterval(renderOps, 2000);
   if (P.cfg.store_id && P.store !== P.cfg.store_id) {
     // E DB가 달라져도 미확정 ID는 보존하고 tick()에서 A 결과를 다시 조회한다.
     if (N.isDone(P.mine)) P.mine = null;
-    P.lastArrived = null; P.arrAt = null;
     P.store = P.cfg.store_id; save();
   }
   $('go').onclick = () => request(P.pick);

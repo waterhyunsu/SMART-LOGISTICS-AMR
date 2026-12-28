@@ -29,6 +29,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from .db import now
+from .navigation_mock import MAP as MOCK_REVISION, POSES as MOCK_POSES
 from .navigation_mock import ID_RE, MockNavigationA, NavUnknown
 
 SCHEMA = """
@@ -292,11 +293,18 @@ def register_navigation(app: FastAPI, db, static_dir: Path, logistics_busy=lambd
             return JSONResponse({"error": "not_found"}, status_code=404)
         return FileResponse(nav_map["image"], media_type="image/x-portable-graymap")
 
+    # E 단독 MOCK은 배경 지도 없이도 자체 가상 지점을 대조할 수 있다.
+    # 연동 A는 같은 버전 문자열을 쓰더라도 좌표가 다를 수 있어 이 값을 쓰지 않는다.
+    mock_map = None
+    if isinstance(client, MockNavigationA) and not map_path:
+        mock_map = {"revision": MOCK_REVISION,
+                    "stops": {k: {"x": p["x_m"], "y": p["y_m"]} for k, p in MOCK_POSES.items()}}
+
     @app.get("/api/nav/config")
     def nav_config():
         # nav_mode: 화면이 기대하는 A 응답 모드 (지금은 MOCK 만). backend: 연결 대상
         return {"nav_mode": "MOCK", "available": client is not None, "mock": isinstance(client, MockNavigationA), "store_id": store_id,
-                "backend": backend, "a_url": getattr(client, "base_url", None)}
+                "backend": backend, "a_url": getattr(client, "base_url", None), "mock_map": mock_map}
 
     @app.get("/api/nav/context")
     async def nav_context():

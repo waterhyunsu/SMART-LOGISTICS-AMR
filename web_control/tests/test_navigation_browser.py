@@ -91,3 +91,27 @@ def test_new_store_cannot_clear_an_unconfirmed_request(navigation):
     assert page.evaluate("JSON.parse(localStorage.getItem('moveit.navigate.v1')).mine?.id") == cmd
     pw.expect(page.locator("#go")).to_be_disabled()
     assert nav.accepts == 0
+
+
+@pytest.mark.parametrize("returned,expected", [(False, "S1"), (True, "HOME")])
+def test_arrival_polled_after_pose_change_does_not_override_position(navigation, returned, expected):
+    page, client, nav = navigation
+
+    def finish_before_poll(route):
+        response = client.post("/api/nav/commands", json=route.request.post_data_json)
+        receipt = response.json()
+        assert receipt["waypoint_id"] == "S1"
+        assert nav.fixture_dispatch()
+        assert nav.fixture_result(receipt["command_id"], receipt["goal_uuid"], "ARRIVED")
+        if returned:
+            nav.fixture_pose(True)  # S1 도착 응답을 조회하기 전에 다른 운행으로 HOME에 돌아왔다.
+        route.fulfill(status=response.status_code, json=receipt)
+
+    page.route("**/api/nav/commands", finish_before_poll, times=1)
+    page.locator("#go").click()
+    page.wait_for_function('P.mine?.r?.state === "ARRIVED"')
+    pw.expect(page.locator("#here")).to_have_text(expected, timeout=3000)
+    pw.expect(page.locator("#home" if returned else "#go")).to_be_disabled()
+    nav.fixture_map("other-map")
+    page.wait_for_function('P.ctx?.body?.map_revision === "other-map"')
+    pw.expect(page.locator("#here")).to_have_text("지점 미확인")
