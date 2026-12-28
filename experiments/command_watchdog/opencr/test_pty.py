@@ -42,7 +42,7 @@ def trial(tmp_path_factory):
 
 
 @pytest.mark.parametrize("mode", [
-    "normal", "expiry", "silence", "mismatch", "coast", "lost_stop",
+    "normal", "expiry", "revoke", "silence", "mismatch", "coast", "lost_stop",
     "lost_write", "lost_read", "frozen", "torque", "term", "left", "right",
     "button", "battery", "calibration", "tight_left", "tight_right",
 ])
@@ -108,8 +108,15 @@ def test_wire(trial, mode):
         assert all(pair[1:] == (0, 0) for pair in commands[stop:])
         if mode == "normal":
             assert commands[stop][0] - commands[start][0] > 1
+            # One matched board read per motion packet. A silent watchdog
+            # tick must not transmit the old sample as another command.
+            assert stop - start == 42 - 9
             assert len([t for t, l, r in board.wheels if t > commands[stop][0] and not (l or r)]) >= 4
-        expected = {"normal": "confirmed", "term": "closing", "coast": ""}
+        if mode == "revoke":
+            assert stop - start == 14 - 9
+            # Zero must arrive before the next read, not on its submission.
+            assert commands[stop][0] < board.wheels[14][0]
+        expected = {"normal": "confirmed", "revoke": "confirmed", "term": "closing", "coast": ""}
         assert output.strip() == expected.get(mode, "fault")
 
 

@@ -60,6 +60,12 @@ int main(int argc, char **argv) {
       std::this_thread::sleep_for(1ms);
       continue;
     }
+    if (n == 14 && mode == "revoke") {
+      bridge.revoke();
+      if (bridge.healthy()) return 10;
+      std::this_thread::sleep_for(35ms);
+      continue;
+    }
     if (n == 14 && mode == "silence") {
       std::this_thread::sleep_for(300ms);
       continue;
@@ -78,7 +84,7 @@ int main(int argc, char **argv) {
         in.scan = Scan{stamp, true, 0};
         if (n == 7 && mode != "reconnect") in.manual = Approval{sources.goal, f.start.mono};
         if (n == stop_frame) in.command = Twist{sources.goal, sources.sender, sources.navigator, stamp};
-        if (n < stop_frame && !(mode == "expiry" && n >= 14))
+        if (n < stop_frame && !((mode == "expiry" || mode == "revoke") && n >= 14))
           in.command = Twist{sources.goal, sources.sender, sources.navigator, stamp,
                              n < 9 ? 0. : (tight ? .01 : .02),
                              n < 9 ? 0. : (tight ? (mode == "tight_left" ? .07 : -.07) : .03)};

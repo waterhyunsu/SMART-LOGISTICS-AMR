@@ -39,7 +39,7 @@ template<class Device>
 class OpenCrBridge {
   Device & sdk_;
   DriverCycle cycle_;
-  std::mutex poll_mutex_;
+  mutable std::mutex poll_mutex_;
   // Single reader publishes complete frames. The watcher never waits for
   // the reader and never mistakes mutex contention for a sensor failure.
   std::array<BoardFrame, 9> frames_{};
@@ -53,8 +53,7 @@ class OpenCrBridge {
   int64_t wheel_stamp_ = 0, scan_stamp_ = 0;
   Time sampled_{};
   std::atomic<Reason> reason_{Reason::none};
-  std::atomic<int64_t> healthy_at_{0};
-  std::atomic<bool> closing_{false}, overrun_{false}, revoked_{false};
+  std::atomic<bool> closing_{false}, overrun_{false};
   std::thread worker_;
   std::mutex wake_mutex_;
   std::condition_variable wake_;
@@ -101,7 +100,6 @@ class OpenCrBridge {
   }
 
   void shutdown_zero() noexcept {
-    healthy_at_ = 0;
     cycle_.revoke();
     // Closing is never proof of standstill. Do not recycle this SDK instance.
     sdk_.guard_fault = true;
@@ -184,11 +182,19 @@ public:
           }
           {
             std::lock_guard<std::mutex> lock(poll_mutex_);
-            const bool live = cycle_.poll(sdk_, [this] {return checked();}, board_time);
+            // A timer wake owns no fresh observation. Check the existing
+            // leases, but do not retransmit an old motion packet. Revocation
+            // must still write zero immediately, without a new sensor frame.
+            const bool stop_due = cycle_.state() == State::ended && cycle_.reason() != Reason::stop;
+            if (!std::atomic_load(&next_) && !stop_due) {
+              if (!sdk_.guard_fault && cycle_.current(board_time())) continue;
+              cycle_.abort(sdk_, Reason::watchdog);
+            } else {
+              cycle_.poll(sdk_, [this] {return checked();}, board_time);
+            }
             reason_ = cycle_.reason();
             sampled_ = board_time();
             latest_ = cycle_.stop_report(sampled_);
-            healthy_at_ = live ? latest_->checked_at : 0;
             if (latest_->state == StopState::fault) break;
           }
         }
@@ -202,10 +208,7 @@ public:
   bool input_overrun() const { return overrun_.load(); }
   Reason reason() const { return reason_.load(); }
   void revoke() {
-    // A poll already returning from the SDK may still update healthy_at_.
-    revoked_ = true;
     cycle_.revoke();
-    healthy_at_ = 0;
     notify_worker();
   }
   void heartbeat(uint8_t count) {
@@ -213,8 +216,10 @@ public:
   }
 
   bool healthy() const {
-    const auto at = healthy_at_.load();
-    return at > 0 && !sdk_.guard_fault && !revoked_ && board_time().mono - at < 100000000;
+    // Called inside the SDK lock. Never wait for a writer waiting on us.
+    std::unique_lock<std::mutex> lock(poll_mutex_, std::try_to_lock);
+    return lock && !sdk_.guard_fault && cycle_.state() != State::ended &&
+      cycle_.can_heartbeat(board_time());
   }
 
   // Never serve a cached confirmation past an input deadline. Access to
