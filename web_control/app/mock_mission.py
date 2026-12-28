@@ -96,6 +96,10 @@ class MockMissionManager:
         self.occupied: list[bool | None] = [False, False]
         self.slot_alarm = False      # A 44ecf8b: 이동 중 바뀐 칸 경보는 두 칸이 배정과 정확히 같아질 때까지 남는다
         self._arrived_at: float | None = None
+        # ---- 다음 운행 (MOCK 선택 기능, 기본 꺼짐 — 실제 A 는 노드 하나에 미션 하나): 초 단위.
+        # 모든 인계를 마치고 HOME 에 있고 두 칸이 비었으면 그만큼 '운행 종료'를 보인 뒤 새 mission_id 로 빈 미션을 연다
+        self.next_mission_after: float | None = None
+        self._done_at: float | None = None
         # ---- 결함 주입
         self.drop_next_ack = False
         self.timeout_next = False
@@ -134,7 +138,28 @@ class MockMissionManager:
         return self._fault(lambda: self._request_mission_run(mission_id))
 
     async def snapshot(self):
+        self._maybe_next_mission()
         return self._snapshot()
+
+    def _maybe_next_mission(self):
+        if self.next_mission_after is None:
+            return
+        idle_home = (self.work_completed and self.home_status == "home" and not self.waiting and not self.recovery_required
+                     and (not self.bag_sensors or all(o is False for o in self.occupied)))
+        if not idle_home:
+            self._done_at = None
+            return
+        if self._done_at is None:
+            self._done_at = time.monotonic()
+            return
+        if time.monotonic() - self._done_at < self.next_mission_after:
+            return
+        self.run_id = _new_run_id()
+        self.mission_id = f"MISSION-MOCK-{self.run_id}"
+        self.steps, self.completed, self.current, self.waiting, self.order = {}, set(), None, False, []
+        self.candidate, self.plan_status, self.run_authorized = None, "idle", False
+        self.handoff_accept_count = {}
+        self.slot_jobs, self.slot_alarm, self._arrived_at, self._done_at = [None, None], False, None, None
 
     # ---------------------------------------------------------------- 미션 실행 요청 (문서 기준)
     def _request_mission_run(self, mission_id):
@@ -220,6 +245,10 @@ class MockMissionManager:
             pick = next((s for s in left if self.steps[s]["kind"] == PICKUP), None)
             drop = next((s for s in left if self.steps[s]["kind"] == DROPOFF and self.steps[s]["job_id"] in onboard), None)
             nxt = pick if pick and len(onboard) < 2 else drop or pick or left[0]
+            if nxt == pick:   # 같은 지점에 실은 짐 하역이 있으면 하역 먼저 (그 지점에서 꺼낸 뒤 싣는다)
+                here = next((s for s in left if self.steps[s]["kind"] == DROPOFF and self.steps[s]["job_id"] in onboard
+                             and self.steps[s]["waypoint_id"] == self.steps[pick]["waypoint_id"]), None)
+                nxt = here or nxt
             left.remove(nxt); out.append(nxt)
             job = self.steps[nxt]["job_id"]
             onboard.append(job) if self.steps[nxt]["kind"] == PICKUP else onboard.remove(job) if job in onboard else None

@@ -12,6 +12,7 @@
 <header>
   <div class="brand">MOVE<i>IT</i></div><div class="title">수하물 인계</div>
   <div class="order" id="order"></div>
+  <a class="mocksens hide" id="mocksens" href="/sensors" target="_blank" title="MOCK 전용: 실제 적재함 센서 대신 가방 넣기/꺼내기">센서 (MOCK)</a>
   <div class="conn off" id="conn">연결 중</div>
   <button class="logbtn" id="logbtn" aria-label="최근 기록 보기"><span>!</span></button>
 </header>
@@ -25,8 +26,11 @@
     <div class="slots" id="slots"></div>
     <button class="btn locked hide" id="btn" disabled></button>
     <div class="note" id="note"></div>
+    <button class="btn navgo hide" id="navgo">무적재 이동 ›</button>
   </section>
 </main>
+<!-- 물류가 없거나 끝났고 적재함이 비었을 때 "무적재 이동" 버튼을 누르면: 같은 화면 안에서 무적재 이동 (목적지·이동 요청·HOME·취소). 새 창 없음 -->
+<iframe id="navframe" class="navframe hide" title="무적재 이동"></iframe>
 
 <div class="log hide" id="log">
   <header><div class="brand">MOVE<i>IT</i></div><div class="title">최근 기록</div>

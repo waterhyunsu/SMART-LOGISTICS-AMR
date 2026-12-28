@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>MOVEIT 무적재 이동</title>
+<link rel="stylesheet" href="/navigate.css">
+</head>
+<body>
+<header>
+  <div class="brand">MOVE<i>IT</i></div>
+  <div class="title">무적재 이동</div>
+  <span id="mode" class="chip">-</span>
+  <span id="map" class="map"></span>
+  <span id="conn" class="conn off">연결 확인 중</span>
+  <button class="logbtn" id="logbtn" aria-label="기록 보기"><span>!</span></button>
+</header>
+
+<main>
+  <section class="left">
+    <div class="here">현재 위치 <b id="here">-</b></div>
+    <div id="pose" class="pose"></div>
+    <div id="where" class="where" role="status" aria-live="polite">대기 중</div>
+    <div id="say" class="say">목적지를 고르세요</div>
+    <div id="sub" class="sub"></div>
+    <div id="other" class="other"></div>
+    <div id="mapbox" class="mapbox hide" title="눌러서 크게 보기"><canvas id="navmap"></canvas><span id="maptag" class="maptag"></span></div>
+    <div id="ops" class="ops">
+      <div id="trip" class="trip">물류 상태 확인 중</div>
+      <div id="slots" class="slots"></div>
+    </div>
+    <div id="ids" class="ids"></div>
+  </section>
+
+  <section class="right">
+    <div class="pick-label">목적지</div>
+    <div id="stops" class="stops"></div>
+    <button id="go" class="btn" disabled>이동 요청</button>
+    <div class="row2">
+      <button id="home" class="btn2" disabled>HOME 복귀 요청</button>
+      <button id="cancel" class="btn2 cancel hide">이동 취소</button>
+      <a id="tohandoff" class="btn2 link hide" href="/handoff">적재·하역 화면으로</a>
+      <button id="back" class="btn2 back hide">← 인계 화면</button>
+    </div>
+    <div id="lockline" class="lockline"></div>
+    <div id="note" class="note"></div>
+  </section>
+</main>
+
+<div class="log hide" id="log">
+  <header><div class="brand">MOVE<i>IT</i></div><div class="title">이동 기록</div>
+    <button class="close" id="log-close">✕ 닫기</button></header>
+  <ol id="log-rows" class="rows"></ol>
+</div>
+
+<!-- 진행자용 MOCK 조작 (?test=1). A·D 사건을 흉내 낸다. 실제 A에는 없다 -->
+<section id="tools" class="tools hide">
+  <h3>MOCK 진행자 도구 <span class="chip">A·D 사건 흉내 · 실차 아님</span></h3>
+  <div class="trow"><b>A 준비</b>
+    <button data-m="ready" data-b='{"ok":true}'>준비 확인·승인</button>
+    <button data-m="ready" data-b='{"ok":false}'>준비 해제</button>
+    <button data-m="pose" data-b='{"known":false}'>위치 미확인</button>
+    <button data-m="pose" data-b='{"known":true}'>위치 확인</button>
+    <button data-m="map" data-b='{"revision":"classroom-example-02"}'>지도 버전 바꿈</button>
+    <button data-m="map" data-b='{"revision":"classroom-example-01"}'>지도 원래대로</button>
+    <button data-m="mode" data-b='{"mode":"REAL"}'>응답 모드 REAL</button>
+    <button data-m="mode" data-b='{"mode":"MOCK"}'>응답 모드 MOCK</button></div>
+  <div class="trow"><b>D 주행</b>
+    <button data-m="dispatch">목표 수락 (NAVIGATING)</button>
+    <button data-m="obstacle" data-b='{"on":true}'>장애물 대기</button>
+    <button data-m="obstacle" data-b='{"on":false}'>장애물 해소</button>
+    <button data-m="result" data-b='{"outcome":"ARRIVED"}'>도착</button>
+    <button data-m="result" data-b='{"outcome":"ARRIVED","stale":true}'>도착 (오래된 UUID)</button>
+    <button data-m="result" data-b='{"outcome":"FAILED"}'>실패 (정지 확인)</button>
+    <button data-m="result" data-b='{"outcome":"CANCELED"}'>취소 결과 (정지 확인)</button>
+    <button data-m="result" data-b='{"outcome":"CANCELED","stop_confirmed":false}'>취소 결과 (정지 미확인)</button></div>
+  <div class="trow"><b>A 복구</b>
+    <button data-m="restart">A 재시작</button>
+    <button data-m="close_review">현장 확인 후 종결</button>
+    <button data-m="cancel_enabled" data-b='{"on":false}'>취소 경로 끔</button>
+    <button data-m="cancel_enabled" data-b='{"on":true}'>취소 경로 켬</button>
+    <button id="retire">지금 명령 미접수 종결</button>
+    <button data-m="reset">처음부터</button></div>
+  <div class="trow"><b>통신</b>
+    <button data-m="faults" data-b='{"delay":5}'>다음 응답 5초 지연</button>
+    <button data-m="faults" data-b='{"drop":true}'>다음 응답 유실</button>
+    <button data-m="faults" data-b='{"unavailable":true}'>A 불통</button>
+    <button data-m="faults" data-b='{"unavailable":false}'>A 복구</button></div>
+  <div class="trow"><b>예제</b> <span class="muted">기존 13건(v1 HTTP 형식)을 화면에 직접 적용 — 순서를 바꿔 보기</span></div>
+  <div id="ex" class="trow ex"></div>
+  <div class="trow"><button id="ex-clear">화면 상태 비우기</button> <span id="ex-note" class="muted"></span></div>
+  <pre id="tstate" class="tstate"></pre>
+</section>
+
+<script src="/nav_logic.js"></script>
+<script src="/navigate.js"></script>
+</body>
+</html>
