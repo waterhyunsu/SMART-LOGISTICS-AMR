@@ -116,7 +116,12 @@ async function tick() {
       if (r.mapChanged) { P.pick = null; note(`지도 버전 바뀜 → 선택 지움 (${res.body.map_revision})`); }
       P.ctx = r.ctx; P.aDown = false;
       trackArrival(r.ctx?.body);
-    } else if (res.http) { P.ctx = P.ctx && { ...P.ctx, body: null }; P.aDown = res.http >= 500; }   // E는 응답, A는 불통·미확인
+    } else {
+      // 다른 조회가 성공해도 최신 context를 받기 전에는 조작을 잠근다.
+      P.ctx = P.ctx && { ...P.ctx, body: null };
+      P.aDown = !res.http || res.http >= 500;
+      render();
+    }
     const sres = await call('GET', '/api/nav/summary');   // 결과 미확인 명령 + 적재함 상태 (E 요약)
     P.esum = sres.http === 200 ? sres.body : null;
     if (needs(P.mine) && !P.sending) take('mine', 'get', await call('GET', `/api/nav/commands/${encodeURIComponent(P.mine.id)}`), P.mine.id);
@@ -481,13 +486,10 @@ setInterval(renderOps, 2000);
     const r = await call('GET', '/api/nav/config');
     if (r.http === 200) P.cfg = r.body; else { $('conn').textContent = '연결 중'; await new Promise((ok) => setTimeout(ok, 2000)); }
   }
-  if (P.cfg.store_id && P.store !== P.cfg.store_id) {   // 다른 E DB(새로 띄운 서버)에서 만든 요청: 로봇이 아직 그 번호로 움직이는 중이면 유지, 아니면 버림
-    const c0 = await call('GET', '/api/nav/context');
-    const stillActive = P.mine && c0.http === 200 && c0.body.active_command_id === P.mine.id;
-    if (!stillActive) {
-      if (P.mine || P.lastArrived) note(`서버 기록이 바뀜 → 이전 요청${P.mine ? ` ${P.mine.id.slice(0, 8)}` : ''} 표시 지움`);
-      P.mine = null; P.watch = null; P.lastArrived = null; P.arrAt = null;
-    }
+  if (P.cfg.store_id && P.store !== P.cfg.store_id) {
+    // E DB가 달라져도 미확정 ID는 보존하고 tick()에서 A 결과를 다시 조회한다.
+    if (N.isDone(P.mine)) P.mine = null;
+    P.lastArrived = null; P.arrAt = null;
     P.store = P.cfg.store_id; save();
   }
   $('go').onclick = () => request(P.pick);

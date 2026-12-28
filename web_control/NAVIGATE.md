@@ -17,7 +17,7 @@ curl -s http://127.0.0.1:8000/api/nav/config   # backend a_http, a_url http://12
 ```
 
 - 기본 물류 MOCK(`uvicorn app.main:app`, `RUN_MODE=MOCK`)은 함께 켜지 않는다.
-- `NAV_MODE` 기본 `AUTO`: 물류 클라이언트가 HTTP(A)면 무적재도 **같은 주소**로 연결(`combined_web.py` 는 무적재 설정을 따로 넘기지 않음). `NAV_A_URL` 로 따로 줄 수 있음. `MOCK` 이면 E 내장 MOCK(단독 화면 시험용, `RUN_MODE=MOCK uvicorn ...`). 그 밖의 값은 화면 잠금.
+- `NAV_MODE` 기본 `AUTO`: 물류 클라이언트가 HTTP(A)면 무적재도 **같은 주소**로 연결(`combined_web.py` 는 무적재 설정을 따로 넘기지 않음). 물류 주소가 없을 때만 `NAV_MODE=A`에서 `NAV_A_URL`을 사용한다. `RUN_MODE=SIM`에서는 무적재 경로를 잠그며 요청을 기록하거나 보내지 않는다. `MOCK` 이면 E 내장 MOCK(단독 화면 시험용, `RUN_MODE=MOCK uvicorn ...`). 그 밖의 값은 화면 잠금.
 - `NAV_TIMEOUT`(기본 3초): 넘으면 503 `unconfirmed/result_unknown`, 같은 ID 로 조회.
 - 결합 시험: `python3 web_control/tests/browser/combined_scenarios.py <캡처 폴더>` (A·E 를 임의 포트·새 DB 로 매번 띄움).
 - 추가 시험: `python3 web_control/tests/browser/combined_more.py <캡처 폴더> [m1 m2 …]` — E↔A 사이에 시험용 중계기(`lossy_proxy.py`)를 넣어 응답 유실·지연·A 불통을 만든다.

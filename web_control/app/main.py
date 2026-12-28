@@ -462,6 +462,9 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             return {"enabled": client.bag_sensors, "auto": client.sensor_auto, "occupied": client.occupied}
 
     # 강의실 무적재 이동 (docs/REAL_NAVIGATION_API.md v1). 지금은 A의 로컬 MOCK 만 연결 — 기존 물류 경로와 별개
+    if run_mode != "MOCK":
+        # Do not let a SIM client or inherited NAV_* settings enable the MOCK controls.
+        nav_mode, nav_client = "OFF", None
     register_navigation(app, db, BASE_DIR / "static", nav_mode=nav_mode, client=nav_client,
                         logistics_url=getattr(client, "base_url", None),
                         logistics_busy=lambda: bool(getattr(client, "run_authorized", False))

@@ -240,3 +240,47 @@ def test_navigation_unavailable_locks_only_this_screen(db_path, mock_a):
         assert http.post("/api/nav/commands", json=cmd("r1")).status_code == 503
         assert http.post("/api/nav/mock/ready", json={}).status_code in (404, 405)
         assert http.get("/api/state").status_code == 200                       # 물류는 그대로
+
+
+def test_restart_does_not_bind_old_arrival_to_current_pose(db_path, mock_a):
+    # S1 도착 뒤 물류가 로봇을 HOME으로 옮겼다. E만 같은 DB로 다시 연다.
+    nav = MockNavigationA()
+    nav.fixture_ready(True)
+
+    def connect():
+        return TestClient(create_app(db_path=db_path, client=mock_a, run_mode="MOCK",
+                                     auto_sync=False, nav_client=nav))
+
+    with connect() as web:
+        r = web.post("/api/nav/commands", json=cmd("leg1")).json()
+        assert nav.fixture_dispatch()
+        assert nav.fixture_result("leg1", r["goal_uuid"], "ARRIVED")
+        assert web.get("/api/nav/commands/leg1").json()["state"] == "ARRIVED"
+    nav.fixture_pose(True)
+    with connect() as reopened:
+        summary = reopened.portal.call(reopened.app.state.nav_refresh)
+        assert summary["arrival"] is None
+        assert reopened.get("/api/nav/commands/leg1").json()["state"] == "ARRIVED"
+
+
+@pytest.mark.parametrize("mode", ["AUTO", "A", "MOCK"])
+def test_sim_never_enables_no_load_backend(db_path, mock_a, monkeypatch, mode):
+    monkeypatch.setenv("NAV_MODE", mode)
+    monkeypatch.setenv("NAV_A_URL", "http://127.0.0.1:1")
+    nav = MockNavigationA()
+    with TestClient(create_app(db_path=db_path, client=mock_a, run_mode="SIM",
+                               auto_sync=False, nav_client=nav)) as http:
+        assert http.get("/api/nav/config").json()["available"] is False
+        assert http.post("/api/nav/commands", json=cmd("s1")).status_code == 503
+        assert http.post("/api/nav/commands/s1/cancel").status_code == 503
+        assert http.get("/api/nav/history").json() == []
+        assert http.get("/api/state").status_code == 200
+        assert nav.accepts == 0
+
+
+def test_auto_uses_same_ledger_as_logistics(db_path, mock_a, monkeypatch):
+    monkeypatch.setenv("NAV_A_URL", "http://127.0.0.1:1")
+    mock_a.base_url = "http://127.0.0.1:2"
+    app = create_app(db_path=db_path, client=mock_a, run_mode="MOCK",
+                     auto_sync=False, nav_mode="AUTO")
+    assert app.state.nav.base_url == mock_a.base_url
