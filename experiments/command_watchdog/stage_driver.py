@@ -149,6 +149,31 @@ bool DynamixelSDKWrapper::transmit(
   bool first_periodic_read_ = true;
   std::unique_ptr<moveit_guard::DriverGuard> guard_;''')
     cpp = dest/'src/turtlebot3.cpp'
+    # Construct the odometry controller before opening OpenCR. Its DDS
+    # discovery can outlast the 180 ms deadline. Never reset a live guard.
+    replace(node, '  explicit TurtleBot3(const std::string & usb_port);',
+            '  TurtleBot3();\n  void start_board(const std::string & usb_port);')
+    replace(cpp, 'TurtleBot3::TurtleBot3(const std::string & usb_port)', 'TurtleBot3::TurtleBot3()')
+    replace(cpp, '''  init_dynamixel_sdk_wrapper(usb_port);
+  check_device_status();
+
+  add_motors();
+  add_wheels();
+  add_sensors();
+  add_devices();''', '''  add_wheels();
+}
+
+void TurtleBot3::start_board(const std::string & usb_port)
+{
+  if (dxl_sdk_wrapper_) throw std::logic_error("OpenCR already initialized");
+  init_dynamixel_sdk_wrapper(usb_port);
+  check_device_status();
+  add_motors();
+  add_devices();
+  add_sensors();''')
+    replace(main, 'std::make_shared<robotis::turtlebot3::TurtleBot3>(usb_port)',
+            'std::make_shared<robotis::turtlebot3::TurtleBot3>()')
+    replace(main, '  executor.spin();', '  turtlebot3->start_board(usb_port);\n  executor.spin();')
     # cmd_vel_callback is the last function in this exact, checked source.
     cpp.write_text(cpp.read_text().split('void TurtleBot3::cmd_vel_callback()')[0] +
                    '''void TurtleBot3::cmd_vel_callback()
@@ -166,7 +191,7 @@ bool DynamixelSDKWrapper::transmit(
     throw std::runtime_error("Initial joint state read failed");
   }
   sensors_.push_back(''')
-    # The controller is constructed after this timer starts. Keep the first
+    # Discovery may still delay the executor. Keep the first
     # overdue read, then base the next deadline on that successful read once.
     replace(cpp, '      rclcpp::Time now = this->now();', '''      guard_->check_sources(*this);
       const auto read_started = moveit_guard::sample().mono;

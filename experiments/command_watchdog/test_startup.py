@@ -98,3 +98,68 @@ int main() {
   }
 }
 '''
+
+
+@pytest.mark.parametrize("hardware", [False, True])
+def test_controller_discovery_precedes_board_open(tmp_path, hardware):
+    """Exercise generated startup order with delayed discovery, no SDK or ROS."""
+    source = os.getenv('TB3_NODE_SRC')
+    if not source:
+        pytest.skip('Set TB3_NODE_SRC to the reviewed Jazzy turtlebot3_node source')
+    staged = tmp_path / 'driver'
+    stage(Path(source), staged, hardware=hardware)
+    cpp = (staged / 'src/turtlebot3.cpp').read_text()
+    ctor = cpp[cpp.index('TurtleBot3::TurtleBot3()'):cpp.index('void TurtleBot3::start_board(')]
+    assert 'add_wheels();' in ctor and 'dxl_sdk_wrapper' not in ctor
+    board = cpp[cpp.index('void TurtleBot3::start_board('):cpp.index('TurtleBot3::Wheels *')]
+    main = (staged / 'src/node_main.cpp').read_text()
+    sequence = main[main.index('  auto turtlebot3 ='):main.index('  rclcpp::shutdown();')]
+    test = tmp_path / 'ordering'
+    subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-x', 'c++',
+                    '-', '-o', test], text=True, check=True, input=ORDER + board + '''
+int main() {
+  std::string usb_port = "mock";
+  Executor executor;
+''' + sequence + '''
+  assert(opened == 290 && ready && spins == 1);
+  try { turtlebot3->start_board(usb_port); assert(false); }
+  catch (const std::logic_error &) {}
+}
+''')
+    subprocess.run([test], check=True)
+
+
+ORDER = r'''
+#include <memory>
+#include <cassert>
+#include <stdexcept>
+#include <string>
+int elapsed = 0, opened = -1, spins = 0, registered = 0;
+bool ready = false;
+namespace robotis::turtlebot3 {
+struct TurtleBot3 {
+  float separation = 1, radius = 1;
+  bool dxl_sdk_wrapper_ = false;
+  TurtleBot3 *get_wheels() { return this; }
+  void start_board(const std::string &);
+  void init_dynamixel_sdk_wrapper(const std::string &) {
+    assert(registered == 2 && opened == -1);
+    opened = elapsed;
+    dxl_sdk_wrapper_ = true;
+  }
+  void check_device_status() {}
+  void add_motors() {}
+  void add_devices() {}
+  void add_sensors() {}
+  void run() { ready = true; }
+};
+struct DiffDriveController {
+  DiffDriveController(float, float) { elapsed += 290; }
+};
+}
+using robotis::turtlebot3::TurtleBot3;
+struct Executor {
+  template<class T> void add_node(T) { ++registered; }
+  void spin() { assert(ready && elapsed == opened); ++spins; }
+};
+'''

@@ -29,11 +29,19 @@ def test_launch_uses_only_guarded_driver_and_one_corrector(bundle):
     from launch.actions import ExecuteProcess
     from launch_ros.actions import Node
     module, root = bundle
-    with patch("ament_index_python.packages.get_package_share_directory", return_value=str(root)):
+    from types import SimpleNamespace
+    with patch("ament_index_python.packages.get_package_share_directory", return_value=str(root)), \
+            patch("launch.event_handlers.OnProcessIO", wraps=module["OnProcessIO"]) as handler, \
+            patch.dict(module["build"].__globals__, OnProcessIO=handler):
         actions = module["build"](root, "", "false", "/dev/ttyACM0", str(root / "waffle_pi.yaml"))
     processes = [a for a in actions if isinstance(a, ExecuteProcess)]
-    assert len(processes) == 2
-    driver, = [a for a in processes if isinstance(a, Node)]
+    assert len(processes) == 1 and not isinstance(processes[0], Node)
+    assert handler.call_args.kwargs["target_action"] is actions[-1]
+    receive = handler.call_args.kwargs["on_stdout"]
+    assert receive(SimpleNamespace(text=b"other\nMOVEIT_IMU_")) is None
+    driver, = receive(SimpleNamespace(text=b"READY\n"))
+    assert isinstance(driver, Node)
+    assert receive(SimpleNamespace(text=b"MOVEIT_IMU_READY\n")) is None
     from launch import LaunchContext
     context = LaunchContext()
     args = [context.perform_substitution(s) for part in driver.cmd for s in part]
