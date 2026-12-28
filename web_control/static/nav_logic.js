@@ -56,6 +56,9 @@
       if (c.r) return out({ ...c, comm: 'lost' }, `${c.id} ${c.r.state}였던 명령을 A가 찾지 못함(404) — 관제 확인`, true);
       return out({ ...c, comm: 'not_found' }, `${c.id} A 기록 확인 안 됨(404) — 목표가 없다고 단정하지 않음`, true);
     }
+    // E가 A에 보내기 전에 확정 거절한 요청은 A에 조회할 영수증이 없다.
+    if (kind === 'submit' && http === 409 && !c.r && ['cargo_on_board', 'cargo_unknown'].includes(reason))
+      return out({ ...c, error: { http, reason }, comm: 'ok' }, `${c.id} 거절: ${reason}`, true);
     if ((http === 409 || http === 422) && STORED_REFUSAL.has(reason)) {
       if (c.r) return out(c, `${c.id} 이미 접수된 명령 — ${reason} 응답 무시`);
       return out({ ...c, error: { http, reason }, comm: 'ok' }, `${c.id} 거절: ${reason}`, true);

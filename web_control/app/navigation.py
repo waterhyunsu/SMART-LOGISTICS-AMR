@@ -4,7 +4,7 @@
 연결 대상 (NAV_MODE, 기본 AUTO)
   AUTO  물류가 A HTTP(HttpMissionClient)를 쓰면 무적재도 **같은 A 서버**(/v1/navigation/*)로 보낸다 — 두 작업이 한 장부로 점유 판정
         (A1_MOCK.md 통합 MOCK). 물류가 E 단독 MOCK 이면 E 내부 MOCK(navigation_mock.py)
-  MOCK  E 내부 MOCK 고정        A  A HTTP 고정 (NAV_A_URL, 없으면 물류 주소)        그 밖(REAL 등)  이 화면만 잠금
+  MOCK  E 내부 MOCK 고정        A  A HTTP 고정 (물류 주소, 없으면 NAV_A_URL)        그 밖(REAL 등)  이 화면만 잠금
 실차·ROS·Nav2 에는 연결하지 않는다. 화면 모드는 MOCK 이며 A 응답 mode 가 다르면 화면이 잠근다.
 
 E가 하는 일
@@ -17,6 +17,7 @@ E가 하는 일
 import asyncio
 import json
 import logging
+import math
 import os
 import uuid
 from pathlib import Path
@@ -28,6 +29,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from .db import now
+from .navigation_mock import MAP as MOCK_REVISION, POSES as MOCK_POSES
 from .navigation_mock import ID_RE, MockNavigationA, NavUnknown
 
 SCHEMA = """
@@ -155,7 +157,7 @@ def register_navigation(app: FastAPI, db, static_dir: Path, logistics_busy=lambd
     logistics_url: 물류가 쓰는 A HTTP 주소 (AUTO 에서 같은 A 서버로 보내기 위함)."""
     nav_mode = (nav_mode or os.getenv("NAV_MODE", "AUTO")).upper()
     if client is None:
-        a_url = os.getenv("NAV_A_URL") or logistics_url
+        a_url = logistics_url or os.getenv("NAV_A_URL")
         if nav_mode == "MOCK" or (nav_mode == "AUTO" and not logistics_url):
             client = MockNavigationA(logistics_busy=logistics_busy)
         elif nav_mode in ("AUTO", "A") and a_url:
@@ -223,17 +225,19 @@ def register_navigation(app: FastAPI, db, static_dir: Path, logistics_busy=lambd
             sm["lock"] = "nav_unconfirmed"
         elif last and last["state"] in ("FAILED", "CANCELED") and sm["blocked_reason"] == "not_ready":
             sm["lock"], sm["last_command_id"] = "nav_needs_approval", last["command_id"]
-        # 마지막 도착: E 가 처음 본 순간의 지점·좌표·지도 (휴대폰이 도착을 직접 못 본 경우의 '현재 위치' 표시용, 메모리만)
-        newest = db.one("SELECT command_id, waypoint_id, state FROM nav_commands WHERE http_status = 200 ORDER BY created_at DESC LIMIT 1")
-        arr = getattr(app.state, "nav_arrival", None)
-        if newest and newest["state"] == "ARRIVED" and st == 200 and ctx.get("current_pose"):
-            if not arr or arr["command_id"] != newest["command_id"]:
-                p = ctx["current_pose"]
-                app.state.nav_arrival = {"command_id": newest["command_id"], "waypoint_id": newest["waypoint_id"],
-                                         "x_m": p.get("x_m"), "y_m": p.get("y_m"), "map_revision": ctx.get("map_revision")}
-        elif newest and newest["state"] != "ARRIVED":
-            app.state.nav_arrival = None
-        sm["arrival"] = getattr(app.state, "nav_arrival", None)
+        # 과거 도착 영수증에 재접속 시점의 좌표를 붙이지 않는다.
+        # 같은 지도에 등록된 지점과 현재 위치가 일치할 때만 공유한다.
+        sm["arrival"] = None
+        if nav_map and st == 200 and not sm["lock"] and ctx.get("current_pose"):
+            newest = db.one("SELECT command_id, waypoint_id, state, map_revision FROM nav_commands "
+                            "WHERE http_status = 200 ORDER BY created_at DESC, rowid DESC LIMIT 1")
+            if (newest and newest["state"] == "ARRIVED"
+                    and newest["map_revision"] == ctx.get("map_revision") == nav_map["revision"]):
+                stop = nav_map.get("stops", {}).get(newest["waypoint_id"])
+                pose = ctx["current_pose"]
+                if stop and math.hypot(pose["x_m"] - stop["x"], pose["y_m"] - stop["y"]) <= 0.3:
+                    sm["arrival"] = {"command_id": newest["command_id"], "waypoint_id": newest["waypoint_id"],
+                                     "x_m": stop["x"], "y_m": stop["y"], "map_revision": newest["map_revision"]}
         app.state.nav_summary = sm
         return sm
 
@@ -260,7 +264,7 @@ def register_navigation(app: FastAPI, db, static_dir: Path, logistics_busy=lambd
     # 지도 버전 이름: NAV_MAP_REVISION 또는 yaml 이 든 폴더 이름. A 가 알려 주는 map_revision 과 다르면 화면이 위치를 흐리게 표시
     nav_map = None
     map_path = os.getenv("NAV_MAP_FILE", str(DEFAULT_NAV_MAP) if DEFAULT_NAV_MAP.is_file() else "")
-    if map_path:
+    if client is not None and map_path:
         from .main import map_config   # 같은 읽기 규칙 (PC 지도와 동일)
         try:
             nav_map = map_config(map_path)
@@ -289,11 +293,18 @@ def register_navigation(app: FastAPI, db, static_dir: Path, logistics_busy=lambd
             return JSONResponse({"error": "not_found"}, status_code=404)
         return FileResponse(nav_map["image"], media_type="image/x-portable-graymap")
 
+    # E 단독 MOCK은 배경 지도 없이도 자체 가상 지점을 대조할 수 있다.
+    # 연동 A는 같은 버전 문자열을 쓰더라도 좌표가 다를 수 있어 이 값을 쓰지 않는다.
+    mock_map = None
+    if isinstance(client, MockNavigationA) and not map_path:
+        mock_map = {"revision": MOCK_REVISION,
+                    "stops": {k: {"x": p["x_m"], "y": p["y_m"]} for k, p in MOCK_POSES.items()}}
+
     @app.get("/api/nav/config")
     def nav_config():
         # nav_mode: 화면이 기대하는 A 응답 모드 (지금은 MOCK 만). backend: 연결 대상
         return {"nav_mode": "MOCK", "available": client is not None, "mock": isinstance(client, MockNavigationA), "store_id": store_id,
-                "backend": backend, "a_url": getattr(client, "base_url", None)}
+                "backend": backend, "a_url": getattr(client, "base_url", None), "mock_map": mock_map}
 
     @app.get("/api/nav/context")
     async def nav_context():
@@ -301,6 +312,8 @@ def register_navigation(app: FastAPI, db, static_dir: Path, logistics_busy=lambd
 
     @app.post("/api/nav/commands")
     async def nav_submit(request: Request):
+        if client is None:
+            return reply(503, {"error": "unavailable", "reason": "navigation_api_unavailable"})
         try:
             body = await request.json()
         except Exception:
