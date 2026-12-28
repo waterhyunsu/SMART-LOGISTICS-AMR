@@ -67,6 +67,18 @@ def test_path_clearance_reports_the_closest_point(room):
     assert ac.path_clearance(room, cells, []) == (None, None)
 
 
+def test_mid_clearance_leaves_out_both_ends(room):
+    cells = ac.obstacle_cells(room)
+    # starts right under the wall, then runs along the bottom
+    path = [(0.5, 1.4), (0.5, 0.9), (0.5, 0.4), (1.5, 0.4), (2.0, 0.4)]
+    assert ac.path_clearance(room, cells, path)[0] == pytest.approx(0.1)
+    best, where = ac.path_clearance(room, cells, path, 0.5)
+    assert best == pytest.approx(0.6) and where == (0.5, 0.9)
+    assert ac.middle(path, 0.0) == path
+    assert ac.middle(path, 0.5) == [(0.5, 0.9), (0.5, 0.4), (1.5, 0.4)]
+    assert ac.path_clearance(room, cells, [(0.5, 1.0), (0.8, 1.0)], 0.5) == (None, None)   # nothing left
+
+
 def test_approach_heading_uses_the_last_stretch():
     # east for 2 m, then north for 0.4 m: the last 0.30 m points north
     path = [(0, 0), (1, 0), (2, 0), (2, 0.2), (2, 0.4)]
@@ -201,7 +213,7 @@ def read_rows(path):
 
 def test_report_rows(tmp_path):
     out, scenario = make_result(tmp_path)
-    report.main([out, '--scenarios', scenario, '--robot-radius', '0.2', '--svg'])
+    report.main([out, '--scenarios', scenario, '--robot-radius', '0.2', '--end-skip', '0.5', '--svg'])
     rows = {(r['scenario_id'], r['planner_id']): r for r in read_rows(os.path.join(out, 'approach.csv'))}
     assert len(rows) == 6
 
@@ -219,6 +231,8 @@ def test_report_rows(tmp_path):
     assert float(corner['min_clearance']) == pytest.approx(0.25)            # the corner point is 0.25 m from the wall
     assert (float(corner['min_clearance_x']), float(corner['min_clearance_y'])) == (1.25, 1.25)
     assert float(corner['planned_distance_mean']) > float(straight['planned_distance_mean'])
+    assert (float(corner['mid_clearance']), float(corner['mid_body_margin'])) == (0.25, pytest.approx(0.05))
+    assert straight['mid_clearance'] == straight['mid_clearance_x'] == ''   # two points, both are ends
     assert float(corner['approach_heading_deg']) < 0.0                      # comes down from the corner
 
     back = rows[('p:rev', 'NavFnDijkstra')]

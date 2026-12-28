@@ -30,7 +30,8 @@ FIELDS = [
     'experiment_id', 'scenario_id', 'map_variant', 'planner_id', 'algorithm', 'trials', 'plan_successes',
     'success_rate', 'planned_distance_mean', 'planning_time_median', 'distinct_paths', 'min_clearance',
     'body_margin', 'min_clearance_x', 'min_clearance_y', 'approach_heading_deg', 'goal_yaw_deg',
-    'turn_at_goal_deg', 'failure_reasons']
+    'turn_at_goal_deg', 'failure_reasons', 'mid_clearance', 'mid_body_margin', 'mid_clearance_x',
+    'mid_clearance_y']
 GOAL_FIELDS = ['point', 'x', 'y', 'yaw_deg', 'front', 'left', 'back', 'right']
 
 
@@ -41,6 +42,8 @@ def parse_args(argv=None):
     p.add_argument('--out', default='', help='output folder (default: the result folder)')
     p.add_argument('--robot-radius', type=float, default=0.22, help='m, subtracted for body_margin')
     p.add_argument('--window', type=float, default=0.30, help='m of path used for the approach heading')
+    p.add_argument('--end-skip', type=float, default=0.50,
+                   help='m of path left out at both ends for mid_clearance')
     p.add_argument('--svg', action='store_true', help='also draw one paths_<scenario>.svg per directed pair')
     return p.parse_args(argv)
 
@@ -58,7 +61,7 @@ def _r(value, digits):
     return '' if value is None else round(value, digits)
 
 
-def build_rows(trials, recorded, scenarios, grids, radius, window):
+def build_rows(trials, recorded, scenarios, grids, radius, window, end_skip):
     """One row per (scenario run, planner), in first-seen order."""
     runs = {r.run_id: r for r in scenarios.runs}
     cells = {v: ac.obstacle_cells(g) for v, g in grids.items()}
@@ -74,11 +77,14 @@ def build_rows(trials, recorded, scenarios, grids, radius, window):
         goal = (run.goal.x, run.goal.y, run.goal.yaw_deg)
         paths = ac.find_paths(recorded, run.map_variant, planner_id, start, goal)
         grid = grids[run.map_variant]
-        worst, where = None, None
+        worst, where, mid, mid_at = None, None, None, None
         for p in paths:
             d, at = ac.path_clearance(grid, cells[run.map_variant], p['poses'])
             if d is not None and (worst is None or d < worst):
                 worst, where = d, at
+            d, at = ac.path_clearance(grid, cells[run.map_variant], p['poses'], end_skip)
+            if d is not None and (mid is None or d < mid):
+                mid, mid_at = d, at
         heading = ac.approach_heading(paths[0]['poses'], window) if paths else None
         rows.append({
             'experiment_id': ts[0]['experiment_id'], 'scenario_id': scenario_id, 'map_variant': run.map_variant,
@@ -91,7 +97,10 @@ def build_rows(trials, recorded, scenarios, grids, radius, window):
             'min_clearance_x': _r(where[0], 2) if where else '', 'min_clearance_y': _r(where[1], 2) if where else '',
             'approach_heading_deg': _r(heading, 1), 'goal_yaw_deg': run.goal.yaw_deg,
             'turn_at_goal_deg': _r(ac.wrap_deg(run.goal.yaw_deg - heading), 1) if heading is not None else '',
-            'failure_reasons': ';'.join(sorted({t['failure_reason'] for t in ts if t['failure_reason']}))})
+            'failure_reasons': ';'.join(sorted({t['failure_reason'] for t in ts if t['failure_reason']})),
+            'mid_clearance': _r(mid, 3), 'mid_body_margin': _r(mid - radius, 3) if mid is not None else '',
+            'mid_clearance_x': _r(mid_at[0], 2) if mid_at else '',
+            'mid_clearance_y': _r(mid_at[1], 2) if mid_at else ''})
     return rows
 
 
@@ -116,26 +125,30 @@ def _cell(value):
     return '-' if value == '' else str(value)
 
 
-def render_md(rows, goals, meta, radius, window):
+def render_md(rows, goals, meta, radius, window, end_skip):
     lines = [
         f"# {meta['experiment_id']} · 접근 방향과 여유", '',
         f"- run_mode: **{meta['run_mode']}** ({meta.get('note') or '-'})",
         f"- config_version: `{meta['config_version']}` / map_version: `{meta['map_version']}`",
         f"- 최소 여유는 계획 경로 점(로봇 중심)에서 정적 지도의 가장 가까운 점유 칸까지의 거리(m)다. "
         f"차체 여유는 여기서 로봇 반경 {radius} m를 뺀 값이다.",
+        f"- 구간 중간 여유는 경로 양 끝 {end_skip} m를 뺀 나머지에서 잰 값이다. 출발·도착 지점 자체가 벽에 가까우면 "
+        "전체 최소 여유가 그 지점에서 나오므로 따로 적는다. 경로가 짧아 남는 점이 없으면 비운다.",
         f"- 접근 방향은 경로 마지막 {window} m 구간의 직선 방향(도, +X가 0, 반시계가 +)이다. "
         "목표에서 돌 각도 = 목표 yaw − 접근 방향.",
         '- 계획 경로 기준이며 주행 결과가 아니다. 위치 추정 오차, 실제 차체 외곽, 주행 중 센서 장애물은 반영하지 않는다.',
         '',
         '| 실행 | 플래너 | 성공 | 계획 거리 평균 (m) | 계획 시간 중앙값 (ms) | 서로 다른 경로 수 | 최소 여유 (m) | 차체 여유 (m) '
-        '| 최소 여유 위치 (x, y) | 접근 방향 (°) | 목표 yaw (°) | 목표에서 돌 각도 (°) | 실패 사유 |',
-        '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
+        '| 구간 중간 최소 여유 (m) | 구간 중간 차체 여유 (m) | 그 위치 (x, y) | 접근 방향 (°) | 목표 yaw (°) '
+        '| 목표에서 돌 각도 (°) | 실패 사유 |',
+        '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
     for r in rows:
-        where = f"({r['min_clearance_x']}, {r['min_clearance_y']})" if r['min_clearance_x'] != '' else '-'
+        where = f"({r['mid_clearance_x']}, {r['mid_clearance_y']})" if r['mid_clearance_x'] != '' else '-'
         lines.append(
             f"| {r['scenario_id']} | {r['planner_id']} ({r['algorithm']}) | {r['plan_successes']}/{r['trials']} "
             f"| {_cell(r['planned_distance_mean'])} | {_cell(r['planning_time_median'])} | {r['distinct_paths']} "
-            f"| {_cell(r['min_clearance'])} | {_cell(r['body_margin'])} | {where} "
+            f"| {_cell(r['min_clearance'])} | {_cell(r['body_margin'])} | {_cell(r['mid_clearance'])} "
+            f"| {_cell(r['mid_body_margin'])} | {where} "
             f"| {_cell(r['approach_heading_deg'])} | {r['goal_yaw_deg']} | {_cell(r['turn_at_goal_deg'])} "
             f"| {r['failure_reasons'] or '-'} |")
     lines += ['', '## 지점 주변 여유', '',
@@ -204,12 +217,12 @@ def main(argv=None):
     os.makedirs(out_dir, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='approach_maps_') as work:
         grids = {v: ac.load_grid(path) for v, path in ac.variant_maps(scenarios, work).items()}
-    rows = build_rows(trials, recorded, scenarios, grids, args.robot_radius, args.window)
+    rows = build_rows(trials, recorded, scenarios, grids, args.robot_radius, args.window, args.end_skip)
     goals = goal_rows(scenarios, grids[''], args.robot_radius)
     core._write_csv(os.path.join(out_dir, 'approach.csv'), FIELDS, rows)
     core._write_csv(os.path.join(out_dir, 'goal_sides.csv'), GOAL_FIELDS, goals)
     with open(os.path.join(out_dir, 'approach.md'), 'w', encoding='utf-8', newline='\n') as f:
-        f.write(render_md(rows, goals, meta, args.robot_radius, args.window))
+        f.write(render_md(rows, goals, meta, args.robot_radius, args.window, args.end_skip))
     if args.svg:
         planners = {p['planner_id']: p['algorithm'] for p in meta['planners']}
         for run in scenarios.runs:
@@ -221,7 +234,7 @@ def main(argv=None):
                 name = 'paths_' + run.run_id.replace(':', '_') + '.svg'
                 with open(os.path.join(out_dir, name), 'w', encoding='utf-8', newline='\n') as f:
                     f.write(render_svg(grids[run.map_variant], run, entries))
-    print(render_md(rows, goals, meta, args.robot_radius, args.window))
+    print(render_md(rows, goals, meta, args.robot_radius, args.window, args.end_skip))
     print(f'written: {out_dir}')
 
 

@@ -80,10 +80,26 @@ def clearance(grid, cells, x, y):
     return best
 
 
-def path_clearance(grid, cells, points):
-    """(smallest clearance in m, the path point where it occurs); (None, None) without points or obstacles."""
+def middle(points, skip):
+    """Path points at least ``skip`` m (along the path) away from both ends."""
+    if skip <= 0:
+        return list(points)
+    along, total = [0.0], 0.0
+    for a, b in zip(points, points[1:]):
+        total += math.dist(a, b)
+        along.append(total)
+    eps = 1e-9      # a point exactly ``skip`` m from an end counts as middle
+    return [p for p, d in zip(points, along) if skip - eps <= d <= total - skip + eps]
+
+
+def path_clearance(grid, cells, points, skip=0.0):
+    """(smallest clearance in m, the path point where it occurs); (None, None) without points or obstacles.
+
+    With ``skip`` the first and last ``skip`` m of the path are left out, so the start and goal themselves do not
+    hide a narrow place on the way.
+    """
     best, where = None, None
-    for x, y in points:
+    for x, y in middle(points, skip):
         d = clearance(grid, cells, x, y)
         if d is not None and (best is None or d < best):
             best, where = d, (x, y)
