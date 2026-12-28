@@ -15,6 +15,8 @@ import sys
 from time import monotonic
 
 TERMINAL = {4, 5, 6}
+STAMPED = 'geometry_msgs/msg/TwistStamped'
+ID_FIELDS = ['kind', 'received', 'action', 'goal', 'status', 'topic', 'nodes']
 
 
 def publisher_hex(info):
@@ -31,7 +33,30 @@ def publisher_hex(info):
         return ''
 
 
-def install(trial, rows):
+def _snapshot(node, trial, ids, received):
+    """Graph owners of every stamped velocity topic at a parent terminal."""
+    try:
+        topics = node.get_topic_names_and_types()
+    except Exception as error:  # graph read failure is evidence, not a crash
+        ids.append(dict(kind='graph', received=received, action='', goal='', status='',
+                        topic='?', nodes='error:' + type(error).__name__))
+        return
+    output = getattr(trial, 'OUTPUT', None)
+    for name, types in sorted(topics):
+        if STAMPED not in types and name != output:
+            continue
+        try:
+            owners = sorted(p.node_name for p in node.get_publishers_info_by_topic(name))
+        except Exception as error:
+            owners = ['error:' + type(error).__name__]
+        ids.append(dict(kind='graph', received=received, action='', goal='', status='',
+                        topic=name, nodes='|'.join(owners)))
+
+
+def install(trial, rows, ids=None):
+    """Record checked input rows. With ``ids``, also log every NavigateToPose and
+    FollowPath status change by goal UUID and the stamped velocity publishers
+    seen in the graph at each parent terminal. Only subscriptions are added."""
     original = trial.verify
 
     def traced(node, *verify_args, **verify_kwargs):
@@ -40,16 +65,37 @@ def install(trial, rows):
         create = node.create_subscription
         seen = set()
 
+        last = {}
+
+        def changes(action, msg, received):
+            if ids is None:
+                return
+            for entry in msg.status_list:
+                goal = bytes(entry.goal_info.goal_id.uuid).hex()
+                if last.get((action, goal)) != entry.status:
+                    last[(action, goal)] = entry.status
+                    ids.append(dict(kind=action, received=received, action=action, goal=goal,
+                                    status=entry.status, topic='', nodes=''))
+
         def on_status(msg):
+            received = monotonic()
+            changes('goal', msg, received)
             for entry in msg.status_list:
                 goal = bytes(entry.goal_info.goal_id.uuid)
                 if entry.status in TERMINAL and goal not in seen:
                     seen.add(goal)
-                    rows.append(dict(topic='terminal', received=monotonic(), stamp_ns=0,
+                    rows.append(dict(topic='terminal', received=received, stamp_ns=0,
                                      v=0., w=0., status=entry.status, publisher=''))
+                    if ids is not None:
+                        _snapshot(node, trial, ids, received)
 
         create(GoalStatusArray, trial.ACTION + 'status', on_status,
                qos_profile_action_status_default)
+        path_status = getattr(trial, 'PATH_STATUS', None)
+        if ids is not None and path_status:
+            create(GoalStatusArray, path_status,
+                   lambda msg: changes('child', msg, monotonic()),
+                   qos_profile_action_status_default)
 
         def wrapped_create(kind, topic, callback, *args, **kwargs):
             if topic != trial.INPUT:
@@ -89,9 +135,15 @@ def main():
     i = sys.argv.index('--trace')
     out = sys.argv[i + 1]
     del sys.argv[i:i + 2]
+    ids_out = None
+    if '--ids' in sys.argv:
+        j = sys.argv.index('--ids')
+        ids_out = sys.argv[j + 1]
+        del sys.argv[j:j + 2]
     from experiments.nav2_guard_sim import trial
     rows = []
-    install(trial, rows)
+    ids = [] if ids_out else None
+    install(trial, rows, ids)
     try:
         trial.main()
     finally:
@@ -101,6 +153,12 @@ def main():
             writer.writeheader()
             writer.writerows(rows)
         print(f'trace: {len(rows)} rows -> {out}', file=sys.stderr)
+        if ids_out:
+            with open(ids_out, 'x', newline='') as sink:
+                writer = csv.DictWriter(sink, fieldnames=ID_FIELDS)
+                writer.writeheader()
+                writer.writerows(ids)
+            print(f'ids: {len(ids)} rows -> {ids_out}', file=sys.stderr)
 
 
 if __name__ == '__main__':

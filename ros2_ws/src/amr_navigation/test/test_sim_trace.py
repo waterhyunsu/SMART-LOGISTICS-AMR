@@ -52,3 +52,77 @@ def test_wrapper_records_checked_and_terminal(monkeypatch, circuit):
 @pytest.mark.parametrize('gid', [None, 42, b'', b'no', bytes(16), bytes(24)])
 def test_unknown_publisher_stays_unknown(gid):
     assert sim_trace.publisher_hex(NS(publisher_gid=gid)) == ''
+
+
+def test_ids_log_parent_child_changes_and_terminal_graph(monkeypatch):
+    fake_msgs = types.ModuleType('action_msgs.msg')
+    fake_msgs.GoalStatusArray = object
+    fake_qos = types.ModuleType('rclpy.qos')
+    fake_qos.qos_profile_action_status_default = 'qos'
+    for name, module in (('action_msgs', types.ModuleType('action_msgs')),
+                         ('action_msgs.msg', fake_msgs), ('rclpy', types.ModuleType('rclpy')),
+                         ('rclpy.qos', fake_qos)):
+        monkeypatch.setitem(sys.modules, name, module)
+    subs = {}
+    stamped = 'geometry_msgs/msg/TwistStamped'
+
+    class Node:
+        def create_subscription(self, kind, topic, callback, qos):
+            subs[topic] = callback
+
+        def get_topic_names_and_types(self):
+            return [('/cmd_vel_nav', [stamped]), ('/odom', ['nav_msgs/msg/Odometry']),
+                    ('/guard_sim/wheels', ['geometry_msgs/msg/Twist'])]
+
+        def get_publishers_info_by_topic(self, name):
+            owners = {'/cmd_vel_nav': ['controller_server', 'behavior_server', 'docking_server'],
+                      '/guard_sim/wheels': ['guard_trial']}
+            return [NS(node_name=n) for n in owners[name]]
+
+    def status(uuid, code):
+        return NS(status_list=[NS(goal_info=NS(goal_id=NS(uuid=[uuid] * 16)), status=code)])
+
+    def verify(node, *args):
+        parent = subs[trial.ACTION + 'status']
+        child = subs[trial.PATH_STATUS]
+        parent(status(1, 2))
+        child(status(7, 2))
+        child(status(7, 2))  # repeat is not a change
+        child(status(7, 4))
+        parent(status(1, 4))
+        parent(status(1, 4))  # terminal once, one graph snapshot
+        return 'ok'
+
+    trial = NS(verify=verify, INPUT='/guard_sim/checked', ACTION='/navigate_to_pose/_action/',
+               PATH_STATUS='/follow_path/_action/status', OUTPUT='/guard_sim/wheels')
+    rows, ids = [], []
+    sim_trace.install(trial, rows, ids)
+    assert trial.verify(Node()) == 'ok'
+    changes = [(r['kind'], r['goal'][:2], r['status']) for r in ids if r['kind'] != 'graph']
+    assert changes == [('goal', '01', 2), ('child', '07', 2), ('child', '07', 4), ('goal', '01', 4)]
+    graph = {r['topic']: r['nodes'] for r in ids if r['kind'] == 'graph'}
+    assert graph == {'/cmd_vel_nav': 'behavior_server|controller_server|docking_server',
+                     '/guard_sim/wheels': 'guard_trial'}
+    assert [r['topic'] for r in rows] == ['terminal']
+
+
+def test_without_ids_no_child_subscription(monkeypatch):
+    fake_msgs = types.ModuleType('action_msgs.msg')
+    fake_msgs.GoalStatusArray = object
+    fake_qos = types.ModuleType('rclpy.qos')
+    fake_qos.qos_profile_action_status_default = 'qos'
+    for name, module in (('action_msgs', types.ModuleType('action_msgs')),
+                         ('action_msgs.msg', fake_msgs), ('rclpy', types.ModuleType('rclpy')),
+                         ('rclpy.qos', fake_qos)):
+        monkeypatch.setitem(sys.modules, name, module)
+    subs = {}
+
+    class Node:
+        def create_subscription(self, kind, topic, callback, qos):
+            subs[topic] = callback
+
+    trial = NS(verify=lambda node: 'ok', INPUT='/x', ACTION='/navigate_to_pose/_action/',
+               PATH_STATUS='/follow_path/_action/status')
+    sim_trace.install(trial, [])
+    trial.verify(Node())
+    assert '/follow_path/_action/status' not in subs
