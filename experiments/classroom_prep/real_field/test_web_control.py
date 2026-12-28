@@ -67,6 +67,20 @@ def finish(t, proposal):
     assert t.app.get(cid)['state'] == 'ARRIVED'
 
 
+@pytest.mark.parametrize('change', [
+    {'recovery_reason': 'unexpected'},
+    {'recovery_reason': 'restart', 'ready': True},
+    {'recovery_reason': 'result_timeout', 'blocked_reason': 'not_ready'},
+    {'extra': 'unexpected'},
+])
+def test_invalid_recovery_context_never_prepares_a_goal(tmp_path, trip, monkeypatch, change):
+    context = trip.app.context
+    monkeypatch.setattr(trip.app, 'context', lambda: dict(context(), **change))
+    with panel(trip.app, tmp_path/'web.db') as (fc, client):
+        assert prepare(client).status_code == 503
+        assert fc.pending() is None and not trip.nav.sent
+
+
 def test_two_ports_two_independent_legs(tmp_path, trip):
     journal = tmp_path/'web.db'
     with panel(trip.app, journal) as (fc, client):

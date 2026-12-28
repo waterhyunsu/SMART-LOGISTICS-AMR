@@ -157,7 +157,11 @@ class FieldConsole:
         active = ctx.get('active_command_id')
         _require(status == 200 and ctx.keys() == {
                      'mode', 'map_revision', 'active_command_id', 'waypoints', 'blocked_reason',
-                     'ready', 'can_cancel', 'current_pose'}
+                     'ready', 'can_cancel', 'current_pose', 'recovery_reason'}
+                 and ctx['recovery_reason'] in (
+                     None, 'restart', 'review_required', 'readiness_lost', 'result_timeout')
+                 and (ctx['recovery_reason'] is None or
+                      (ctx.get('ready') is False and ctx.get('blocked_reason') in ('review', 'owner_busy')))
                  and ctx.get('mode') == self.mode
                  and ctx.get('map_revision') == self.revision
                  and type(ctx.get('ready')) is bool and type(ctx.get('can_cancel')) is bool
