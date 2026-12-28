@@ -222,3 +222,17 @@ def test_post_labels_do_not_clear_or_bridge_ranges():
     assert scan.ranges == tuple(rays)
     assert stationary_labels(scan, ()) == before
     assert set(before['raw_near']) == {304, 57, 120, 123, 124, 122, 303, 160}
+
+
+def test_post_view_cannot_clear_a_blind_centre():
+    from .recurring import post_views_1228
+    rays = [2.]*360
+    rays[304] = .158
+    for side in (.74, 1.1, .25, .15, inf, nan):
+        rays[292] = side
+        view = post_views_1228(Scan(0., 0., 1., tuple(rays), .16))['front_right']
+        assert view.behind == 'unknown' and view.candidates == (304,)
+        assert view.other_near == ((292,) if side <= .30 else ())
+        assert view.nearby_surface_m == (side if .16 <= side <= 2. else 2.)
+    with pytest.raises(ValueError):
+        post_views_1228(frame(), flank_deg=nan)

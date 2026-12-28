@@ -6,7 +6,7 @@
 #endif
 #include "leg_worker.hpp"
 #include "local_link.hpp"
-#include "nav_frame.hpp"
+#include "sdk_leg.hpp"
 #include <iostream>
 #include <poll.h>
 #include <sys/socket.h>
@@ -65,10 +65,9 @@ struct TestSDK {
 
 #endif
 
-Input observe(TestSDK & sdk, int seq, bool active, const std::string & fault = "") {
-  const auto t = local_time();
-  sdk.read_data_set();
-  const ros_input::OpenCRFrame frame(sdk, t.mono, t.wall);
+Input synthetic(ros_input::NavFrame & receiver, const ros_input::BoardRead & board,
+                int seq, bool active, const std::string & fault = "") {
+  const moveit_guard::Time t{board.read_at, board.stamp};
   // Only the board registers come from the PTY. Other observations are
   // fabricated for this fixture without any ROS initialization.
   sensor_msgs::msg::JointState joints;
@@ -79,8 +78,8 @@ Input observe(TestSDK & sdk, int seq, bool active, const std::string & fault = "
   joints.header.stamp.nanosec = t.wall % 1000000000;
   joints.name = {"wheel_left_joint", "wheel_right_joint"};
   for (int i : {0, 1}) {
-    joints.velocity.push_back(.229*.0034557519189487725 * sdk.get_data_from_device<int32_t>(128+4*i, 4));
-    joints.position.push_back(sdk.get_data_from_device<int32_t>(136+4*i, 4) * 2*std::acos(-1.)/4096);
+    joints.velocity.push_back(.229*.0034557519189487725 * board.velocity[i]);
+    joints.position.push_back(board.ticks[i] * 2.*std::acos(-1.)/4096);
   }
   imu.header.frame_id = "imu_link";
   odom.header.frame_id = "odom";
@@ -106,14 +105,12 @@ Input observe(TestSDK & sdk, int seq, bool active, const std::string & fault = "
     imu.orientation.w = odom.pose.pose.orientation.w = std::cos(yaw/2);
   }
 
-  static ros_input::NavFrame receiver(sources);  // one process per leg
   auto origin = [](char id) {
     rmw_gid_t from{};
     std::fill_n(from.data, sizeof(from.data), id);
     return from;
   };
   auto & feedback = receiver.feedback();
-  feedback.capture(frame);
   feedback.joints(joints, origin('j'));
   feedback.raw(imu, origin('r'));
   feedback.odometry(odom, origin('o'));
@@ -159,7 +156,20 @@ Input observe(TestSDK & sdk, int seq, bool active, const std::string & fault = "
     receiver.velocity(cmd, proof, origin(fault == "foreign-command" ? 'x' : 'v'));
     if (seq == 6) metadata.manual = Approval{leg.goal_id, t.mono, leg.plan_id};
   }
+  return metadata;
+}
+
+Input observe(TestSDK & sdk, int seq, bool active, const std::string & fault = "") {
+  static ros_input::NavFrame receiver(sources);  // one process per leg
+  const auto t = local_time();
+  sdk.read_data_set();
+  const ros_input::OpenCRFrame frame(sdk, t.mono, t.wall);
+  receiver.feedback().capture(frame);
+  auto metadata = synthetic(receiver, frame.board(), seq, active, fault);
   auto input = receiver.observe(local_time().mono, metadata, !active);
+  const auto & ticks = frame.board().ticks;
+  const double travel = .033 * (double(ticks[0])+ticks[1]) * std::acos(-1.) / 4096;
+
   if (active) input.plan = PlanSample{leg.goal_id, leg.plan_id, leg.revision, t.mono,
                                       std::max(0., leg.planned_m - travel)};
   return input;
@@ -323,9 +333,12 @@ int main(int argc, char **argv) {
 #else
     TestSDK sdk;
 #endif
-    if (std::string(argv[1]) == "link") {
-      return serve_leg(1, "BENCH", sdk, sources, leg, [&](uint64_t seq, bool stopping) {
-        return observe(sdk, seq, !stopping);
+    const bool slow = std::string(argv[1]) == "slow-link";
+    if (std::string(argv[1]) == "link" || slow) {
+      return serve_sdk_leg(1, "BENCH", sdk, sources, leg,
+        [slow](auto & receiver, const auto & board, uint64_t seq, bool stopping) {
+          if (slow && seq == 11) std::this_thread::sleep_for(68ms);
+          return synthetic(receiver, board, seq, !stopping);
       }) ? 0 : 3;
     }
     if (std::string(argv[1]) == "out75" || std::string(argv[1]) == "back75") {

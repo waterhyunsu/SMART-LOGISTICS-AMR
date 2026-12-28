@@ -320,3 +320,35 @@ def post_labels_1228(scan: Scan) -> dict[int, str]:
                 labels[i] = name
                 break
     return labels
+
+
+@dataclass(frozen=True)
+class PostView:
+    candidates: tuple[int, ...]
+    other_near: tuple[int, ...]
+    nearby_surface_m: float | None
+    behind: str = 'unknown'
+
+
+def post_views_1228(scan: Scan, *, flank_deg=10.) -> dict[str, PostView]:
+    """Side evidence only. Never infer an unobstructed centre from either flank.
+
+    nearby_surface_m is the nearest valid non-candidate in the observation
+    sector, not an estimate of the distance behind the post.
+    """
+    if not 0 <= flank_deg <= 30:
+        raise ValueError('invalid flank angle')
+    labels = post_labels_1228(scan)
+    views = {}
+    for name in dict.fromkeys(row[0] for row in _POST_BANDS_1228):
+        bands = [row for row in _POST_BANDS_1228 if row[0] == name]
+        start = min(row[1] for row in bands) - .5 - flank_deg
+        end = max(row[2] for row in bands) + .5 + flank_deg
+        other = [i for i in range(len(scan.ranges))
+                 if start <= wrap(scan.angle(i)) <= end and i not in labels]
+        views[name] = PostView(
+            tuple(i for i, label in labels.items() if label == name),
+            tuple(i for i in other if 0 < scan.ranges[i] <= NEAR_M),
+            min((scan.ranges[i] for i in other
+                 if scan.valid(scan.ranges[i]) and scan.ranges[i] < inf), default=None))
+    return views

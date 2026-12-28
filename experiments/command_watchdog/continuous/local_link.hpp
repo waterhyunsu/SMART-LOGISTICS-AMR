@@ -104,9 +104,14 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
       if (seq != ++sequence || !seq || (revoked ? op != "stop" :
           (op != "tick" || !(in >> stamp >> remaining) || stamp <= 0 ||
            !(remaining >= 0 && remaining <= 5))) || !in.eof()) return fail();
+      // Charge the board read and ROS join against the same 65 ms deadline.
+      // A disconnect or queued revoke during observation must veto submission.
+      const auto started = local_time().mono;
       auto frame = observe(seq, revoked);
       const auto now = local_time().mono;
-      if (!frame.sample || frame.sample->read_at <= last_read ||
+      pollfd pending{fd, POLLIN, 0};
+      if (poll(&pending, 1, 0) != 0 || now-started >= 65000000 ||
+          !frame.sample || frame.sample->read_at <= last_read ||
           (revoked && (frame.active || frame.manual || frame.command || frame.plan)) ||
           (!revoked && (!frame.active || stamp > now || now-stamp >= 180000000)))
         return fail();
@@ -116,13 +121,13 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
       else if (!worker->submit(seq, std::move(frame))) return fail();
       std::optional<Receipt> receipt;
       while (!(receipt = worker->receipt())) {
-        if (local_time().mono-now >= 65000000) return fail();
+        if (local_time().mono-started >= 65000000) return fail();
         std::this_thread::sleep_for(std::chrono::microseconds(250));
       }
       const auto & stop = receipt->stop;
       if (receipt->sequence != seq || stop.goal != leg.goal_id ||
           stop.navigator != sources.navigator || stop.state == StopState::fault ||
-          stop.last_read_at <= last_read || stop.checked_at-now >= 65000000) return fail();
+          stop.last_read_at <= last_read || local_time().mono-started >= 65000000) return fail();
       confirmed = stop.state == StopState::confirmed;
       last_read = stop.last_read_at;
       std::ostringstream out;
