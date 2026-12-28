@@ -1,6 +1,6 @@
 """Run a fixed synthetic goal with an optional separate HOME leg. The only output endpoint is a local Gazebo bridge."""
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import gc
 import json
 from math import atan2, cos, hypot, isfinite, remainder, sin, tau
@@ -166,7 +166,6 @@ def arrival_error(position, heading, target, yaw, round_trip):
 def verify(node, process, interrupt, round_trip=False, circuit=None):
     if interrupt and round_trip:
         raise ValueError('interrupted sessions cannot have a return leg')
-    import rclpy
     from action_msgs.msg import GoalStatus, GoalStatusArray
     from geometry_msgs.msg import Twist, TwistStamped
     from lifecycle_msgs.msg import State
@@ -198,8 +197,8 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
     def now():
         return node.get_clock().now().nanoseconds * 1e-9
 
-    def spin(timeout):
-        rclpy.spin_once(node, timeout_sec=timeout)
+    # Keep the trial's single executor attached across callbacks.
+    spin = node.executor.spin_once
 
     def zero():
         output.publish(Twist())
@@ -587,6 +586,7 @@ def check_launch(log, returncode, round_trip):
 
 def main():
     import rclpy
+    from rclpy.executors import SingleThreadedExecutor
     from rclpy.parameter import Parameter
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -608,12 +608,22 @@ def main():
         args.round_trip = True
     os.environ['GZ_PARTITION'] = 'guard_sim_' + uuid4().hex
     require_isolation()
-    rclpy.init(args=[])
-    node = rclpy.create_node('guard_trial', parameter_overrides=[Parameter('use_sim_time', value=True)])
-    try:
+    with ExitStack() as cleanup:
+        rclpy.init(args=[])
+        cleanup.callback(rclpy.try_shutdown)
+        node = rclpy.create_node('guard_trial', parameter_overrides=[
+            Parameter('use_sim_time', value=True)])
+        cleanup.callback(node.destroy_node)
+        # rclpy.spin_once(node) would add/remove the node and wake its wait set
+        # on every call. Keep one private executor from discovery through drain.
+        executor = SingleThreadedExecutor(context=node.context)
+        cleanup.callback(executor.shutdown)
+        if not executor.add_node(node):
+            raise RuntimeError('simulation executor rejected the trial node')
+        cleanup.callback(executor.remove_node, node)
         until = monotonic() + 3.
         while monotonic() < until:
-            rclpy.spin_once(node, timeout_sec=.05)
+            executor.spin_once(timeout_sec=.05)
             if node.get_node_names() != ['guard_trial']:
                 raise RuntimeError('simulation domain is already occupied')
         with args.log.open('x') as log, TemporaryDirectory(prefix='guard-world-') as tmp:
@@ -644,9 +654,6 @@ def main():
                 finish_launch(p, gazebo)
         check_launch(args.log.read_text(errors='replace'), p.returncode, args.round_trip)
         print(json.dumps(evidence, allow_nan=False))
-    finally:
-        node.destroy_node()
-        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':
