@@ -34,6 +34,8 @@ VIRTUAL_ENV="$T/venv" bash experiments/classroom_prep/dispatch/run_mock.sh --wit
 
 ## 다섯 지점과 관제 화면
 
+서버를 띄우는 터미널에서 위에서 만든 환경을 `source "$T/venv/bin/activate"`로 활성화한다. `run_unified_mock.sh`는 활성 환경의 Python 경로만 격리 환경으로 전달한다. 가상환경이 없으면 시스템 Python을 사용하므로 해당 환경에도 aiohttp가 필요하다. ROS 탐색 설정이나 외부 지도·서버 주소는 상속하지 않는다.
+
 E의 [PR #61](https://github.com/waterhyunsu/SMART-LOGISTICS-AMR/pull/61) 화면이 포함된 경우 아래 명령으로 **터미널 1**을 대신하고, 터미널 2는 그대로 사용한다. PC는 `/`, 휴대폰은 `/handoff`에서 무적재 이동을 연다.
 
 ```bash
