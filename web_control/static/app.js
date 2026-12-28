@@ -79,6 +79,7 @@ function render() {
   if (!a.recovery_required && current) S.recSince = null;
   renderRecovery(a);
   const j = judgeHandoff(view, { wsConnected: S.ws, submitting: S.submitting || S.awaitingState });
+  renderUnloadingAlert(j, false);
   renderAttention(s, a, j);
   renderNow(a, j, stale);
   renderSlots(a);
