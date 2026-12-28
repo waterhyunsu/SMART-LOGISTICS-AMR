@@ -25,6 +25,12 @@ def odom(ms, *, x=0., yaw=0.):
     return msg
 
 
+@pytest.mark.parametrize('gap_ns', [None, True, 0, -1, 180e6, 250_000_001])
+def test_freshness_limit_can_only_be_tightened(gap_ns):
+    with pytest.raises(ValueError):
+        StopWindow(max_gap_ns=gap_ns)
+
+
 @pytest.fixture
 def window():
     evidence = StopWindow()

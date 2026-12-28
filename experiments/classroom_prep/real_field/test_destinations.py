@@ -10,6 +10,13 @@ from .navigation import FieldNavigation
 from .test_navigation import FakeDriver, Transport, TARGETS
 
 
+EXTRA = {
+    'S2': dict(x=.05, y=.65, yaw=-.75),
+    'G1': dict(x=.3, y=.4, yaw=-1.),
+    'G2': dict(x=.6, y=.5, yaw=2.),
+}
+
+
 def packet(folder, yaw=0.25, extra=None):
     folder.mkdir()
     mapping = folder / 'map.yaml'
@@ -29,7 +36,7 @@ def packet(folder, yaw=0.25, extra=None):
 
 
 def test_field_loads_only_reconciled_targets(tmp_path):
-    files, revision = packet(tmp_path/'data', extra={'G1': dict(x=.3, y=.4, yaw=-1.)})
+    files, revision = packet(tmp_path/'data')
     assert files.load(revision) == {'HOME': (0., 0., 0.), 'S1': (.85, 0., .25)}
     nav = FieldNavigation(tmp_path/'field.db', revision, files, Transport(), FakeDriver())
     try:
@@ -37,6 +44,52 @@ def test_field_loads_only_reconciled_targets(tmp_path):
         assert not nav.context()['ready']
     finally:
         nav.close()
+
+
+def test_five_positions_bound_to_one_report_and_revision(tmp_path):
+    files, revision = packet(tmp_path/'data', extra=EXTRA)
+    loaded = files.load(revision)
+    assert tuple(loaded) == ('HOME', 'S1', 'S2', 'G1', 'G2')
+    assert loaded == {'HOME': (0., 0., 0.), 'S1': (.85, 0., .25), 'S2': (.05, .65, -.75),
+                      'G1': (.3, .4, -1.), 'G2': (.6, .5, 2.)}
+    scenario = yaml.safe_load((files.pair / 'scenario.yaml').read_text())
+    assert set(scenario['points']) == {'HOME', 'S1'}
+    changed, new_revision = packet(tmp_path/'changed', extra={
+        **EXTRA, 'G2': dict(EXTRA['G2'], yaw=1.)})
+    assert new_revision != revision
+    with pytest.raises(ValueError):
+        changed.load(revision)
+    changed.d_report.write_bytes(files.d_report.read_bytes())
+    with pytest.raises(ValueError):
+        changed.load(new_revision)
+
+
+@pytest.mark.parametrize('extra', [
+    {'G1': EXTRA['G1']},
+    {**EXTRA, 'X': dict(x=.7, y=.2, yaw=.5)},
+    {**EXTRA, 'G2': dict(EXTRA['G2'], yaw=4.)},
+])
+def test_invalid_catalog_even_if_reports_match(tmp_path, extra):
+    files, revision = packet(tmp_path/'data', extra=extra)
+    with pytest.raises(ValueError):
+        files.load(revision)
+
+
+def test_duplicate_keys_and_missing_cell_evidence(tmp_path):
+    files, revision = packet(tmp_path/'data', extra=EXTRA)
+    report = files.d_report.read_text()
+    data = json.loads(report)
+    del data['pixel_from_top_left']['G2']
+    files.d_report.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        files.load(revision)
+    files.d_report.write_text(report.replace('"G2":', '"G2": [], "G2":'))
+    with pytest.raises(ValueError, match='중복'):
+        files.load(revision)
+    files.d_report.write_text(report)
+    files.waypoints.write_text(files.waypoints.read_text() + '  G2: {x: 0.6, y: 0.5, yaw: 2.0}\n')
+    with pytest.raises(ValueError, match='중복'):
+        files.load(revision)
 
 
 def test_no_real_from_temporary_dictionary(tmp_path):

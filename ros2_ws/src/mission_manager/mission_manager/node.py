@@ -3,6 +3,7 @@
 import argparse
 from dataclasses import dataclass
 from enum import Enum, auto
+from itertools import pairwise
 from math import isfinite
 import sqlite3
 import sys
@@ -63,6 +64,7 @@ class MissionManager(Node):
         monitor = self.declare_parameter(
             'monitor_bag_slots', False, ParameterDescriptor(read_only=True)).value
         self.readiness = readiness
+        self._cost_snapshot = None
         if monitor and self.max_payload_bags not in (1, 2):
             raise ValueError('two-slot monitoring requires max_payload_bags=1 or 2')
         self.state = PersistentMission(database, mission_id, monitor_bag_slots=monitor)
@@ -72,7 +74,8 @@ class MissionManager(Node):
         self._beams = (None, None)
         self._sample_time = None
         self._sample_step = None
-        self._arrival_time = None
+        self._handoff_cutoff = None
+        self._resumed_wait = False
         self._pending_slot_alarm = False
         topic = self.declare_parameter(
             "bag_slot_topic", "", ParameterDescriptor(read_only=True)).value
@@ -171,6 +174,10 @@ class MissionManager(Node):
         if not self._fits_capacity([*current, *result.ordered_step_ids]):
             self._reject('rejected', 'candidate exceeds the payload capacity')
             return
+        if not self._reachable(result.ordered_step_ids, result.cost_revision,
+                               start=self.request.start_waypoint_id):
+            self._reject('rejected', 'no directed path for the route including HOME')
+            return
         self._stop_call()
         self.candidate = result
         if self.state.current:
@@ -182,10 +189,46 @@ class MissionManager(Node):
         return (self.max_payload_bags == 0
                 or self.state.fits_payload_capacity(order, self.max_payload_bags))
 
+    def bind_cost_snapshot(self, revision, costs):
+        """C's validated snapshot includes only reachable directed pairs."""
+        self._cost_snapshot = revision, frozenset(costs)
+
+    def last_waypoint(self):
+        if not self.state.completed:
+            return 'HOME'
+        # The web handoff ledger is append-only, including after JSON restoration.
+        for step, outcome in reversed(self.state.handoff_results.values()):
+            if outcome == 'accepted':
+                return self.state.steps[step].waypoint_id
+        return None
+
+    def _reachable(self, order, revision, *, start=None):
+        if self._cost_snapshot is None:
+            return True
+        expected, edges = self._cost_snapshot
+        if revision != expected:
+            return False
+        if start is None:
+            start = self.last_waypoint()
+        steps = self.state.steps
+        # C orders task steps only. The standalone return is a separate goal.
+        route = [start, *(steps[key].waypoint_id for key in order), 'HOME']
+        return all(a == b or (a, b) in edges for a, b in pairwise(route))
+
+    def active_route_reachable(self):
+        if self._cost_snapshot is None or not self.state.steps:
+            return True
+        current = [self.state.current] if self.state.current else []
+        return self._reachable([*current, *self.state.order], self.state.cost_revision)
+
     def _apply_candidate(self):
         if not self._fits_capacity(self.candidate.ordered_step_ids):
             self.candidate = None
             self._reject('rejected', 'candidate exceeds the payload capacity')
+            return
+        if not self._reachable(self.candidate.ordered_step_ids, self.candidate.cost_revision):
+            self.candidate = None
+            self._reject('rejected', 'no directed path from the confirmed handoff through HOME')
             return
         # The handoff may already be durable. A failed plan write must not
         # leave a deferred candidate blocking a fresh request from that stop.
@@ -244,28 +287,40 @@ class MissionManager(Node):
         if any(v is not None and type(v) is not bool for v in (first, second)):
             raise ValueError('expected bool or None per slot')
         now = monotonic()
-        if (type(age) not in (int, float) or not 0 <= age < 1.0 or not isfinite(now)
-                or (self.state.waiting and self._arrival_time is not None
-                    and now - age < self._arrival_time)):
+        if type(age) not in (int, float) or not 0 <= age < 1.0 or not isfinite(now):
             self._sample_time = None
+            return
+        expected = tuple(job is not None for job in self.state.slot_jobs)
+        if (self.state.waiting and self._handoff_cutoff is not None
+                and now - age < self._handoff_cutoff):
+            # A late reading cannot verify pickup or restore the expected load.
+            # A carried bag already missing before arrival is still a travel loss.
+            self._sample_time = None
+            # A restored handoff was already at the destination before the
+            # restart. Recovery time is not evidence of its travel interval.
+            if not self._resumed_wait and any(
+                    want and seen is False for want, seen in zip(expected, (first, second))):
+                self._latch_slot_alarm()
             return
         self._beams = (first, second)
         self._sample_time = now - age
         self._sample_step = (self.state.current if self.state.waiting
                              and not self.state.recovery_required else None)
-        expected = tuple(job is not None for job in self.state.slot_jobs)
         if self._beams == expected:
             self.state.set_slot_alarm(False)
             self._pending_slot_alarm = False
         elif self._pending_slot_alarm or (not self.state.waiting and any(
                 seen is not None and seen != want for seen, want in zip(self._beams, expected))):
-            # A failed write must not make a change during travel look like a valid
-            # handoff when the next sensor callback runs after arrival.
-            if not self.state.slot_alarm and not self._pending_slot_alarm:
-                self.get_logger().warning('Unexpected bag occupancy, further dispatch blocked')
-            self._pending_slot_alarm = True
-            self.state.set_slot_alarm(True)
-            self._pending_slot_alarm = False
+            self._latch_slot_alarm()
+
+    def _latch_slot_alarm(self):
+        # A failed write must not make a travel loss look like a valid handoff
+        # when the next sensor callback runs after arrival.
+        if not self.state.slot_alarm and not self._pending_slot_alarm:
+            self.get_logger().warning('Unexpected bag occupancy, further dispatch blocked')
+        self._pending_slot_alarm = True
+        self.state.set_slot_alarm(True)
+        self._pending_slot_alarm = False
 
     def slot_status(self):
         jobs = self.state.slot_jobs
@@ -309,6 +364,10 @@ class MissionManager(Node):
             return None
         if self.candidate is not None:
             self._apply_candidate()
+        # Restored plans may predate the directional return check.
+        if not self.active_route_reachable():
+            self.plan_status = 'rejected'
+            return None
         order = self.state.order
         if order:
             if not self._fits_capacity(order):
@@ -363,9 +422,11 @@ class MissionManager(Node):
         if not isinstance(observation, NavigationObservation):
             raise ValueError('expected a NavigationObservation')
         if observation in (NavigationObservation.ARRIVED, NavigationObservation.NOT_ARRIVED):
+            was_waiting = self.state.waiting
             self.state.reconcile(check.step_id, arrived=observation is NavigationObservation.ARRIVED)
             if self.state.waiting:
-                self._arrival_time = monotonic()
+                self._handoff_cutoff = monotonic()
+                self._resumed_wait = was_waiting
         self._recovery_check = None
         if observation is NavigationObservation.NO_ACTIVE_GOAL:
             self._retry_check = check
@@ -377,7 +438,8 @@ class MissionManager(Node):
     def approve_goal_retry(self, check):
         """Authorize a single retry after D rules out the previous execution."""
         if (not self.motion_ready() or not self.state.recovery_required or self.state.waiting
-                or self._retry_check is None or check != self._retry_check):
+                or self._retry_check is None or check != self._retry_check
+                or not self.active_route_reachable()):
             return None
         self.state._commit_recovery_retry(check.attempt_id)
         self._retry_check = None
@@ -387,7 +449,8 @@ class MissionManager(Node):
     def arrive(self, step_id):
         arrived = self.state.arrive(step_id)
         if arrived:
-            self._arrival_time = monotonic()
+            self._handoff_cutoff = monotonic()
+            self._resumed_wait = False
         return arrived
 
     def handoff(self, event_id, mission_id, step_id):

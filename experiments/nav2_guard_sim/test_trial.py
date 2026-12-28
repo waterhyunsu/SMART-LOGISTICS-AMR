@@ -1,4 +1,4 @@
-from math import nan
+from math import nan, pi
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -143,3 +143,50 @@ def test_cannot_substitute_previous_cancel_for_current_goal_or_lose_active_id():
     assert paths.finished(5, ids)
     paths.states[b'new'] = 1
     assert not paths.finished(5, ids)
+
+
+def path_state(goal, status):
+    entry = SimpleNamespace(goal_info=SimpleNamespace(goal_id=SimpleNamespace(uuid=goal)),
+                            status=status)
+    return SimpleNamespace(status_list=[entry])
+
+
+def test_return_requires_its_own_follow_path_success():
+    paths = Paths()
+    paths.record(path_state(b'out', 4))
+    paths.begin_leg()
+    paths.record(path_state(b'out', 4))  # DDS history can repeat this on HOME.
+    paths.record(path_state(b'new', 6))
+    assert not paths.finished(4, set())
+    paths.record(path_state(b'last', 2))
+    with pytest.raises(RuntimeError):
+        paths.begin_leg()
+    paths.record(path_state(b'last', 4))
+    assert paths.finished(4, set())
+    assert paths.current_states() == [4, 6]
+
+
+def test_previous_terminal_cannot_restart_during_return():
+    paths = Paths()
+    paths.record(path_state(b'out', 4))
+    paths.begin_leg()
+    with pytest.raises(RuntimeError):
+        paths.record(path_state(b'out', 2))
+
+
+def test_interrupted_leg_cannot_start_a_return():
+    from .trial import verify
+    with pytest.raises(ValueError, match='return leg'):
+        verify(None, None, interrupt=True, round_trip=True)
+
+
+def test_round_trip_uses_world_pose_and_wrapped_heading_at_both_stops():
+    from .trial import arrival_error
+
+    assert arrival_error((.08, 0.), .10, (0., 0.), 0., True) == (.08, .10)
+    _, yaw = arrival_error((0., 0.), -pi + .02, (0., 0.), pi - .02, True)
+    assert yaw == pytest.approx(.04)
+    for x, theta in [(.08001, 0.), (0., .10001), (nan, 0.), (0., nan)]:
+        with pytest.raises(RuntimeError):
+            arrival_error((x, 0.), theta, (0., 0.), 0., True)
+    assert arrival_error((.2, 0.), 0., (0., 0.), 0., False) == (.2, 0.)

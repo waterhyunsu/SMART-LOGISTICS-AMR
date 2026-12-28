@@ -1,8 +1,10 @@
-"""A's post-cancel odometry evidence. Never authorizes a physical stop on its own."""
+"""A's post-terminal odometry evidence. Never authorizes a physical stop on its own."""
 
 import math
+from typing import TYPE_CHECKING
 
-from nav_msgs.msg import Odometry
+if TYPE_CHECKING:
+    from nav_msgs.msg import Odometry
 
 
 # MOCK engineering defaults based on airport_sim's stationary_window.
@@ -41,9 +43,13 @@ def _quiet_pose(msg):
 
 
 class StopWindow:
-    """Collect one uninterrupted run after terminal cancellation and D acknowledgement."""
+    """Collect one uninterrupted run after the terminal report and D acknowledgement."""
 
-    def __init__(self):
+    def __init__(self, *, max_gap_ns: int = MAX_GAP_NS):
+        if type(max_gap_ns) is not int or not 0 < max_gap_ns <= MAX_GAP_NS:
+            raise ValueError('can only tighten the default freshness limit')
+        self._max_gap_ns = max_gap_ns
+        self._max_gap_s = max_gap_ns / NS_PER_S
         self._gid = None
 
     def begin(self, gid: str, now_ns: int, steady: float) -> None:
@@ -69,7 +75,7 @@ class StopWindow:
         self._now_ns, self._steady = now_ns, steady
         return True
 
-    def add(self, msg: Odometry, now_ns: int, steady: float) -> None:
+    def add(self, msg: 'Odometry', now_ns: int, steady: float) -> None:
         """Accept only fresh samples with strictly increasing source and receipt times."""
         if not self._observe_clocks(now_ns, steady):
             return
@@ -77,14 +83,14 @@ class StopWindow:
         stamp = msg.header.stamp
         stamp_ns = stamp.sec * NS_PER_S + stamp.nanosec
         if (pose is None or not 0 <= stamp.nanosec < NS_PER_S
-                or not 0 <= now_ns - stamp_ns <= MAX_GAP_NS
+                or not 0 <= now_ns - stamp_ns <= self._max_gap_ns
                 or stamp_ns <= self._stamp_ns or steady <= self._received):
             self._reset()
             return
 
         position, orientation = pose
-        if (not self._count or stamp_ns - self._stamp_ns > MAX_GAP_NS
-                or steady - self._received > MAX_GAP_S):
+        if (not self._count or stamp_ns - self._stamp_ns > self._max_gap_ns
+                or steady - self._received > self._max_gap_s):
             self._count = 0
             self._start_ns, self._start_steady = stamp_ns, steady
             self._travel = self._rotation = 0.
@@ -107,7 +113,8 @@ class StopWindow:
         """Recheck freshness on both clocks at the point of use."""
         if not self._observe_clocks(now_ns, steady) or gid != self._gid:
             return False
-        if now_ns - self._stamp_ns > MAX_GAP_NS or steady - self._received > MAX_GAP_S:
+        if (now_ns - self._stamp_ns > self._max_gap_ns
+                or steady - self._received > self._max_gap_s):
             self._reset()
             return False
         return (

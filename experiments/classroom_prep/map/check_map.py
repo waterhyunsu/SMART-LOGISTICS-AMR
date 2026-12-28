@@ -6,6 +6,7 @@ import math
 import re
 import struct
 import sys
+from contextlib import contextmanager
 from fractions import Fraction
 from io import BytesIO
 from itertools import islice
@@ -35,7 +36,7 @@ def grid_index(position, origin, resolution):
     return (value - offset) // step
 
 
-def check_cells(meta, img, stops, target):
+def map_geometry(meta):
     origin = meta["origin"]
     if not isinstance(origin, list) or len(origin) != 3:
         raise ValueError("지도 원점은 [x, y, yaw] 배열이어야 합니다")
@@ -47,21 +48,30 @@ def check_cells(meta, img, stops, target):
     negate = meta["negate"]
     if not (0 <= free < occupied <= 1) or type(negate) not in (int, bool) or negate not in (0, 1):
         raise ValueError("지도 임계값과 negate를 확인하세요")
-    if not isinstance(stops, dict) or target == "HOME" or not {"HOME", target} <= stops.keys():
-        raise ValueError(f"HOME과 별도 시험 지점 {target}이 필요합니다")
-
     # MapMetaData sends resolution as float32. A boundary point can change cells.
     ros_res, = struct.unpack("!f", struct.pack("!f", float(res)))
     if not math.isfinite(ros_res) or ros_res <= 0:
         raise ValueError("ROS float32 해상도를 확인하세요")
+    return x0, y0, res, ros_res
+
+
+def cell_state(meta, pixel):
+    prob = (pixel if meta["negate"] else 255 - pixel) / 255
+    if prob < meta["free_thresh"]:
+        return "자유"
+    return "점유" if prob > meta["occupied_thresh"] else "미확인"
+
+
+def check_cells(meta, img, stops, target):
+    x0, y0, res, ros_res = map_geometry(meta)
+    if not isinstance(stops, dict) or target == "HOME" or not {"HOME", target} <= stops.keys():
+        raise ValueError(f"HOME과 별도 시험 지점 {target}이 필요합니다")
 
     def validate(name, u, v, owners, basis):
         if not (0 <= u < img.width and 0 <= v < img.height):
             raise ValueError(f"{basis}{name}이 지도 범위를 벗어납니다")
-        pixel = img.getpixel((u, v))
-        prob = (pixel if negate else 255 - pixel) / 255
-        if prob >= free:
-            detail = "점유" if prob > occupied else "미확인"
+        detail = cell_state(meta, img.getpixel((u, v)))
+        if detail != "자유":
             raise ValueError(f"{basis}{name}의 중심 셀이 {detail} 상태입니다")
         if (u, v) in owners:
             raise ValueError(f"{basis}{name}과 {owners[u, v]}이 같은 셀입니다")
@@ -111,14 +121,12 @@ def validate_raster(pgm, size):
             raise ValueError("PGM 픽셀 수를 확인하세요")
 
 
-def inspect_files(meta_path, stops_path, target="S1"):
-    """Return the report and the exact inputs checked, for B's offline scenario."""
-    raw_map, raw_stops = meta_path.read_bytes(), stops_path.read_bytes()
-    meta, src = (yaml.load(b, Loader=UniqueKeys) for b in (raw_map, raw_stops))
-    if not isinstance(meta, dict) or not isinstance(src, dict):
+@contextmanager
+def open_map(meta_path):
+    raw_map = meta_path.read_bytes()
+    meta = yaml.load(raw_map, Loader=UniqueKeys)
+    if not isinstance(meta, dict):
         raise ValueError("YAML 최상위는 키-값 구조여야 합니다")
-    if src.get("frame_id") != "map":
-        raise ValueError("frame_id 값은 map이어야 합니다")
     name = meta.get("image")
     if not isinstance(name, str) or Path(name).name != name or not name.lower().endswith(".pgm"):
         raise ValueError("image에는 같은 폴더의 PGM 파일명만 적으세요")
@@ -132,6 +140,18 @@ def inspect_files(meta_path, stops_path, target="S1"):
         if img.mode != "L":
             raise ValueError("8비트 회색조 지도를 사용해 주세요")
         validate_raster(pgm, img.size)
+        yield meta, img, raw_map, pgm
+
+
+def inspect_files(meta_path, stops_path, target="S1"):
+    """Return the report and the exact inputs checked, for B's offline scenario."""
+    raw_stops = stops_path.read_bytes()
+    src = yaml.load(raw_stops, Loader=UniqueKeys)
+    if not isinstance(src, dict):
+        raise ValueError("YAML 최상위는 키-값 구조여야 합니다")
+    if src.get("frame_id") != "map":
+        raise ValueError("frame_id 값은 map이어야 합니다")
+    with open_map(meta_path) as (meta, img, raw_map, pgm):
         pixels = check_cells(meta, img, src["waypoints"], target)
     hashes = {
         key: hashlib.sha256(raw).hexdigest()
@@ -144,7 +164,7 @@ def inspect_files(meta_path, stops_path, target="S1"):
         "pixel_from_top_left": pixels,
         "note": "중심 셀만 검사했습니다. 경로·차체 여유·위치 추정·현장 정지 여부는 미확인입니다.",
     }
-    return report, src["waypoints"], raw_map, name, pgm
+    return report, src["waypoints"], raw_map, meta["image"], pgm
 
 
 def check(meta_path, stops_path, target="S1"):

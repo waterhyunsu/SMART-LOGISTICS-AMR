@@ -4,6 +4,44 @@ D는 지도와 지점 파일을 점검하고 B는 같은 파일로 양방향 계
 
 저장소 루트에서 Python 3.12, PyYAML, Pillow를 사용한다. 테스트에는 pytest가 필요하다.
 
+## A · 지도에서 정차 위치와 방향 고르기
+
+[목적지 초안 도구](draft_points.py)는 브라우저에서 바로 열 수 있는 HTML 한 개를 만든다. ROS와 서버가 필요 없다. 먼저 공개 SIM 지도로 연습할 수 있다.
+
+```bash
+dir=$(mktemp -d)
+python3 -m experiments.classroom_prep.map.draft_points --sim-example "$dir/example.html"
+echo "$dir/example.html"
+```
+
+1. 출력 경로의 HTML을 브라우저로 연다. 지점 목록에서 HOME을 선택한 뒤 로봇이 **멈출 중심**을 누른 채 **바라볼 방향**으로 끌어 놓는다. 화살표는 전면 방향을 나타낸다.
+2. S1부터 나머지 지점도 지정한다. 목록에서 지점을 다시 고르면 수정할 수 있다. 미확인·점유·중복 셀은 선택할 수 없다. 지도 좌표는 셀 중심으로 맞추므로 같은 셀 안의 기존 SIM 좌표와 작은 차이가 날 수 있다.
+3. **초안 JSON 저장**으로 `moveit-draft.json`을 내려받는다. 일부만 표시해도 저장할 수 있다. 새로고침하면 저장하지 않은 변경은 사라진다.
+4. **불러오기**에서 같은 지도에 저장한 JSON을 선택한다. 원본 두 파일의 해시, 빈 셀, 중복과 방향을 다시 확인한다. 다른 지도 또는 잘못된 초안이면 현재 선택을 유지한다.
+
+HOME–S1 직선거리가 [단일 구간 시험 범위](../real_field/README.md#목표-전달-모드)를 벗어나면 별도 안내가 뜬다. 일반 지점의 초안 저장에는 제한을 두지 않는다. 실제 통행 여유와 경로 길이는 따로 확인한다.
+
+강의실에서는 원본 `map.yaml`과 같은 폴더의 PGM을 사용한다. 아래 예시에서 `map_yaml`과 `draft`는 각각 원본 지도와 브라우저에서 저장한 초안 파일의 경로다. 지도·생성한 HTML·다운로드한 JSON은 모두 비공개로 보관한다. HTML 생성기는 다른 Git 작업 폴더를 포함해 저장소 안으로의 출력을 거절한다. 브라우저에서 내려받는 JSON의 저장 경로와 권한은 도구가 제어할 수 없다. 다운로드 전에 저장소 밖의 본인 전용 폴더를 선택하고 공용 다운로드 폴더에 사본을 남기지 않는다.
+
+```bash
+python3 -m experiments.classroom_prep.map.draft_points --map "$map_yaml" "$dir/preview.html"
+# 이어서 검토할 때만 실행한다. 지도 두 파일의 SHA-256과 후보 셀을 다시 검사한다.
+python3 -m experiments.classroom_prep.map.draft_points --map "$map_yaml" --draft "$draft" "$dir/review.html"
+```
+
+**이 파일은 실측 지점으로 사용할 수 없다.** 초안은 `motion_authorized=false`와 `candidates`에 후보 중심(m)과 방향(rad)을 담는다. D가 AMCL과 현장 차체 여유를 확인하고 별도로 작성한 `waypoints.yaml`과 검사 결과 `d.json`이 있어야 아래 인수 절차를 진행한다.
+
+지도·플래너 회귀 검사는 `python3 -m pytest -q experiments/classroom_prep/map experiments/path_planner/tests`로 실행한다. Playwright와 Chromium을 갖춘 환경에서는 가로 화면(780×360)에서 다섯 지점 선택, 저장, 재검증도 검사한다.
+
+## A · 시연 후보의 방향별 경로와 관제 표시
+
+`python3 -m experiments.classroom_prep.map.draft_routes "$map_yaml" "$draft" "$dir/routes"`로 저장소 밖의 새 폴더를 만든다. 두 원본의 해시와 다섯 지점을 확인한 뒤 지도 사본과 다음 두 파일을 개인 권한으로 저장한다.
+
+- `scenario.yaml`은 B의 [계획 전용 검사](../../path_planner/README.md)에 넣을 10쌍이다. 양방향 20구간을 각각 계획한다. 시작 방향과 도착 방향은 도 단위로 변환한다. `expect: success`는 검사할 가설이다. 결과는 반드시 저장소 밖의 전용 폴더에 기록한다. 공개 기본 설정은 미확인 셀을 허용하므로 통행 가능 여부는 별도 대조한다.
+- `stops.json`은 E의 `NAV_STOPS_FILE` 표시 형식이다. `revision`은 초안 전용으로 `draft-`로 시작한다. 실측 버전으로 표시하거나 실차 서버에 등록하지 않는다. 원본이나 지점을 수정하면 새 폴더에서 다시 내보낸다.
+
+실측 인수용 `d.json`, `waypoints.yaml`은 생성하지 않는다. 넓은 시연 배치는 계획 전용 검사에서 평가하고, 짧은 왕복만 [격리 BENCH](../real_field/README.md)로 확인한다.
+
 ## D · SIM 지도 파일 확인
 
 [② 고정 보드 우회 지도](../../classroom_sim/2026-12-14/planning/maps/board_detour.yaml)와 [모의 지점](../../classroom_sim/2026-12-14/planning/waypoints.yaml)을 사용한다. 아래 좌표는 SIM 전용이다.
@@ -95,3 +133,17 @@ A가 B의 [계획 전용 실행기](../../path_planner/launch/planner_bench.laun
 [요청별 결과](2026-12-17/trials.csv) · [실행 설정](2026-12-17/meta.json) · [반환된 XY 좌표](2026-12-17/paths.json)
 
 두 경로 모두 확인해야 한다. 정적 지도와 팽창 레이어, 고정 TF와 `base_footprint`를 썼다. D의 전체 주행 구성에는 `base_link`와 장애물 레이어도 있다. 실제 차체의 통과 여유, 주행 거리, 정차 오차는 미확인이다. 다른 팽창 반경을 적용한 과거 결과와 구분한다.
+
+## D의 AMCL 기록 검토 [초안-팀합의필요]
+
+선택 검사다. D가 정지와 위치 추정 상태를 확인한 뒤 별도 비공개 CSV에서 같은 회차의 5개 서로 다른 메시지를 지점마다 시각 순으로 기록한다. HOME·S1 두 곳 또는 다섯 곳만 넣는다. 빈 기록지에서 측정하지 않은 행은 빼고, stamp_ns에는 원본 헤더 시각을 정수 ns로 넣는다. 스프레드시트에서 긴 정수를 반올림하지 않도록 텍스트로 보존한다.
+
+```text
+id,frame_id,stamp_ns,x_m,y_m,yaw_rad,var_x,var_y
+```
+
+```bash
+python3 -m experiments.classroom_prep.map.survey_review "$map_yaml" "$samples_csv"
+```
+
+[D의 설정 초안](../../../ros2_ws/src/amr_navigation/REAL_NAV2.md)에 맞춰 x·y 분산(공분산 0·7번, m²)을 각각 0~0.0025로 확인한다. 표본 쌍 사이의 최대 거리는 2cm, 최대 방향 차이는 0.03rad 이내로 두었다. ±π에서 방향을 원형 평균하고 평균 위치의 중심 셀을 대조한다. 결과에 좌표가 있으므로 비공개로 유지한다. 이 검사는 표본의 실제 출처·정지·회전 여유를 보증하지 않으며 waypoints.yaml과 d.json을 만들지 않는다. 원본 대조와 현장 실측 인수 절차는 그대로 따른다.

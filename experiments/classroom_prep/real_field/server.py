@@ -23,7 +23,10 @@ class Preview:
 class FieldSession:
     """One ROS consumer. Only one pair of ComputePathToPose requests may be outstanding."""
 
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, *, five_points=False):
+        if type(five_points) is not bool:
+            raise ValueError('expected explicit preview mode')
+        self._targets = ('S1', 'S2', 'G1', 'G2') if five_points else ('S1', 'S2')
         self._clock = clock
         self._lock = threading.Lock()
         self._seen = None
@@ -63,11 +66,11 @@ class FieldSession:
             return dict(mode='REAL', motion_authorized=False, source_fresh=fresh,
                         preview_ready=self._ready, scans=self._scan, near_frames=self._near,
                         preview_busy=bool(self._active or self._pending),
-                        last_preview=self._result, temporary_targets=['S1', 'S2'])
+                        last_preview=self._result, temporary_targets=list(self._targets))
 
     def request(self, target):
         with self._lock:
-            if target not in ('S1', 'S2'):
+            if target not in self._targets:
                 raise ValueError('unknown preview target')
             if not self._fresh() or not self._ready or self._active or self._pending:
                 return None

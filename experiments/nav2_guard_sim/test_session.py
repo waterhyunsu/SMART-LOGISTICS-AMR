@@ -1,7 +1,9 @@
+import json
 from math import inf, nan
 
 import pytest
 
+from . import trial
 from .session import Session, ZERO
 
 
@@ -84,6 +86,7 @@ def test_duplicate_smoother_tick_cannot_forward_change_or_refresh_lease():
     inputs(s, 1.21)
     assert s.command(1.21, 1.21, 1.21, (.1, .1)) == ZERO
     assert s.reason == 'command'
+    assert s.timing['duplicates_since_valid'] == 1
 
 
 def test_zero_still_stops_on_repeated_header():
@@ -126,3 +129,200 @@ def test_clock_advancement_without_new_data_and_discontinuity():
     s = prepared()
     s.sample('odom', 1.3, 1.3, stopped=True)
     assert s.reason == 'odom'
+
+
+def test_spin_caps_wait_and_never_revives_expired_command(monkeypatch):
+    s = prepared()
+    assert s.command(1., 1.069, 1., (.1, .2)) != ZERO
+    inputs(s, 1.1)
+    wall = iter((1.128535, 1.131098))
+    monkeypatch.setattr(trial, 'monotonic', lambda: next(wall))
+    waits, zeros = [], []
+    trial.guarded_spin(s, waits.append, lambda: 1.11, lambda: zeros.append(True))
+    assert waits == [pytest.approx(.002465)]
+    assert zeros and s.reason == 'command'
+    assert s.timing['phase'] == 'post_spin'
+    assert s.timing['expired_wall'] and not s.timing['expired_sim']
+    assert s.timing['wall_over_ms'] == .098
+    assert s.timing['effective_wall_budget_ms'] == 131.
+    first = dict(s.timing)
+    assert s.command(1.14, 1.15, 1.15, (.1, .2)) == ZERO
+    assert s.timing == first
+
+
+def test_expired_before_spin_stops_without_waiting(monkeypatch):
+    s = prepared()
+    monkeypatch.setattr(trial, 'monotonic', lambda: 1.18515)
+    zeros = []
+    trial.guarded_spin(s, lambda timeout: pytest.fail('already overdue'), lambda: 1.033,
+                       lambda: zeros.append(True))
+    assert zeros and s.reason == 'odom'
+    assert s.timing['phase'] == 'before_spin'
+    assert s.timing['sample_wall_ms'] == 185.15 and s.timing['sample_sim_ms'] == 33.
+
+
+def test_late_graph_does_not_grant_a_new_lease(monkeypatch):
+    s = prepared()
+    assert s.command(1., 1.069, 1., (.1, .2)) != ZERO
+    inputs(s, 1.1)
+    wall = iter((1.128535, 1.128535, 1.172974))
+    monkeypatch.setattr(trial, 'monotonic', lambda: next(wall))
+    monkeypatch.setattr(trial, 'endpoints', lambda node: 'same')
+    zeros = []
+    trial.command_clock(None, 'same', s, lambda: 1.11, lambda: zeros.append(True))
+    assert zeros and s.reason == 'command'
+    assert s.timing['phase'] == 'after_graph'
+    assert s.timing['graph_ms'] == 44.439
+    assert s.timing['wall_over_ms'] == 41.974
+    assert s.command(1.173, 1.11, 1.039, (.1, .2)) == ZERO
+
+
+def test_pre_graph_expiry_still_runs_identity_check(monkeypatch):
+    s = prepared()
+    events = []
+    monkeypatch.setattr(trial, 'monotonic', lambda: 1.18515)
+    monkeypatch.setattr(trial, 'endpoints', lambda node: events.append('graph'))
+    with pytest.raises(RuntimeError, match='graph changed'):
+        trial.command_clock(None, 'old', s, lambda: 1.033, lambda: events.append('zero'))
+    assert events == ['zero', 'graph']
+    assert s.reason == 'odom' and s.timing['phase'] == 'before_graph'
+
+
+def test_sim_clock_may_expire_first():
+    s = prepared()
+    assert s.command(1., 1., 1., (.1, .2)) != ZERO
+    inputs(s, 1.1)
+    assert s.wait_budget(1.16, 1.199) == pytest.approx(.001)
+    assert not s.check(1.16, 1.201)
+    assert s.reason == 'command'
+    assert s.timing['expired_sim'] and not s.timing['expired_wall']
+
+
+def test_sensor_clock_limits_wait_and_duplicate_is_not_timeout():
+    s = prepared()
+    assert s.wait_budget(1., 1.179) == pytest.approx(.001)
+    assert s.wait_budget(1.179, 1.) == pytest.approx(.001)
+    assert s.wait_budget(1., 1.) == .01
+    s.sample('odom', 1.03, 1.)
+    assert s.reason == 'odom' and s.timing['phase'] == 'sample'
+    assert s.timing['stamp_gap_ms'] == 0. and s.timing['wall_gap_ms'] == 30.
+    s = prepared()
+    s.sample('odom', 1.03, nan)
+    assert s.reason == 'odom'
+    json.dumps(s.timing, allow_nan=False)
+
+
+def test_circuit_diagnostics_never_renew_clock_or_duplicates():
+    from .session import CircuitSession
+    s = CircuitSession()
+    for t in (.85, .9, .95, 1.):
+        inputs(s, t)
+    assert s.begin(1., 1.)
+    assert s.command(1., 1., 1., (.1, .2)) != ZERO
+    deadline = s.last_command
+    s.observe_command(1.04, 10**9, 1.04, 1., {})
+    assert not s.timing
+    info = dict(source_timestamp=900000000, received_timestamp=901000000)
+    s.observe_command(1.12, 906000000, 1.08, 1.06, info)
+    assert s.timing == dict(max_receive_to_callback_ms=5., max_source_to_receive_ms=1.,
+                            max_update_gap_ms=120., max_sim_age_ms=20.)
+    assert s.last_command == deadline and s.accepted_at == 1.
+    inputs(s, 1.10)
+    assert not s.check(1.21, 1.11)
+    assert s.reason == 'command' and s.timing['expired_wall'] and not s.timing['expired_sim']
+
+
+def test_header_and_clock_agree_at_the_same_tick():
+    from types import SimpleNamespace
+    start = 1_130_000_000 * 1e-9
+    command_stamp = trial.seconds(SimpleNamespace(sec=1, nanosec=130_000_000))
+    assert start == command_stamp
+    for delta in (0, -1):
+        s = Session()
+        for t in (1., 1.04, 1.08, start):
+            inputs(s, t)
+        assert s.begin(start, start)
+        pair = s.command(start, start, command_stamp + delta*1e-9, (.1, .2))
+        assert (pair == ZERO) == (delta == -1)
+
+
+@pytest.mark.parametrize('age_ns,allowed', [(-10_000_000, True), (-10_000_001, False),
+                                           (149_999_999, True), (150_000_000, False)])
+def test_command_age_ns(age_ns, allowed):
+    s = prepared()
+    inputs(s, 1.16)
+    stamp = (1_160_000_000 - age_ns) * 1e-9
+    assert (s.command(1.16, 1.16, stamp, (.1, .2)) != ZERO) is allowed
+
+
+def test_host_stall_does_not_reopen_old_session():
+    from .session import CircuitSession
+    s = CircuitSession()
+    for t in (.85, .9, .95, 1.):
+        inputs(s, t)
+    assert s.begin(1., 1.)
+    assert s.command(1., 1., 1., (.1, .2)) != ZERO
+    assert not s.check(1.22, 1.04)
+    assert s.reason == 'odom' and s.host_stall()
+    inputs(s, 1.3)
+    assert s.command(1.3, 1.3, 1.3, (.1, .2)) == ZERO
+    assert not s.begin(1.3, 1.3)
+
+
+@pytest.mark.parametrize('reason,details,expected', [
+    ('command', dict(expired_wall=True, sim_over_ms=-120), True),
+    ('command', dict(expired_wall=True, sim_over_ms=0), False),
+    ('command', dict(expired_wall=False, sim_over_ms=-90), False),
+    ('scan', dict(sample_wall_ms=530, sample_sim_ms=520), False),
+    ('imu', dict(wall_gap_ms=250, stamp_gap_ms=50), True),
+    ('odom', dict(wall_gap_ms=185, stamp_gap_ms=-1), False),
+    ('odom', dict(wall_gap_ms=185, stamp_gap_ms=0), False),
+    ('odom', dict(sample_wall_ms=185, sample_sim_ms=0), True),
+    ('stamp', {}, False), ('zero', {}, False), ('limit', {}, False),
+])
+def test_host_stall_scope(reason, details, expected):
+    from .session import CircuitSession
+    s = CircuitSession()
+    s.stop(reason, **details)
+    assert s.host_stall() is expected
+
+
+@pytest.mark.parametrize('delay, expected', [(.049, True), (.10, False)])
+def test_dashboard_lock_cannot_extend_command_lease(monkeypatch, delay, expected):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from threading import Event
+
+    s = prepared()
+    inputs(s, 1.1)
+    # A 100ms-old header leaves 100ms of wall time for the accepted command.
+    assert s.command(1.1, 1.1, 1., (.1, .2)) != ZERO
+    wall = 1.1
+
+    @contextmanager
+    def dashboard_lock():
+        nonlocal wall
+        wall += delay
+        yield
+
+    monkeypatch.setattr(trial, 'monotonic', lambda: wall)
+    circuit = SimpleNamespace(lock=dashboard_lock(), stop=Event())
+    sent = []
+    with trial.admission(circuit, s, lambda: 1.11, lambda: sent.append(ZERO)) as active:
+        if active:
+            sent.append((.1, .2))
+    assert sent == [(.1, .2) if expected else ZERO]
+    if not expected:
+        assert s.reason == 'command' and s.timing['phase'] == 'before_send'
+
+
+def test_dashboard_stop_blocks_pending_write():
+    from types import SimpleNamespace
+    from threading import Event, Lock
+    circuit = SimpleNamespace(lock=Lock(), stop=Event())
+    circuit.stop.set()
+    sent = []
+    with pytest.raises(RuntimeError, match='dashboard stop'):
+        with trial.admission(circuit, prepared(), lambda: 1., lambda: sent.append(ZERO)):
+            pytest.fail('stop was already accepted')
+    assert sent == [ZERO]

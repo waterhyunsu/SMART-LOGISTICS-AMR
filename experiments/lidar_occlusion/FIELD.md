@@ -91,16 +91,29 @@ result = evidence(scan, templates)  # Scan 객체
 
 ## 외부 표적을 두기 전·중·후 비교
 
-[target_compare.py](target_compare.py)는 고정된 기체에서 표적을 놓기 전, 놓은 동안, 치운 후의 LaserScan 원본 세 구간을 비교한다. 같은 발행자와 정지 자세를 먼저 확인한다. 각 구간은 5장 이상, base_scan 기준 시각 증가, 구간 안에서 1초 미만 간격이어야 한다. 방위는 도, 표적 표면까지의 거리와 그 허용 오차는 m 단위로 독립 측정한다. 기둥 실측값이 없으면 supports 인수를 생략한다.
+[target_compare.py](target_compare.py)는 고정된 기체에서 표적을 놓기 전, 놓은 동안, 치운 후의 LaserScan 원본 세 구간을 비교한다. 같은 발행자, 시계와 실제 정지 자세를 먼저 확인한다. 바퀴가 미끄러지거나 기체가 들린 경우 오도메트리만으로 이동을 검출할 수 없다. 각 구간은 5장 이상, `base_scan` 기준 정수 시각 증가, 구간 안에서 1초 미만 간격이어야 한다. 방위는 도, 표적 표면까지의 거리와 그 허용 오차는 m 단위로 독립 측정한다. 기둥 실측값이 없으면 `supports` 인수를 생략한다.
 
 ```python
-from experiments.lidar_occlusion.target_compare import target_contrast
+from experiments.lidar_occlusion.target_compare import stationary_target_contrast
 
-result = target_contrast(before, during, after, bearing_deg=bearing,
-                         distance_m=distance, tolerance_m=error, supports=surveyed)
+result = stationary_target_contrast(before, during, after, odometry=odom,
+                                    bearing_deg=bearing, distance_m=distance,
+                                    tolerance_m=error, supports=surveyed)
 print(result.status, result.before, result.during, result.after)
 ```
 
-- 중심 방위 ±1°와 양옆 방위를 각각 호출한다. 표적 거리 구간을 관측한 프레임 수(matched), 분석 사본에서 이 점이 제외된 프레임 수(masked), 원본 30cm 이하 양수 반사가 있는 프레임 수(near)를 독립적으로 집계한다. near는 센서 최소 거리 미만도 포함한다.
-- 표적을 놓은 구간에서 한 번이라도 해당 거리의 반사가 분석 사본에서 사라지면 mask_conflict다. 전후 어느 쪽에든 해당 거리의 반사가 있으면 baseline_overlap이다. 전후 모든 프레임에서 표적 거리보다 허용 오차의 두 배를 초과해 먼 배경만 관측하고 표적 구간에 결측 없이 80% 이상 일치하면 observed_change다. 그 외에는 inconclusive다.
-- 표적이 없는 기록을 세 구간으로 나누면 반복 반사가 변화로 오인되는지 확인하는 음성 대조만 가능하다. 분석 결과는 기둥 확정이나 정지 해제에 사용할 수 없다. 실제 표적 전후 비교는 별도로 수행한다.
+- 현장 재생에는 표적 설치·제거 중을 포함해 첫 스캔부터 마지막 스캔 종료까지 연속된 `odom → base_footprint` 오도메트리를 넣는다. 종료 시각은 첫 빔 시각에 `scan_time`과 `(빔 수 − 1) × time_increment` 중 긴 시간을 더한다. 세 구간의 시간이 겹치거나 오도메트리 간격이 180ms 이상이면 `ValueError`로 중단한다.
+- 정지 비교용 가정으로 선속도 0.02m/s, 각속도 0.05rad/s 이하를 요구한다. 첫 오도메트리에 비해 변위가 1mm와 거리 허용 오차의 절반 중 작은 값, 회전이 0.25°를 넘으면 중단한다. `target_contrast`만 호출하면 스캔만 비교하며 정지 여부는 검사하지 않는다.
+- 중심 방위와 양옆 방위를 따로 지정한다. 각 방위 ±1° 안에서 표적 거리 구간의 반사(`matched`), 분석 사본에서 사라진 표적 반사(`masked`), 해당 구간보다 가까운 유효 반사(`closer`), 센서 최소 거리 미만까지 포함한 30cm 이하 양수 반사(`near`)를 각각 프레임당 한 번 센다.
+- 표적을 놓은 구간에서 한 번이라도 해당 반사가 분석 사본에서 사라지면 `mask_conflict`다. 전후 어느 쪽에든 해당 거리의 반사가 있으면 `baseline_overlap`이다. 전후 모든 프레임에서 표적 거리보다 허용 오차의 두 배를 초과해 먼 배경만 관측하고, 표적 구간에 각도 누락·무효 빔·더 가까운 반사 없이 80% 이상 일치하면 `observed_change`다. 그 외에는 `inconclusive`다.
+
+### 12월 23일 오프라인 대조
+
+12월 22일 정지 기록 두 개(스캔 646·648장, 오도메트리 1,296·1,310개)를 Ubuntu ARM64·Jazzy에서 재생했다. 각 기록에서 0부터 센 20번 스캔부터 30장씩 20묶음을 잡았다. 묶음 내 0~7, 11~18, 22~29번을 전·중·후로 두고 ±53°, ±56°, ±59°에서 거리 0.60±0.02m를 검사했다. 각도별 조건은 같은 기록을 공유한다.
+
+| 40묶음 × 6방위 | 변화 관측 | 미확인 |
+|---|---:|---:|
+| 별도 표적이 없던 원본 | 0 | 240 |
+| 중간 구간 사본의 해당 방위 ±1° 안에서 0.64m 초과 유효 빔만 0.60m로 바꾼 합성 대조 | 30 | 210 |
+
+합성 대조의 미확인 사유를 순서대로 분류하면 전후 배경 부족 194건, 중간 결측 10건, 더 가까운 반사 공존 6건이다. 우측 56°는 40묶음 모두 전후 배경이 부족했다. **가상 반사를 추가한 비교로 실물 감지율이나 기둥 여부를 판단할 수 없다.** 기둥 실측과 실제 표적 배치·제거 시험은 남아 있다. 원본 및 정지 감시는 변경하지 않았다.

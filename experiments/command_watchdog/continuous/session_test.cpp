@@ -16,7 +16,11 @@ const Binding sources{Goal{1}, Gid(24, 's'), {Gid(16, 'r'), Gid(16, 'w'),
                       Gid(16, 'i'), Gid(16, 'o')}, Gid(16, 'l'), Gid(16, 'n')};
 bool zero(Command out) { return !out.linear && !out.angular; }
 
+const LegPlan planned{sources.goal, Goal{2}, "synthetic_revision", 4.5};
 struct Trial {
+  Trial() = default;
+  explicit Trial(const LegPlan & leg) : plan(leg), guard(sources, leg) {}
+  std::optional<LegPlan> plan;
   Session guard{sources};
   Time now{2000*ms, 1000000*ms};
   int64_t ack_at = 0;
@@ -24,6 +28,8 @@ struct Trial {
   std::array<int32_t,2> ticks{}, velocity{};
   Input next(double v = 0, double w = 0) const {
     Input in;
+    if (plan) in.plan = PlanSample{plan->goal_id, plan->plan_id, plan->revision,
+                                  now.mono-ms, std::max(0., plan->planned_m-x)};
     in.sources = sources;
     in.publishers = 1;
     in.active = in.unique_sensors = in.watchdog_ok = true;
@@ -54,18 +60,21 @@ struct Trial {
   }
   Input approve() const {
     Input in = next();
-    in.manual = Approval{sources.goal, now.mono-ms};
+    in.manual = Approval{sources.goal, now.mono-ms, plan ? plan->plan_id : Goal{}};
     return in;
   }
   void zeros(int count) {
     for (int i=0; i<count; ++i) CHECK(zero(cycle(next())));
   }
-  void start() {
+  void ready() {
     zeros(5);
     CHECK(zero(cycle(approve())));
     CHECK(guard.state() == State::approved);
     zeros(1);
     CHECK(guard.state() == State::ready);
+  }
+  void start() {
+    ready();
     CHECK(cycle(next(.02)).linear == 2);
   }
   void ended(Reason r) {
@@ -208,6 +217,33 @@ void expiration() {
     for(int i=0;i<9;++i) { auto in=t.next(.02); in.scan.reset(); CHECK(t.cycle(in).linear==2); }
     CHECK(zero(t.cycle(t.next(.02)))); t.ended(Reason::sensor); }
 }
+void tight_turns() {
+  // Model nearest register feedback, not actual motor firmware. The inner
+  // wheel at .01 m/s and +/- .07 rad/s moves only .000045 m/s in this model.
+  for (double w : {-.08, -.07, -.06, .06, .07, .08}) {
+    Trial t;
+    t.ready();
+    const bool unresolved = std::abs(w) == .07;
+    CHECK(t.cycle(t.next(.01, w)).linear == 1);
+    for (int frame=1; frame<=10; ++frame) {
+      auto in=t.next(.01, w);
+      for (int i=0; i<2; ++i) {
+        const double speed=.01 + (i ? .1435 : -.1435)*w;
+        const auto reg=std::lround(speed / (.229 * .0034557519189487725));
+        in.sample->velocity[i]=reg;
+        in.sample->ticks[i]=std::lround(reg*.229/60.*4096.*.05*frame);
+      }
+      auto out=t.cycle(in);
+      if (unresolved && frame==10) {
+        CHECK(zero(out));
+        t.ended(Reason::stall);
+      } else {
+        CHECK(out.linear==1 && out.angular==static_cast<int>(w*100));
+      }
+    }
+  }
+}
+
 void budgets() {
   { Trial t; t.start();
     for(int i=0;i<650 && t.guard.state()==State::driving;++i) {
@@ -229,6 +265,81 @@ void budgets() {
     for(int i=0;i<2200 && t.guard.state()==State::driving;++i) t.cycle(t.next(0,.01));
     t.ended(Reason::timeout); }
 }
+void planned_leg() {
+  // The planned variant traverses a synthetic 4.5 m at the original speed
+  // cap, with no new approvals at .90 m or 105 s.
+  { Trial t(planned);
+    t.ready();
+    for (int i=0;i<3000;++i) CHECK(t.cycle(t.next(.03)).linear==3);
+    CHECK(std::abs(t.x-4.5)<1e-9);
+    t.zeros(1);
+    t.ended(Reason::stop); }
+  { Trial t(planned); t.zeros(5);
+    auto in=t.approve(); in.manual->plan_id={};
+    CHECK(zero(t.cycle(in))); t.ended(Reason::approval); }
+  { Trial t; auto in=t.next();
+    in.plan=PlanSample{sources.goal,planned.plan_id,planned.revision,t.now.mono,2.};
+    CHECK(zero(t.cycle(in))); t.ended(Reason::plan); }
+  { Trial t(planned); auto in=t.next(); in.plan->remaining_m=.6;
+    CHECK(zero(t.cycle(in))); t.ended(Reason::plan); }
+  for(int bad=0;bad<7;++bad) {
+    auto invalid=planned;
+    if (bad==0) invalid.goal_id[0]++;
+    if (bad==1) invalid.plan_id={};
+    if (bad==2) invalid.planned_m=5.001;
+    if (bad==3) invalid.planned_m=.16;
+    if (bad==4) invalid.revision="";
+    if (bad==5) invalid.revision="wrong revision";
+    if (bad==6) invalid.planned_m=std::numeric_limits<double>::quiet_NaN();
+    Trial t(invalid); t.ended(Reason::plan);
+  }
+  for(int bad=0;bad<10;++bad) {
+    Trial t(planned); t.start();
+    auto in=t.next(.03);
+    if (bad==0) in.plan.reset();
+    if (bad==1) in.plan->goal_id[1]++;
+    if (bad==2) in.plan->plan_id[1]++;
+    if (bad==3) in.plan->revision+="_other";
+    if (bad==4) in.plan->remaining_m=-1.;
+    if (bad==5) in.plan->remaining_m=std::numeric_limits<double>::infinity();
+    if (bad==6) in.plan->stamp=t.now.mono+1;
+    if (bad==7) in.plan->stamp=t.now.mono-180*ms;
+    if (bad==8) in.plan->stamp-=51*ms;
+    if (bad==9) in.plan->stamp-=50*ms;  // changed data with replayed stamp
+    CHECK(zero(t.cycle(in))); t.ended(Reason::plan);
+  }
+  // A new observation cannot mask an already expired plan lease.
+  { Trial t(planned); t.start();
+    const auto stamp=t.now.mono-51*ms;
+    for (int i=0;i<3;++i) {
+      auto in=t.next(.03); in.plan->stamp=stamp+(i+1)*ms;
+      CHECK(t.cycle(in).linear==3);
+    }
+    CHECK(zero(t.cycle(t.next(.03)))); t.ended(Reason::plan); }
+  // In-budget replans never reset the initial distance / time allowance.
+  for (bool issued : {true,false}) {
+    Trial t(planned); t.start();
+    for (int i=0;i<200;++i) {
+      auto in=t.next(.03);
+      if (issued) in.sample->x=0.;
+      CHECK(t.cycle(in).linear==3);
+    }
+    auto in=t.next(.03);
+    if (issued) in.sample->x=0.;
+    else in.sample->x+=.1;
+    in.plan->remaining_m=issued ? 4.647 : 4.547;
+    CHECK(zero(t.cycle(in))); t.ended(Reason::distance);
+  }
+  { Trial t(planned); t.start();
+    for (int i=0;i<1900 && t.guard.state()==State::driving;++i)
+      t.cycle(t.next(0,.01));
+    CHECK(t.now.mono<94000*ms);  // insufficient remaining time to finish
+    t.ended(Reason::timeout); }
+  { Trial t(planned); t.start();
+    for (int i=0;i<1400 && t.guard.state()==State::driving;++i)
+      t.cycle(t.next(0,.10));
+    t.ended(Reason::turn); }
+}
 void original_v5() {
   moveit_guard::Watchdog guard;
   Time t{1000*ms,1000*ms};
@@ -247,7 +358,7 @@ void original_v5() {
 }  // namespace
 
 int main() {
-  valid_trace(); approvals(); vetoes(); expiration(); budgets(); original_v5();
+  valid_trace(); approvals(); vetoes(); expiration(); tight_turns(); budgets(); planned_leg(); original_v5();
   std::cout << "In-memory checks passed: controlled updates, independent loss and "
                "budget checks, latched rejection, original v5 one-second cap.\n";
 }
