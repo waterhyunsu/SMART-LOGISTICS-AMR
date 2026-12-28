@@ -9,7 +9,9 @@ setup(
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        ('share/' + package_name + '/config', ['config/waypoints.yaml', 'config/nav2_real_overrides.yaml']),
+        ('share/' + package_name + '/config', ['config/waypoints.yaml', 'config/nav2_real_overrides.yaml',
+                                                 'config/stop_error_sheet.template.csv']),
+        ('share/' + package_name + '/launch', ['launch/real_navigation.launch.py']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
