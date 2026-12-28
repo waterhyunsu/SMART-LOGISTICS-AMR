@@ -248,3 +248,51 @@ def stationary_labels(scan: Scan, templates) -> dict:
         'shadow_pairs': tuple((p.beams, p.missing) for p in partial),
         'unexplained': tuple(i for i in near if i not in marked),
     }
+
+
+class ResidualHistory:
+    """Look up individual rays in independent, stationary recordings.
+
+    Only diagnostic. Repetition can also be caused by an external object.
+    Keep every unresolved ray in the original labels, including matches.
+    """
+
+    def __init__(self, windows):
+        self._frames = {}
+        self._hits = {}
+        for name, samples in windows.items():
+            if not name.strip():
+                raise ValueError('missing recording name')
+            hits = []
+            for old in samples:
+                # Retain the objects so an allocator cannot reuse their IDs.
+                if id(old) in self._frames:
+                    raise ValueError('reused frame')
+                self._frames[id(old)] = old
+                if len(old.ranges) * old.step < 355 or old.step > ANGLE_DEG:
+                    continue
+                frame = tuple((old.angle(j), r) for j, r in enumerate(old.ranges)
+                              if old.valid(r) and r <= NEAR_M)
+                if frame:
+                    hits.append(frame)
+            self._hits[name] = hits
+
+    def support(self, scan: Scan, templates) -> dict:
+        """Require five separate votes per recording, at most one per frame."""
+        if id(scan) in self._frames:
+            raise ValueError('reused frame')
+        if (len(self._hits) < 2 or len(scan.ranges) * scan.step < 355
+                or scan.step > ANGLE_DEG):
+            return {}
+        result = {}
+        for i in stationary_labels(scan, templates)['unexplained']:
+            distance = scan.ranges[i]
+            if not scan.valid(distance):
+                continue
+            anchor = Template(scan.angle(i), distance, ())
+            counts = {name: sum(any(anchor.matches(a, r) for a, r in frame)
+                                for frame in frames)
+                      for name, frames in self._hits.items()}
+            if min(counts.values()) >= MIN_FRAMES:
+                result[i] = counts
+        return result

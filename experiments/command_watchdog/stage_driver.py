@@ -217,7 +217,7 @@ void TurtleBot3::start_board(const std::string & usb_port)
       }
       previous_end = moveit_guard::sample().mono;
       if (!accepted) {
-        RCLCPP_ERROR(this->get_logger(), "Stale OpenCR feedback; trial locked");
+        RCLCPP_ERROR(this->get_logger(), "Guard locked; feedback rejected");
         return;
       }
       if (first_periodic_read_) {

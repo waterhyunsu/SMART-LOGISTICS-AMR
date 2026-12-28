@@ -19,6 +19,24 @@ std::string link_hex(const Bytes & value) {
   return out;
 }
 
+// Only after revocation and a confirmed stop. The writer periodically
+// takes its mutex even when idle. A busy snapshot is not a new observation.
+// Wait at most one writer interval for the same receipt, never retry a
+// negative result or extend the original sample lifetime.
+template<class Worker, class Now, class Pause>
+std::optional<Receipt> release_snapshot(Worker & worker, int64_t last_read,
+                                        Now now, Pause pause) {
+  const auto start = now();
+  for (;;) {
+    auto report = worker.receipt();
+    const auto t = now();
+    if (last_read <= 0 || last_read > start || t < start ||
+        t - start >= 5000000 || t - last_read >= 180000000) return std::nullopt;
+    if (report) return report;
+    pause();
+  }
+}
+
 template<class Device, class Observe>
 bool serve_leg(int fd, const std::string & mode, Device & device,
                const Binding & sources, const LegPlan & leg, Observe observe) {
@@ -73,7 +91,8 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
       uint64_t seq;
       if (!(in >> seq)) return fail();
       if (op == "release" && in.eof() && revoked && confirmed && seq == sequence) {
-        auto r = worker->receipt();
+        auto r = release_snapshot(*worker, last_read, [] {return local_time().mono;},
+          [] {std::this_thread::sleep_for(std::chrono::microseconds(250));});
         if (!r || r->sequence != seq || r->stop.state != StopState::confirmed ||
             r->stop.last_read_at != last_read || local_time().mono-last_read >= 180000000)
           return fail();

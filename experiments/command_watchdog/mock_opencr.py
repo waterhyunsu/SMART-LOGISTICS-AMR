@@ -16,13 +16,23 @@ _MARK = _HEADER[:3]
 _ID = 200
 
 
+def _crc_entry(byte):
+    value = byte << 8
+    for _ in range(8):
+        value = ((value << 1) ^ (0x8005 if value & 0x8000 else 0)) & 0xffff
+    return value
+
+
+# Build once before the virtual board starts. Avoid eight Python iterations
+# per byte while the SDK is waiting for a reply on the PTY.
+_CRC_TABLE = tuple(map(_crc_entry, range(256)))
+
+
 def _crc(data):
     """DYNAMIXEL Protocol 2.0 CRC-16, over the stuffed wire packet."""
     value = 0
     for byte in data:
-        value ^= byte << 8
-        for _ in range(8):
-            value = ((value << 1) ^ (0x8005 if value & 0x8000 else 0)) & 0xffff
+        value = ((value << 8) & 0xffff) ^ _CRC_TABLE[(value >> 8) ^ byte]
     return value
 
 

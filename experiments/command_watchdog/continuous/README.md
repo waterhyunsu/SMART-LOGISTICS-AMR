@@ -157,3 +157,17 @@ MOVEIT_TEST_SDK_LEG=1 python3 -m pytest -q \
 MOVEIT_TEST_SDK_LEG=1 python3 -m experiments.command_watchdog.continuous.pty_timing \
   -q experiments/command_watchdog/continuous/test_leg_worker.py -k single_writer
 ```
+
+### 기체의 Jazzy SDK와 UTM 비교
+
+기존 시험용 원본은 `TB3_SOURCE`로 지정한다. 설치된 Jazzy의 `libdynamixel_sdk.so`를 사용하려면 아래처럼 실행한다. 소스 빌드를 쓰는 UTM에서는 `MOVEIT_TEST_JAZZY_SDK`를 해제하고 기존처럼 `DXL_CPP`를 지정한다. 두 경우 모두 테스트가 생성한 가상 포트만 사용한다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+export ROS_AUTOMATIC_DISCOVERY_RANGE=OFF
+MOVEIT_TEST_SDK_LEG=1 MOVEIT_TEST_GUARD_PTY=1 MOVEIT_TEST_JAZZY_SDK=1 \
+python3 -m experiments.command_watchdog.continuous.pty_timing -q \
+    experiments/command_watchdog/continuous/test_leg_worker.py
+```
+
+시간 민감 시험은 같은 VM에서 먼저 단독으로 측정하고 병행 부하는 별도 결과로 보관한다. 실패 시 요청·응답 크기, 회차, 가장 최근 읽기와 쓰기 확인 이후의 시간, 독립 프로세스의 관측 공백을 확인한다. `reason`은 `session.hpp`의 Reason 순번이다. SDK 응답 없음과 VM 전체 실행 지연은 함께 일어날 수 있다. 병행 실패를 성공으로 바꾸거나 자동으로 구동 권한을 되살리지 않는다.

@@ -88,8 +88,12 @@ def exchange(board, request, lose_ack):
         assert not select.select([board._slave], [], [], .025)[0]
         return b'\x00'
     reply = b''
+    started = time.monotonic()
     while len(reply) < 7 or len(reply) < 7 + struct.unpack_from('<H', reply, 5)[0]:
-        assert select.select([board._slave], [], [], .05)[0]
+        if not select.select([board._slave], [], [], .05)[0]:
+            pytest.fail(f'PTY reply timeout: request={len(request)}B received={len(reply)}B '
+                        f'elapsed={(time.monotonic()-started)*1000:.1f}ms '
+                        f'reads={len(board.wheels)} writes={len(board.commands)}')
         reply += os.read(board._slave, 512)
     data = reply[9:-2].replace(_MARK + b'\xfd', _MARK)
     assert reply == _status(data)
@@ -148,15 +152,20 @@ def sdk_build(tmp_path_factory):
         pytest.skip('opt-in single-writer staged SDK PTY test')
     from experiments.command_watchdog.stage_driver import stage
     tmp = tmp_path_factory.mktemp('single_writer')
-    sdk = Path(os.environ['DXL_CPP']).resolve()
     driver = tmp/'node'
     stage(Path(os.environ['TB3_SOURCE']), driver)
-    lib = sdk/'build/linux64'
+    if os.getenv('MOVEIT_TEST_JAZZY_SDK') == '1':
+        # Use the robot's installed Jazzy SDK with a synthetic PTY only.
+        sdk = Path('/opt/ros/jazzy')
+        library = [sdk/'lib/libdynamixel_sdk.so']
+    else:
+        sdk = Path(os.environ['DXL_CPP']).resolve()
+        lib = sdk/'build/linux64'
+        library = [f'-L{lib}', f'-Wl,-rpath,{lib}', '-ldxl_x64_cpp']
     return lambda source: compile_test(
         tmp_path_factory.mktemp('sdk_bin'), source, '-DMOVEIT_SDK_PTY', *jazzy(),
         f'-I{driver}/include', f'-isystem{sdk}/include',
-        link=[driver/'src/dynamixel_sdk_wrapper.cpp', f'-L{lib}', f'-Wl,-rpath,{lib}',
-              '-ldxl_x64_cpp', '-L/opt/ros/jazzy/lib', '-lrcutils'])
+        link=[driver/'src/dynamixel_sdk_wrapper.cpp', *library, '-L/opt/ros/jazzy/lib', '-lrcutils'])
 
 
 @pytest.fixture(scope='module')
@@ -276,7 +285,9 @@ def test_planned_driver_to_worker(staged_worker):
                                       i, stamp, cmd, pose[:2])
                 assert driver.prepare(Progress(frame, update if i == 1 else None),
                                       ticket, pose, (1.2, 0., 0.), (plan, path, initial))
-                assert driver.bind(goal, b'n'*16) if i == 1 else driver.advance()
+                accepted = driver.bind(goal, b'n'*16) if i == 1 else driver.advance()
+                assert accepted, (i, time.monotonic() - stamp, len(board.wheels),
+                                  len(board.commands), proc.poll())
                 time.sleep(.02)
             driver.revoke(goal)
             for _ in range(4):
@@ -287,3 +298,7 @@ def test_planned_driver_to_worker(staged_worker):
             check_writes(board, 'close')
         finally:
             port.close()
+
+
+def test_release_snapshot(tmp_path):
+    subprocess.run([compile_test(tmp_path, 'release_snapshot_test.cpp')], check=True, timeout=3)

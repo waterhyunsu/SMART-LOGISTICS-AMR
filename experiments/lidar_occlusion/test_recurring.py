@@ -179,3 +179,29 @@ def test_stationary_labels_keep_obstacle_and_gap():
     assert labels['unexplained'] == (51, 80)
     assert scan.ranges[48] == 0.
     assert stationary_labels(scan, ())['unexplained'] == labels['raw_near']
+
+
+def test_residual_history_is_not_a_mask():
+    from .recurring import ResidualHistory, stationary_labels
+    scan = frame(changes={47: 0., 48: .175, 55: .25})
+    labels = stationary_labels(scan, calibration())
+    windows = {'a': window(), 'b': window(yaw=25.)}
+    assert ResidualHistory(windows).support(scan, calibration()) == {
+        46: {'a': 10, 'b': 10}, 48: {'a': 10, 'b': 10}}
+    assert labels['unexplained'] == (46, 48, 55)
+    assert not ResidualHistory({'a': window()}).support(scan, ())
+    assert not ResidualHistory({'a': window(), 'b': window()[:4]}).support(scan, ())
+    with pytest.raises(ValueError):
+        ResidualHistory({'a': windows['a'], 'b': windows['a']})
+    with pytest.raises(ValueError):
+        ResidualHistory({'a': [scan]}).support(scan, ())
+
+
+def test_history_rejects_partial_sweeps_and_under_range():
+    from dataclasses import replace
+    from .recurring import ResidualHistory
+    history = ResidualHistory({'a': window(), 'b': window()})
+    assert not history.support(frame(count=120), ())
+    assert not history.support(replace(frame(), minimum=.18), ())
+    partial = ResidualHistory({'a': window(), 'b': window(count=120)})
+    assert not partial.support(frame(), ())

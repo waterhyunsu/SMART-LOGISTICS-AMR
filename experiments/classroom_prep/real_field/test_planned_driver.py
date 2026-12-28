@@ -250,3 +250,19 @@ def test_web_approval_and_logistics_race_preserve_one_owner(tmp_path):
         assert sorted(results) == [False, True]
     finally:
         t.app.close()
+
+
+@pytest.mark.parametrize('gap', [.1101, .18, .1941, .313, .5526, .6208])
+def test_owner_gap_never_replays_expired_motion(run, gap):
+    """Synthetic observation intervals from stationary and BENCH timing traces."""
+    run.begin()
+    run.tick((.03, 0.))
+    beat = run.beat
+    run.tick((.03, 0.), dt=gap)
+    if gap < .18:
+        assert run.state() == 'NAVIGATING' and run.beat.seq == beat.seq + 1
+        return
+    assert run.revoked and run.nav.canceled and not run.released
+    for _ in range(4):
+        run.tick((.03, 0.))
+    assert run.state() == 'REVIEW' and run.beat is beat and not run.released

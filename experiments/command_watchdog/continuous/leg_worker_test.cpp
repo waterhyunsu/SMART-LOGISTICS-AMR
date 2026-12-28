@@ -116,6 +116,18 @@ void wait_until(Predicate predicate) {
   }
 }
 
+void check_receipt(const std::optional<Receipt> & r, uint64_t seq) {
+  if (r && r->stop.state == StopState::fault) {
+    const auto now = local_time().mono;
+    auto age = [now](int64_t stamp) {return stamp ? (now - stamp) / 1000000 : -1;};
+    std::cerr << "receipt fault seq=" << seq << " checked=" << r->sequence
+              << " reason=" << static_cast<int>(r->reason)
+              << " read_age_ms=" << age(r->stop.last_read_at)
+              << " ack_age_ms=" << age(r->stop.checked_at) << '\n';
+    throw std::runtime_error("faulted receipt");
+  }
+}
+
 void trial(TestSDK & sdk, const std::string & mode) {
   auto latest = observe(sdk, 1, true);
   if (mode == "stale-first") latest.sample->read_at -= 180000000;
@@ -133,7 +145,7 @@ void trial(TestSDK & sdk, const std::string & mode) {
     std::optional<Receipt> r;
     wait_until([&] {
       r = driver.receipt();
-      CHECK(!r || r->stop.state != StopState::fault);
+      check_receipt(r, seq);
       return r && r->sequence == seq;
     });
     return r;
@@ -184,7 +196,7 @@ void trial(TestSDK & sdk, const std::string & mode) {
     if (mode != "ack-loss") {
       wait_until([&] {
         auto r = driver.receipt();
-        CHECK(!r || r->stop.state != StopState::fault);
+        check_receipt(r, seq);
         return r && r->stop.zero_ack_at > 0;
       });
       for (int i = 0; i < 4; ++i) {

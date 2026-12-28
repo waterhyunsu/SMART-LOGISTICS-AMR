@@ -55,7 +55,11 @@ class DriverGuard {
   rclcpp::Subscription<Odom>::SharedPtr odom_;
   std::thread worker_;
 
-  void fault() {
+  // All fault writers hold mutex_ or run before the worker starts. Record
+  // the first failing check, not a later symptom of the latched stop.
+  const char * first_fault_ = nullptr;
+  void fault(const char * reason) {
+    if (!first_fault_) first_fault_ = reason;
     gate_.fault();
     device_.guard_fault = true;
   }
@@ -81,7 +85,9 @@ class DriverGuard {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!valid || h.stamp.sec <= 0 || h.stamp.nanosec >= 1000000000u ||
         !telemetry_.receive(sample(), source,
-          static_cast<int64_t>(h.stamp.sec)*1000000000 + h.stamp.nanosec, owner)) fault();
+          static_cast<int64_t>(h.stamp.sec)*1000000000 + h.stamp.nanosec, owner)) {
+      fault(source == Telemetry::odom ? "odom_input" : "corrected_imu_input");
+    }
   }
   void write_once() {
     // Wait for the serial port BEFORE checking expiry. Never enqueue a frozen
@@ -90,11 +96,11 @@ class DriverGuard {
     const bool ok = device_.write_guarded([this, &zero](uint8_t * bytes) {
       std::lock_guard<std::mutex> lock(mutex_);
       const auto t = sample();
-      if (done_.load() || !rclcpp::ok() || !torque_ || !sensor_at_ ||
-          t.mono-sensor_at_ >= 180000000 || device_.guard_fault.load() ||
-          telemetry_.expired(t)) {
-        fault();
-      }
+      if (done_.load() || !rclcpp::ok()) fault("shutdown");
+      else if (!torque_) fault("torque_off");
+      else if (!sensor_at_ || t.mono-sensor_at_ >= 180000000) fault("board_lease");
+      else if (device_.guard_fault.load()) fault("serial");
+      else if (telemetry_.expired(t)) fault("telemetry_lease");
       const auto signal_time = request.exchange(0);
       if (!telemetry_.ready(t, t.mono)) gate_.reject();
       if (signal_time && stop_.ready(signal_time) &&
@@ -110,7 +116,7 @@ class DriverGuard {
     });
     std::lock_guard<std::mutex> lock(mutex_);
     if (!ok) {
-      fault();
+      fault("write_ack");
       last_ok_ = 0;
     } else {
       const auto now = sample();
@@ -124,7 +130,7 @@ public:
   : device_(device) {
     // The pre-executor read is only a baseline. It neither counts toward a
     // stop nor gains extra lifetime while ROS publishers and services start.
-    if (initial_read_started <= 0 || initial_read_started > sample().mono) fault();
+    if (initial_read_started <= 0 || initial_read_started > sample().mono) fault("startup_time");
     feedback(initial_read_started, 0);
     if (!node.declare_parameter<bool>("enable_stamped_cmd_vel", true) ||
         node.get_parameter("use_sim_time").as_bool()) {
@@ -217,7 +223,7 @@ public:
     }
     const bool multiple_commands = node.count_publishers(subscription_->get_topic_name()) > 1;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!valid || !telemetry_.graph(sample(), sources)) fault();
+    if (!valid || !telemetry_.graph(sample(), sources)) fault("source_graph");
     if (multiple_commands) gate_.reject();
   }
 
@@ -237,17 +243,22 @@ public:
     std::unique_lock<std::mutex> lock(mutex_);
     const auto now = sample().mono;
     const auto timing = classify_feedback(board_ms_, board_ms, sensor_at_, now);
-    if (!torque || !usable || timing.reason || device_.guard_fault) fault();
+    if (!torque || !usable || timing.reason || device_.guard_fault) {
+      fault(!torque ? "torque_off" : !usable ? "board_status" :
+            timing.reason ? timing.reason : "serial");
+    }
     if (gate_.failed()) {
       // Later reads compare against a frozen baseline. Only the first
       // rejection is diagnostic. Never log while holding the worker lock.
       const bool first = !feedback_failed_;
       feedback_failed_ = true;
+      const char * origin = first_fault_ ? first_fault_ : "gate";
       lock.unlock();
-      if (first && timing.reason) {
+      if (first) {
         RCLCPP_ERROR(rclcpp::get_logger("moveit_guard"),
-          "OpenCR reason=%s board_delta_ms=%" PRId64 " host_delta_ns=%" PRId64,
-          timing.reason, timing.board_delta_ms, timing.host_delta_ns);
+          "Guard first_check=%s OpenCR reason=%s board_delta_ms=%" PRId64 " host_delta_ns=%" PRId64,
+          origin, timing.reason ? timing.reason : "timing_ok",
+          timing.board_delta_ms, timing.host_delta_ns);
       }
       return false;
     }
