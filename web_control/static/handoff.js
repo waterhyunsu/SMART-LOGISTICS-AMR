@@ -243,7 +243,9 @@ function view(j, a) {
   if (j.waitSensor) return { ...base, say: j.step.kind === 'PICKUP' ? `<b>${t}번 칸</b>에<br>가방을 넣어 주세요` : `<b>${t}번 칸</b>에서<br>가방을 꺼내 주세요`,
     sub: j.step.kind === 'PICKUP' ? pickSub : dropSub, btn: ['locked', j.step.kind === 'PICKUP' ? '가방을 넣으면 켜집니다' : '가방을 꺼내면 켜집니다'],
     note: rejected || `${t}번 칸 센서가 ${j.step.kind === 'PICKUP' ? '감지하면' : '비었음을 확인하면'} 버튼이 켜집니다.`, nc: rejected ? 'bad' : '' };
-  return { ...base, say: sayAsk(j, t), sub: j.step.kind === 'PICKUP' ? pickSub : dropSub,
+  const confirmDrop = needsDropoffConfirmation(j);
+  return { ...base, say: confirmDrop ? `<b>${t}번 칸</b>이<br>비었습니다` : sayAsk(j, t),
+    sub: confirmDrop ? '수령인에게 전달한 뒤 <strong>하역 확인</strong>을 눌러 주세요.' : j.step.kind === 'PICKUP' ? pickSub : dropSub,
     btn: [j.canConfirm ? '' : 'locked', `${t}번 칸 ${kind} 확인`], handoff: j.canConfirm ? j.step.step_id : null,
     note: rejected || (otherJob && j.step.kind === 'DROPOFF' ? `${otherJob.n}번 칸 가방은 그대로 두세요.` : after), nc: rejected ? 'bad' : '' };
 }
