@@ -125,6 +125,31 @@ def approach_heading(points, window=0.30):
     return wrap_deg(math.degrees(math.atan2(end[1] - anchor[1], end[0] - anchor[0])))
 
 
+def departure_heading(points, window=0.30):
+    """Heading (deg, -180..180] of the straight line from the start to the path point ``window`` m after it.
+
+    The mirror of ``approach_heading``: the direction the robot has to face to set off along the path.
+    """
+    back = approach_heading(list(reversed(points)), window)
+    return None if back is None else wrap_deg(back + 180.0)
+
+
+def enclosing_arc(headings):
+    """(centre deg, half width deg) of the smallest arc that holds every heading; (None, None) without headings.
+
+    A yaw at the centre keeps the largest turn to any of the headings as small as it can be: the half width.
+    """
+    angles = sorted({round(h % 360.0, 6) for h in headings})
+    if not angles:
+        return None, None
+    if len(angles) == 1:
+        return wrap_deg(angles[0]), 0.0
+    gap, after = max(((angles[(i + 1) % len(angles)] - a) % 360.0, angles[(i + 1) % len(angles)])
+                     for i, a in enumerate(angles))
+    width = 360.0 - gap
+    return wrap_deg(after + width / 2.0), width / 2.0
+
+
 def wrap_deg(angle):
     """Angle in (-180, 180]."""
     wrapped = (angle + 180.0) % 360.0 - 180.0

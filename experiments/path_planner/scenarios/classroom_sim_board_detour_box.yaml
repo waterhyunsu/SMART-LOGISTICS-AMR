@@ -1,0 +1,29 @@
+# B 시연 경로 준비 — 공개 강의실 SIM 지도(board_detour)에서 경로 위에 상자를 놓았을 때의 우회 가능 여부
+#
+# [초안-팀합의필요] 지도와 지점은 experiments/classroom_sim/2026-12-14/planning 의 SIM 전용 값이다. 실측값이 아니다.
+#   상자는 0.40 m x 0.40 m 로 두었다 (B 가 정한 가정값, 실제 수하물·상자 크기는 [미확인]).
+# 쌍마다 같은 출발/목표를 시나리오 지도(차단 전)와 상자를 그린 지도 사본(:blocked)에서 계획한다.
+# obstacles: [중심 x (m), 중심 y (m), 가로 (m), 세로 (m), 회전 (deg)]
+# 계획 단계의 정적 지도 비교다. 주행 중 센서로 상자를 감지하고 다시 계획하는 동작은 재지 않는다.
+
+scenario_set: classroom_sim_board_detour_box
+map:
+  name: board_detour
+  yaml: ../../classroom_sim/2026-12-14/planning/maps/board_detour.yaml   # 이 파일 기준 상대 경로
+  frame_id: map
+
+points:
+  HOME: [2.20, 2.35, 0]
+  S1:   [3.45, 2.35, 0]
+  S2:   [0.80, 1.95, 0]
+  G1:   [4.10, 3.45, 0]
+  G2:   [1.40, 0.80, 0]
+
+pairs:
+  # 보드(x 2.80~2.85, y 1.90~2.80) 아래 통로는 y 0.70~1.90 이다. 그 가운데에 상자를 두면 위아래 틈이 0.40 m 씩 남아
+  # 로봇(지름 0.44 m)이 지나지 못한다. 보드 위로 도는 경로가 남는다.
+  - {id: BOX-HOME-S1-LOW, name: 보드 아래 통로 차단, from: HOME, to: S1, reverse: true, expect: success,
+     obstacles: [[2.80, 1.30, 0.4, 0.4, 0]], expect_blocked: success}
+  # 보드 위 통로는 y 2.80~4.10 이다. 가운데에 상자를 두면 틈이 0.45 m 씩 남는다.
+  - {id: BOX-HOME-S1-HIGH, name: 보드 위 통로 가운데, from: S1, to: HOME, reverse: true, expect: success,
+     obstacles: [[2.825, 3.45, 0.4, 0.4, 0]], expect_blocked: success}

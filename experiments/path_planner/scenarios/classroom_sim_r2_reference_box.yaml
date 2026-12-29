@@ -1,0 +1,29 @@
+# B 시연 경로 준비 — 공개 강의실 SIM 지도(r2_reference)에서 경로 위에 상자를 놓았을 때의 우회 가능 여부
+#
+# [초안-팀합의필요] 지도와 지점은 experiments/classroom_sim/2026-12-14/planning 의 SIM 전용 값이다. 실측값이 아니다.
+#   상자는 0.40 m x 0.40 m 로 두었다 (B 가 정한 가정값, 실제 수하물·상자 크기는 [미확인]).
+# 쌍마다 같은 출발/목표를 시나리오 지도(차단 전)와 상자를 그린 지도 사본(:blocked)에서 계획한다.
+# obstacles: [중심 x (m), 중심 y (m), 가로 (m), 세로 (m), 회전 (deg)]
+# 계획 단계의 정적 지도 비교다. 주행 중 센서로 상자를 감지하고 다시 계획하는 동작은 재지 않는다.
+
+scenario_set: classroom_sim_r2_reference_box
+map:
+  name: r2_reference
+  yaml: ../../classroom_sim/2026-12-14/planning/maps/r2_reference.yaml   # 이 파일 기준 상대 경로
+  frame_id: map
+
+points:
+  HOME: [2.20, 2.35, 0]
+  S1:   [3.45, 2.35, 0]
+  S2:   [0.80, 1.95, 0]
+  G1:   [4.10, 3.45, 0]
+  G2:   [1.40, 0.80, 0]
+
+pairs:
+  # 차단 전 Dijkstra 경로의 가운데 지점에 상자를 둔다 (20261228T054306Z 의 paths.json 기준)
+  - {id: BOX-HOME-S1, name: HOME-S1 직선 가운데, from: HOME, to: S1, reverse: true, expect: success,
+     obstacles: [[2.825, 2.35, 0.4, 0.4, 0]], expect_blocked: success}
+  - {id: BOX-S2-G1, name: S2-G1 경로 가운데, from: S2, to: G1, reverse: true, expect: success,
+     obstacles: [[2.58, 2.34, 0.4, 0.4, 0]], expect_blocked: success}
+  - {id: BOX-HOME-G2, name: HOME-G2 경로 가운데, from: HOME, to: G2, reverse: true, expect: success,
+     obstacles: [[1.89, 1.55, 0.4, 0.4, 0]], expect_blocked: success}
