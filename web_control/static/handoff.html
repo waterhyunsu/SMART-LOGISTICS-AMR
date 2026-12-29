@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/unloading.css">
 </head>
 <body>
-<!-- 로봇에 가로로 붙인 휴대폰에서 현장 직원이 쓰는 화면. 지도·주문 등록·실행·복구 조작은 없다 (관제 PC 화면 /) -->
+<!-- 로봇에 가로로 붙인 휴대폰에서 현장 직원이 쓰는 화면. 주문 등록은 여기서도 된다(대기·출발 대기 때). 지도·실행·복구 조작은 없다 (관제 PC 화면 /) -->
 <header>
   <div class="brand">MOVE<i>IT</i></div><div class="title">수하물 인계</div>
   <div class="order" id="order"></div>
@@ -23,6 +23,17 @@
     <div class="say" id="say"></div>
     <div id="unloading-alert" role="status" aria-atomic="true" hidden></div>
     <div class="sub" id="sub"></div>
+    <!-- 짐 운반 주문 (12/28): 수거·전달 지점을 골라 등록. 실행(출발)은 관제 PC가 A에 요청한다 -->
+    <div class="porder hide" id="porder">
+      <div class="pohere"><span id="po-lbl">현재 위치</span> <b id="po-here">-</b></div>
+      <button class="btn pobtn" id="po-open">짐 운반 주문 ›</button>
+      <div class="podetail hide" id="po-detail">
+        <div class="prow"><span class="pl">수거</span><span class="chips" id="po-pick"></span></div>
+        <div class="prow"><span class="pl">전달</span><span class="chips" id="po-drop"></span></div>
+        <div class="prow"><button class="btn pobtn" id="po-btn" disabled>주문 등록</button><button class="poclose" id="po-close">닫기</button></div>
+      </div>
+      <div class="pomsg" id="po-msg"></div>
+    </div>
   </section>
   <section class="right">
     <div class="slots" id="slots"></div>

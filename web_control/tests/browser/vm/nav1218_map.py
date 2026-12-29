@@ -5,7 +5,7 @@ SH = sys.argv[1]; sys.argv = sys.argv[:2]
 import nav1218_z as Z
 from playwright.sync_api import sync_playwright
 
-p = Z.Pair("arrive")
+p = Z.Pair("arrive", room=True)
 try:
     with sync_playwright() as pw:
         br = pw.chromium.launch()
@@ -36,6 +36,7 @@ try:
                 img2 = fr.locator("#navmap").screenshot()
                 Z.wait(lambda: "도착" in fr.locator("#where").inner_text(), "S1 도착", 30); pg.wait_for_timeout(2000)
                 img3 = fr.locator("#navmap").screenshot(); Z.shot(pg, "M4_arrived")
+                Z.check("M4a 지도 버전이 달라도 도착 표시가 남음 (다른 지도의 좌표로 거리를 재지 않음)", "S1 도착" in fr.locator("#where").inner_text(), fr.locator("#where").inner_text())
                 Z.check("M4 이동하면 지도 위 로봇 점이 움직임", img1 != img3, "")
             pg.close()
         Z.check("M5 콘솔 오류 없음", not errs, str(errs[:3]))
@@ -47,7 +48,7 @@ try:
           const bw = box.clientWidth, bh = box.clientHeight, sc = Math.min(bw / MAP.W, bh / MAP.H), ox = (bw - MAP.W * sc) / 2, oy = (bh - MAP.H * sc) / 2, d = devicePixelRatio || 1;
           const at = (x, y) => { const px = ox + ((x - m.origin[0]) / m.resolution) * sc, py = oy + (MAP.H - (y - m.origin[1]) / m.resolution) * sc; return Array.from(g.getImageData(Math.round(px * d), Math.round(py * d), 1, 1).data).slice(0, 3); };
           return { S1: at(m.stops.S1.x, m.stops.S1.y), HOME: at(m.stops.HOME.x, m.stops.HOME.y) }; }""")
-        Z.check("M7 지도에 S1·HOME 마커 (로봇이 S1에 있어 S1은 고르지 않은 상태 → 둘 다 주황)", cols["S1"][0] > 200 and cols["S1"][2] < 80 and cols["HOME"][0] > 200 and cols["HOME"][2] < 80, str(cols))
+        Z.check("M7 지도에 S1·HOME 마커 (지도 버전이 달라 현재 지점을 모름 → 하나뿐인 목적지 S1은 미리 골라져 초록, HOME은 주황)", cols["S1"][0] < 80 and cols["S1"][1] > 90 and cols["HOME"][0] > 200 and cols["HOME"][2] < 80, str(cols))
         tag = pg.locator("#maptag").inner_text()
         Z.observe("M8 지도 표시 문구", tag)
         pg.close()
