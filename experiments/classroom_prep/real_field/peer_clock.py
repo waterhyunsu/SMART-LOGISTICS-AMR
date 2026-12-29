@@ -13,6 +13,17 @@ from statistics import median
 from .peer_nav import check_env
 
 
+def reply_breakdown(seq, stamp, arrival, info):
+    """Diagnostic only. The cross-host DDS interval includes clock skew."""
+    if not isinstance(info, dict):
+        return None
+    source, receive = info.get('source_timestamp'), info.get('received_timestamp')
+    if not all(type(t) is int and 0 < t < 2**63 for t in (source, receive)):
+        return None
+    return dict(seq=seq, prepare_ms=(source-stamp)/1e6,
+                dds_ms=(receive-source)/1e6, callback_ms=(arrival-receive)/1e6)
+
+
 def report(sent, replies):
     """Rows are (seq, t1, t2, t3, t4, mono1, mono4, mono2, mono3) in ns."""
     from .field_replay import ClockWindow, CLOCK_STEP_NS, DEADLINE_NS
@@ -22,7 +33,8 @@ def report(sent, replies):
     seen, paths, batches = set(), [], []
     bad = duplicate = reversed_seq = pc_jump = pi_jump = 0
     future_pc = future_pi = late_pc = late_pi = 0
-    prev = None
+    prev = peak = None
+    max_elapsed = 0
     for row in replies:
         if (len(row) != 9 or any(type(v) is not int or not 0 < v < 2**63 for v in row)
                 or row[0] > sent):
@@ -54,6 +66,12 @@ def report(sent, replies):
         if t4 <= t1 or t3 < t2 or m4 <= m1 or m3 < m2 or width < 0:
             bad += 1
             continue
+        # Show the worst measured PC round trip even if it was too slow for
+        # offset estimation. Elapsed time uses one host's monotonic clock.
+        if m4-m1 > max_elapsed:
+            max_elapsed = m4-m1
+            peak = dict(seq=n, pc_elapsed_ms=max_elapsed/1e6,
+                        request_ms=forward/1e6, echo_ms=(m3-m2)/1e6, reply_ms=reverse/1e6)
         if not pc_step and not pi_step and max(m4-m1, t4-t1) < DEADLINE_NS:
             paths.append((width, -reverse, forward))
             batches.append(n)
@@ -91,7 +109,8 @@ def report(sent, replies):
             lo, hi = max(v[1] for v in block), min(v[2] for v in block)
             windows.append([i+1, lo/1e6, hi/1e6] if lo <= hi else [i+1, None, None])
     return dict(sent=sent, received=len(seen), faults=faults, issues=issues,
-                rtt_ms=rtt_ms, pi_minus_pc_ms=estimate, common_offset_ms=common,
+                peak_exchange=peak, rtt_ms=rtt_ms,
+                pi_minus_pc_ms=estimate, common_offset_ms=common,
                 asymmetry_uncertainty_ms=half, blocks_seq_low_high_ms=windows,
                 diagnostic_only=True, motion_authorized=False)
 
@@ -110,11 +129,11 @@ def run(mode, seconds, *, trace=None):
         incoming, outgoing = outgoing, incoming
     pub = node.create_publisher(Msg, outgoing, 20)
     session = secrets.randbits(60) + 1
-    replies, sent = [], {}
+    replies, sent, stages = [], {}, []
     received = rejected = 0
     echo_session = None
 
-    def receive(msg):
+    def receive(msg, info):
         nonlocal received, rejected, echo_session
         wall, mono = time.time_ns(), time.monotonic_ns()
         data = tuple(msg.data)
@@ -124,6 +143,9 @@ def run(mode, seconds, *, trace=None):
                 return
             _, n, t1, m1, t2, m2, t3, m3 = data
             replies.append((n, t1, t2, t3, wall, m1, mono, m2, m3))
+            stage = reply_breakdown(n, t3, wall, info)
+            if stage is not None:
+                stages.append(stage)
         elif len(data) == 4:
             if echo_session is None:
                 echo_session = data[0]
@@ -166,8 +188,13 @@ def run(mode, seconds, *, trace=None):
             while time.monotonic() < until:
                 step(.02)
             if trace is not None:
-                trace.update(sent=len(sent), rows=replies, unmatched=rejected, session=session)
+                trace.update(sent=len(sent), rows=replies, unmatched=rejected, session=session,
+                             reply_stages=stages)
             result = report(len(sent), replies)
+            peak = result['peak_exchange']
+            result['stage_count'] = len(stages)
+            result['peak_reply_stages'] = next(
+                (s for s in stages if peak and s['seq'] == peak['seq']), None)
             if rejected:
                 result['issues'].append('unmatched_echo')
         else:

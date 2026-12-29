@@ -128,3 +128,26 @@ def test_measured_footprint_changes_near_interval_under_same_readings():
     assert larger['raw_near'] == [10] and larger['clearance'] == 'unknown'
     with pytest.raises(ValueError):
         report(ref, radius_m=.08)
+
+
+def test_joint_survey_combines_missed_front_and_rear_without_clearing_them():
+    view = report(_capture(changes={-62: None}), repeat=[_capture(20, {128: None})],
+                  joint_survey=True)
+    survey = view['joint_survey']
+    assert survey['no_direct_near_deg'] == [-62, 128]
+    assert survey['hypothetical']['baseline_m'] > .02
+    assert -62 in view['forward']['second_unresolved_deg']
+    assert 128 in view['reverse']['second_unresolved_deg']
+    assert not view['motion_authorized'] and view['clearance'] == 'unknown'
+    assert view['second_parallax'] is None
+
+
+def test_joint_survey_needs_recurrent_background_in_every_window():
+    a = _capture(changes={-62: None, 128: None})
+    b = _capture(20, {-62: None, 128: None})
+    for row in b['scans'][5:]:
+        row['ranges'] = [4. if r else r for r in row['ranges']]
+    survey = report(a, repeat=[b], joint_survey=True)['joint_survey']
+    assert survey['hypothetical'] is None
+    assert survey['all_near_hypothetical'] is None
+    assert report(_capture(), joint_survey=True)['joint_survey']['hypothetical'] is None

@@ -64,3 +64,24 @@ def test_loss_invalid_duplicate_and_empty():
 def test_no_intersection_no_midpoint():
     out = report(4, [probe(1), probe(2), probe(3), probe(4, delta=3)])
     assert 'inconsistent_offset' in out['issues'] and out['pi_minus_pc_ms'] is None
+
+
+def test_raw_max_includes_expired_reply_outside_clock_bounds():
+    data = [probe(n) for n in range(1, 5)] + [probe(5, forward=3, reverse=516)]
+    out = report(5, data)
+    assert out['rtt_ms']['max'] == 2.
+    assert out['peak_exchange'] == dict(seq=5, pc_elapsed_ms=520.,
+                                        request_ms=3., echo_ms=1., reply_ms=516.)
+    assert out['faults']['excluded_from_bounds'] == 1
+    assert report(1, [probe(2)])['peak_exchange'] is None
+    assert not out['motion_authorized']
+
+
+def test_reply_breakdown_keeps_callback_and_transport_separate():
+    from .peer_clock import reply_breakdown
+    # The DDS timestamp pair can be absent. Never infer a zero delay.
+    assert reply_breakdown(7, 2*MS, 10*MS, None) is None
+    assert reply_breakdown(7, 2*MS, 10*MS, {'received_timestamp': 0}) is None
+    meta = dict(source_timestamp=3*MS, received_timestamp=2*MS)
+    assert reply_breakdown(7, 2*MS, 10*MS, meta) == dict(
+        seq=7, prepare_ms=1., dds_ms=-1., callback_ms=8.)
