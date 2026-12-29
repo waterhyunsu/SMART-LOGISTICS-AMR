@@ -6,12 +6,15 @@
 static uint32_t now;
 uint32_t millis() { return now; }
 enum VelocityType { LINEAR, ANGULAR };
+enum MortorLocation { LEFT, RIGHT };  // Spelling from the pinned core.
 float goal_velocity[2]{}, goal_velocity_from_cmd[2]{};
 float goal_velocity_from_button[2]{}, goal_velocity_from_rc100[2]{};
 struct ControlItemVariables {
   uint8_t heart_beat;
   bool debug_mode, is_connect_ros2_node;
   int32_t cmd_vel_linear[3], cmd_vel_angular[3];
+  int32_t present_position[2], present_velocity[2], present_current[2];
+  bool motor_torque_enable_state;
 };
 const uint8_t DXL_ERR_ACCESS = 7;
 bool motors_connected = true;
@@ -25,18 +28,35 @@ bool get_connection_state_with_ros2_node() { return control_items.is_connect_ros
 
 int main() {
   uint8_t error = 0;
-  assert(!accept_axis_write(linear_at_ms, 2, error) && error == DXL_ERR_ACCESS);
+  assert(!accept_axis_write(WheelAxis::Linear, 2, error) && error == DXL_ERR_ACCESS);
   control_items.is_connect_ros2_node = true;
   control_items.heart_beat = 1;
   now = UINT32_MAX - 60;
-  assert(accept_axis_write(linear_at_ms, 0, error));
-  assert(accept_axis_write(angular_at_ms, 0, error));
+  assert(accept_axis_write(WheelAxis::Linear, 0, error));
+  assert(accept_axis_write(WheelAxis::Angular, 0, error));
   assert(!wheels_armed);
-  wheels_armed = true;  // Inject initial permission only in this host test.
+  assert(!request_wheel_review());
+  record_wheel_output(true);
+  const WheelReading wheel{true, 0, 0, 0};
+  for (int i = 0; i < 4; ++i) {
+    now += 20;
+    observe_wheels(now, wheel, wheel);
+    if (i < 3) assert(!request_wheel_review());
+  }
+  const auto review = request_wheel_review();
+  assert(review && approve_wheels_locally(review, true));
+  ++now;
+  assert(accept_axis_write(WheelAxis::Linear, 0, error));
+  assert(accept_axis_write(WheelAxis::Angular, 0, error));
+  finish_wheel_packet();
+  ++now;
+  assert(accept_axis_write(WheelAxis::Linear, 2, error));
+  assert(accept_axis_write(WheelAxis::Angular, 0, error));
   goal_velocity[0] = goal_velocity_from_cmd[0] = .02f;
+  finish_wheel_packet();
   assert(enforce_wheel_guard(now + 99));
   now += 100;
-  assert(!accept_axis_write(angular_at_ms, 3, error));
+  assert(!accept_axis_write(WheelAxis::Angular, 3, error));
   assert(!wheels_armed && goal_velocity_from_cmd[0] == 0 && goal_velocity[0] == 0);
 }
 #else
@@ -63,7 +83,6 @@ struct {
 void update_imu(uint32_t) {}
 void update_times(uint32_t) {}
 void update_gpios(uint32_t) {}
-void update_motor_status(uint32_t) {}
 void update_battery_status(uint32_t) {}
 void update_analog_sensors(uint32_t) {}
 void update_joint_status(uint32_t) {}
@@ -74,6 +93,29 @@ struct {
 struct Model { float wheel_separation = .287f; } model;
 const Model *p_tb3_model_info = &model;
 struct {
+  // Failure leaves the preceding control-table values intact.
+  bool position_ok = true, velocity_ok = true;
+  int32_t position = 0, velocity = 0;
+  unsigned position_reads = 0, velocity_reads = 0;
+  bool read_present_position(int32_t &left, int32_t &right) {
+    ++position_reads;
+    if (!position_ok) return false;
+    left = position;
+    right = -position;
+    return true;
+  }
+  bool read_present_velocity(int32_t &left, int32_t &right) {
+    ++velocity_reads;
+    if (!velocity_ok) return false;
+    left = velocity;
+    right = -velocity;
+    return true;
+  }
+  bool read_present_current(int16_t &left, int16_t &right) {
+    left = right = 0;
+    return true;
+  }
+  bool get_torque() { return true; }
   bool deliver = true;
   uint32_t attempted_at = 0;
   bool tried_motion = false, moving = false;
@@ -119,6 +161,7 @@ void assert_locked() {
   for (const auto value : goal_velocity_from_cmd) assert(value == 0);
   for (const auto value : goal_velocity) assert(value == 0);
 }
+#include "rearm_cases.inc"
 #endif
 
 int main(int argc, char **argv) {
@@ -127,6 +170,24 @@ int main(int argc, char **argv) {
   const uint32_t phase = argc == 3 ? std::stoul(argv[2]) : 0;
   assert(phase < INTERVAL_MS_TO_CONTROL_MOTOR);
   const uint32_t start = test == "wrap" ? UINT32_MAX - 60 : 3;
+#ifdef CANDIDATE
+  const bool rearm_case = test.find("rearm_") == 0;
+  if (test != "boot" && !rearm_case) {
+    // Qualify the legacy 3 ms traces before rollover, without starting the
+    // upstream loop's phase timers. The rearm cases use actual run() calls.
+    now = start - 85;
+    set_connection_state_with_ros2_node(true);
+    control_items.heart_beat = 255;
+    zero();
+    record_wheel_output(true);
+    const WheelReading stopped_wheel{true, 0, 0, 0};
+    for (unsigned i = 0; i < 4; ++i) {
+      now += 20;
+      observe_wheels(now, stopped_wheel, stopped_wheel);
+    }
+    assert(approve_wheels_locally(request_wheel_review(), true));
+  }
+#endif
   control_items.heart_beat = 1;
   step(start - 2);
   step(start - 1);
@@ -134,14 +195,22 @@ int main(int argc, char **argv) {
   step(start, zero);
   assert(control_items.is_connect_ros2_node);
 #ifdef CANDIDATE
-  assert_locked();
   if (test == "boot") {
-    step(20, reject_motion);
+    assert_locked();
+    // Keep clearing stale goals on every locked loop, even with a healthy link.
+    goal_velocity[0] = goal_velocity_from_cmd[1] = .03f;
+    step(20);
     assert_locked();
     assert(!motor_driver.tried_motion);
+    step(21, reject_motion);
+    assert_locked();
     return 0;
   }
-  wheels_armed = true;  // Test fixture, never a board or protocol operation.
+  if (rearm_case) {
+    check_rearm(test);
+    return 0;
+  }
+  assert(wheels_armed);
 #endif
   step(start, motion);
   step(test == "wrap" ? start + 20 : 20 + phase);
@@ -184,12 +253,18 @@ int main(int argc, char **argv) {
     assert(!motor_driver.tried_motion);
     return 0;
   }
-  if (test == "heartbeat_only" || test == "silence" || test == "linear_only" ||
-      test == "angular_only" || test == "wrap" || test == "failed_delivery" ||
-      test == "late_loop" || test == "deadline_write") {
-    if (test == "heartbeat_only") ++control_items.heart_beat;
+  if (test == "linear_only" || test == "angular_only") {
     if (test == "linear_only") step(53, [] { assert(write_axis(ADDR_CMD_VEL_LINEAR_X, 2)); });
-    if (test == "angular_only") step(53, [] { assert(write_axis(ADDR_CMD_VEL_ANGULAR_Z, 3)); });
+    else step(53, [] { assert(write_axis(ADDR_CMD_VEL_ANGULAR_Z, 3)); });
+    assert_locked();
+    assert(motor_driver.attempted_at == 53 && !motor_driver.tried_motion);
+    step(73, reject_motion);
+    assert(!motor_driver.moving);
+    return 0;
+  }
+  if (test == "heartbeat_only" || test == "silence" || test == "wrap" ||
+      test == "failed_delivery" || test == "late_loop" || test == "deadline_write") {
+    if (test == "heartbeat_only") ++control_items.heart_beat;
     step(start + 99);
     assert(wheels_armed && motor_driver.moving);
     if (test == "failed_delivery") motor_driver.deliver = false;

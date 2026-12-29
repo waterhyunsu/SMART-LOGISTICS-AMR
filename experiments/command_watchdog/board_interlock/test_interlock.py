@@ -52,6 +52,12 @@ def upstream(folder, cpp, header, variant):
                 '    case ADDR_MODEL_INFORM:'),
         section('    case ADDR_CMD_VEL_LINEAR_X:', '    case ADDR_PROFILE_ACC_L:'),
         '  }\n  (void)dxl_err_code;\n}',
+        # The pinned status updater assigns pre_time_dxl without using it.
+        # Keep the upstream body intact and limit the diagnostic to this function.
+        '#pragma GCC diagnostic push',
+        '#pragma GCC diagnostic ignored "-Wunused-but-set-variable"',
+        section('void update_motor_status(uint32_t interval_ms)\n{'),
+        '#pragma GCC diagnostic pop',
         section('void TurtleBot3Core::run()'),
     ]
     (folder / 'upstream.inc').write_text('\n'.join(snippets) + '\n')
@@ -93,3 +99,25 @@ def test_latched(probes, case):
 @pytest.mark.parametrize('phase', range(20))
 def test_heartbeat_expiry_at_each_motor_phase(probes, phase):
     subprocess.run([probes[1], 'phase', str(phase)], timeout=3, check=True)
+
+
+@pytest.mark.parametrize('case', [
+    'approved', 'no_new_beat', 'one_axis', 'no_output', 'failed_output',
+    'lost_motor', 'lost_link', 'left_missing', 'right_missing', 'left_speed',
+    'right_speed', 'left_goal', 'right_goal', 'creep', 'counter_extremes',
+    'duplicate', 'future', 'before_output', 'stale_read', 'stale_output',
+    'stale_axis', 'stale_review', 'stale_heartbeat', 'rejected_motion',
+    'no_independent_stop', 'wrong_review', 'debug', 'rc100', 'button',
+    'before_motion', 'before_motion_timeout', 'residual_register',
+    'delayed_approval', 'after_link_loss', 'held_approval',
+    'missing_zero', 'same_tick_zero', 'half_zero', 'split_zero',
+    'normal_stop', 'after_normal_stop', 'turn_transition', 'inactive_motion',
+    'linear_y', 'linear_z', 'angular_x', 'angular_y',
+    'stale_start', 'overlap', 'first_linear', 'first_angular', 'duplicate_axis',
+    'pair_expiry', 'finish_expiry', 'pair_fresh', 'partial_stop',
+    'read_review_position', 'read_review_velocity', 'read_grant_position',
+    'read_grant_velocity', 'read_motion_position', 'read_motion_velocity',
+    'read_motion_both', 'read_success_alone',
+])
+def test_rearm(probes, case):
+    subprocess.run([probes[1], 'rearm_' + case], timeout=3, check=True)
