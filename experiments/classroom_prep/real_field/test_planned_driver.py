@@ -290,6 +290,7 @@ class ExecutingRun(Run):
 
     def __init__(self, file):
         self.calls = []
+        self.stops = []
         super().__init__(file)
 
     def preflight(self, beat):
@@ -299,6 +300,14 @@ class ExecutingRun(Run):
     def exchange(self, beat):
         self.calls.append(('live', self.nav.state, beat.seq))
         return super().exchange(beat)
+
+    def revoke(self, goal_id):
+        self.stops.append(('revoke', goal_id))
+        super().revoke(goal_id)
+
+    def stopped(self, binding, seq):
+        self.stops.append(('stop', seq))
+        return super().stopped(binding, seq)
 
 
 @pytest.fixture
@@ -321,6 +330,42 @@ def test_bind_and_pending_take_only_stationary_receipts(staged):
     staged.tick((.03, 0.))
     assert staged.calls[2:] == [('live', 'active', 3), ('live', 'active', 4)]
     assert staged.state() == 'NAVIGATING' and staged.driver.moving
+
+
+@pytest.mark.parametrize('order', ['terminal', 'zero', 'cancel'])
+def test_terminal_drives_one_board_read_per_owner_tick(staged, order):
+    """Revocation alone writes zero but cannot publish the next board group."""
+    staged.begin()
+    staged.tick()
+    staged.tick((.03, 0.))
+    assert staged.beat.seq == 3
+    if order == 'cancel':
+        staged.owner.cancel('id')
+        staged.nav.state = 'canceled'
+    elif order == 'terminal':
+        staged.nav.state = 'aborted'
+    staged.tick()
+    assert staged.stops == [('revoke', staged.gid), ('stop', 4)]
+    assert not staged.released
+    if order == 'zero':
+        staged.nav.state = 'aborted'
+    staged.tick()
+    assert staged.stops == [('revoke', staged.gid), ('stop', 4), ('stop', 5)]
+    assert not staged.released and staged.beat.seq == 3
+
+
+@pytest.mark.parametrize('fault', ['missing', 'stale', 'wrong_seq'])
+def test_invalid_first_terminal_stop_holds_immediately(staged, fault):
+    staged.begin()
+    staged.tick()
+    staged.nav.state = 'aborted'
+    staged.change = lambda r: {
+        'missing': None, 'stale': replace(r, stamp=staged.t-.18),
+        'wrong_seq': replace(r, seq=r.seq-1),
+    }[fault]
+    staged.tick()
+    assert staged.revoked and staged.nav.canceled and staged.state() == 'REVIEW'
+    assert not staged.released and staged.beat.seq == 2
 
 
 @pytest.mark.parametrize('case', ['missing', 'stale', 'foreign', 'confirmed'])

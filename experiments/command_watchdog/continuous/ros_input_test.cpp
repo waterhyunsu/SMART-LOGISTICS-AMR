@@ -33,10 +33,13 @@ void revoked_lease() {
   registers[148] = 1;
   const auto byte = [&](int address) {return registers.at(address);};
   lease.check(byte, std::nullopt, false, {});
+  CHECK(!lease.expired());
   registers[19] = 42;
   registers[15] = 1;
   lease.check(byte, 42, false, {1,1});
-  lease.check(byte, 42, true, {});
+  // Stopping observations and a healthy echo cannot substitute for expiry.
+  for (int i=0; i<60; ++i) lease.check(byte, 42, true, {});
+  CHECK(!lease.expired());
   registers[15] = 0;
   invalid([&]{lease.check(byte, 42, false, {});});
   invalid([&]{lease.check(byte, 42, true, {0,1});});
@@ -46,8 +49,11 @@ void revoked_lease() {
     invalid([&]{lease.check(byte, 42, true, {});});
     registers[i] = 0;
   }
+  CHECK(!lease.expired());
   lease.check(byte, 42, true, {});
+  CHECK(lease.expired());
   lease.check(byte, 42, true, {});
+  CHECK(lease.expired());
   registers[15] = 1;
   invalid([&]{lease.check(byte, 42, true, {});});
   invalid([&]{lease.check(byte, 42, false, {});});

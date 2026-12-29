@@ -44,7 +44,8 @@ using FieldCheck = std::function<std::string(const std::string &,uint64_t)>;
 
 template<class Device, class Observe, class Refresh>
 bool serve_leg(int fd, const std::string & mode, Device & device,
-               const Binding & sources, const LegPlan & leg, Observe observe, Refresh refresh, FieldCheck verify = {}) {
+               const Binding & sources, const LegPlan & leg, Observe observe, Refresh refresh,
+               FieldCheck verify = {}, std::function<bool()> lease_expired = {}) {
   using Worker = LegWorker<Device>;
   std::unique_ptr<Worker> worker;
   auto fail = [&] {
@@ -60,7 +61,8 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
   const auto limit = estimate_leg(leg);
   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_SEQPACKET ||
       getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &family, &size) || family != AF_UNIX ||
-      (mode != "BENCH" && mode != "REAL") || !limit || sources.goal != leg.goal_id)
+      (mode != "BENCH" && mode != "REAL") || (mode == "REAL" && (!verify || !lease_expired)) ||
+      !limit || sources.goal != leg.goal_id)
     return fail();
   bool bound = false, revoked = false, confirmed = false;
   uint64_t sequence = 0, parked = 0;
@@ -102,6 +104,9 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
         continue;
       }
       if (op == "release" && in.eof() && revoked && confirmed && seq == sequence) {
+        // Wheel confirmation alone cannot retire the REAL reservation. Require
+        // the SDK's post-stop observation, even if the supervisor waited.
+        if (mode == "REAL" && !lease_expired()) return fail();
         if (verify && !verify(op,seq).empty()) return fail();
         auto r = release_snapshot(*worker, last_read, [] {return local_time().mono;},
           [] {std::this_thread::sleep_for(std::chrono::microseconds(250));});

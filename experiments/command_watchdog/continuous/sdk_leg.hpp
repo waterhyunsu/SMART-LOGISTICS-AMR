@@ -12,6 +12,8 @@ namespace moveit_guard::continuous {
 class BoardLease {
   bool expired_ = false;
 public:
+  bool expired() const { return expired_; }
+
   template<class Byte>
   void check(Byte byte, std::optional<uint8_t> sent, bool confirmed_stop,
              const std::array<int32_t,2> & velocity) {
@@ -40,7 +42,7 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
     std::optional<uint8_t> sent;
     uint8_t next=0;
     BoardLease lease;
-    const bool field = mode=="REAL" && verify;
+    const bool field = mode=="REAL";
     return serve_leg(fd, mode, sdk, binding, plan, [&](uint64_t seq, bool stopping, bool confirmed) {
       if (sdk.guard_fault.load()) throw std::runtime_error("SDK fault");
       const auto started = local_time();
@@ -71,7 +73,7 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
       if (!refreshed || sdk.guard_fault.load()) return false;
       sent=next;
       return true;
-    }, std::move(verify));
+    }, std::move(verify), [&lease] {return lease.expired();});
   } catch (...) {
     shutdown(fd, SHUT_RDWR);
     return false;

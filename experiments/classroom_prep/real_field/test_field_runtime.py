@@ -179,7 +179,8 @@ def test_motor_grant_needs_ticket_plan_and_device_acceptance(rig, device, fault)
     assert rig.revoked and rig.nav.canceled and rig.state() == 'REVIEW'
 
 
-def test_control_session_accepts_new_plan_but_never_extends_cap(rig):
+@pytest.mark.parametrize('terminal_first', [False, True])
+def test_control_session_accepts_new_plan_but_never_extends_cap(rig, terminal_first):
     rig.start()
     leg = rig.bound.leg
     for i in range(math.ceil(1.029/.0015)):
@@ -192,8 +193,14 @@ def test_control_session_accepts_new_plan_but_never_extends_cap(rig):
                 rig.stamp(pose)
             plan = rig.goal, rig.stamp(rig.path), PLANNER
         rig.issue(.03, replan=plan)
+    rig.stopped = Mock(wraps=rig.stopped)
     rig.update(x=1.029)
+    if terminal_first:
+        rig.nav.state = 'succeeded'
     rig.issue()
+    # The owner cannot get another sensor tuple from the device until a
+    # stop transaction reads the board. A bare revoke has no such receipt.
+    rig.stopped.assert_called_once_with(rig.bound, rig.beat.seq+1)
     assert rig.revoked and not rig.released
     assert rig.beat.binding.leg == leg and leg.distance_m == pytest.approx(1.029*1.1)
     rig.nav.state = 'succeeded'

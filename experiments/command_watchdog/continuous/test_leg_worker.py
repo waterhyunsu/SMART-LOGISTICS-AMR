@@ -64,6 +64,50 @@ def worker(tmp_path_factory):
     return compile_test(tmp_path_factory.mktemp('worker'), 'leg_worker_test.cpp', *jazzy())
 
 
+@pytest.mark.parametrize('case,last', [
+    ('expiry', 28), ('stuck', 105), ('early', 5), ('reconnect', 28),
+    ('premature', 6), ('bench', 6),
+])
+def test_lease_release(worker, case, last):
+    """Exercise the real socket handoff with a memory-only board and zero output."""
+    from experiments.classroom_prep.real_field.budget_bench import estimate
+
+    mode = 'BENCH' if case == 'bench' else 'REAL'
+    goal, plan, gid = '01'+'00'*15, '02'+'00'*15, (b'n'*16).hex()
+    distance, duration = estimate(1.2)
+    host, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    with host, child, subprocess.Popen([worker, 'lease-'+case], stdin=child) as proc:
+        child.close()
+        host.settimeout(2.)
+
+        def request(msg):
+            host.sendall(msg.encode())
+            return host.recv(512).decode()
+
+        bind = f'bind {mode} {goal} {gid} {plan} synthetic 1.2 {distance} {duration}'
+        assert request(bind) == f'bound {mode}'
+        if mode == 'REAL':
+            assert request('preflight 1') == 'ready'
+        for seq in (1, 2):
+            time.sleep(.02)
+            assert request(f'tick {seq} {time.monotonic_ns()} 1.2').startswith(f'pending {seq} ')
+        host.sendall(b'revoke')
+        # Four fresh wheel samples confirm the stop on read 6. The stuck
+        # case keeps delivering valid wheel evidence for over two seconds.
+        for seq in range(3, last+1):
+            time.sleep(.02)
+            reply = request(f'stop {seq}')
+            if seq == last and case in ('early', 'reconnect'):
+                assert reply == ''
+                break
+            state = 'confirmed' if seq >= 6 else 'pending'
+            assert reply.startswith(f'{state} {seq} ')
+        else:
+            expected = 'released' if case in ('expiry', 'bench') else ''
+            assert request(f'release {last}') == expected
+        assert proc.wait(timeout=2) == (0 if case in ('expiry', 'bench') else 3)
+
+
 def jazzy():
     names = ('action_msgs unique_identifier_msgs geometry_msgs nav_msgs sensor_msgs std_msgs '
              'builtin_interfaces rmw rcutils rosidl_runtime_cpp rosidl_runtime_c '
