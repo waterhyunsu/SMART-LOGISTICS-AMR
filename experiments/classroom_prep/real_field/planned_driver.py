@@ -56,6 +56,13 @@ class Watchdog(Protocol):
     def release(self, binding: Binding) -> bool: ...
 
 
+class ExecutingWatchdog(Watchdog, Protocol):
+    """Before an executing goal, inspect fresh stationary data without arming."""
+    requires_executing: bool
+
+    def preflight(self, heartbeat: Heartbeat) -> Feedback: ...
+
+
 class PlannedDriver:
     """One owner and one watchdog. A failed transaction cannot be retried."""
 
@@ -66,6 +73,10 @@ class PlannedDriver:
             from .field_clearance import SweptClearance
             if type(free_segment) is not SweptClearance:
                 raise ValueError('REAL needs reconciled dynamic clearance')
+        self._requires_executing = getattr(port, 'requires_executing', False)
+        if (type(self._requires_executing) is not bool or
+                self._requires_executing and not callable(getattr(port, 'preflight', None))):
+            raise ValueError('expected a stationary preflight endpoint')
         self._sweep = free_segment
         self.mode, self._port, self._clock = port.mode, port, clock
         self.monitor = LegMonitor(free_segment)
@@ -76,6 +87,7 @@ class PlannedDriver:
         self._observer = self._binding = self._heartbeat = self._feedback = None
         self._odom = self._pose = None
         self._seq = 0
+        self._live = False
         self._revoked = self._failed = self.moving = False
 
     def _fail(self):
@@ -126,7 +138,8 @@ class PlannedDriver:
         self._binding = Binding(leg, status_gid)
         if self._port.bind(self._binding) is not True:
             return self._fail()
-        return self.advance()
+        # The UUID is reserved, but Nav2 has not received the goal yet.
+        return self.advance(executing=False)
 
     def _accept(self, report, *, stopping):
         last = self._feedback
@@ -153,20 +166,30 @@ class PlannedDriver:
         self._feedback = report
         return True
 
-    def advance(self):
+    def advance(self, *, executing=False):
         if (self._failed or self._revoked or not self._binding or self._port.mode != self.mode
                 or not self._heartbeat or not self.monitor.current(self._clock())):
             return self._fail()
         stamp, issued = self._heartbeat
+        if (type(executing) is not bool or
+                getattr(self._port, 'requires_executing', False) is not self._requires_executing):
+            return self._fail()
+        inspect = self._requires_executing and not executing
+        if self._requires_executing and ((inspect and self._live) or (not self._live and any(issued))):
+            return self._fail()
         if any(issued):
             self.moving = True
         self._heartbeat = None
         self._seq += 1
         beat = Heartbeat(self._binding, self._seq, stamp, self.monitor.remaining, issued)
-        if not self._accept(self._port.exchange(beat), stopping=False):
+        # Preflight consumes a sequence and the same freshness budget as live
+        # exchange. Never forward it to a worker requiring EXECUTING evidence.
+        poll = self._port.preflight if inspect else self._port.exchange
+        if not self._accept(poll(beat), stopping=False):
             return False
         if self._feedback.stamp < stamp or not self.current():
             return self._fail()
+        self._live = not inspect
         return True
 
     def current(self):

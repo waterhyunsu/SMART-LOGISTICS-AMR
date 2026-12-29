@@ -391,10 +391,14 @@ class FieldNavigation:
     def _finish(self, state):
         ticket = self._ticket
         if self._finished is None:
+            self._finished, self._terminal = self._clock(), state
             if not self._revoked:
                 self._driver.revoke(ticket.goal_uuid)
                 self._revoked = True
-            self._finished, self._terminal = self._clock(), state
+                # Revoke requests zero but publishes no new board group. Start
+                # the first stop read now. If already revoked, _progress did it.
+                if self._planned and (not self._driver.observe_stop() or not self._fresh()):
+                    self._hold()
             return
         obs = self._obs
         # Keep the existing 2 s deadline to see an idle handoff. Allow up to
@@ -473,7 +477,8 @@ class FieldNavigation:
             self._early_zero = self._clock()
             return self._driver.observe_stop()
         return ((state == 'active' or not any(plan.frame.command))
-                and self._fresh() and self._driver.advance() and self._fresh())
+                and self._fresh() and self._driver.advance(executing=state == 'active')
+                and self._fresh())
 
     def step(self, observation, *, plan=None):
         """One serialized ROS owner tick. Keep polling even on loss for late cancellation."""

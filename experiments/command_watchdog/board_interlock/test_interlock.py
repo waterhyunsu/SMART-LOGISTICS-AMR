@@ -1,0 +1,142 @@
+"""No device access. Apply the candidate only to a pinned temporary source copy."""
+
+from hashlib import sha256
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+
+HERE = Path(__file__).resolve().parent
+CPP = Path('src/turtlebot3/turtlebot3.cpp')
+HEADER = Path('include/turtlebot3/turtlebot3.h')
+
+
+def pinned(path, digest):
+    text = path.read_text(encoding='utf-8')  # Normalize CRLF.
+    if sha256(text.encode()).hexdigest() != digest:
+        raise ValueError(f'Unexpected OpenCR source: {path.name}')
+    return text
+
+
+def compile_probe(folder, variant):
+    binary = folder / variant
+    flags = ['-std=c++17', '-DCANDIDATE'] if variant == 'HOST69' else ['-std=c++11']
+    subprocess.run([
+        'g++', *flags, '-Wall', '-Wextra', '-Werror', '-pedantic',
+        '-fsanitize=undefined', '-fno-sanitize-recover=all', '-D' + variant,
+        '-I', folder, '-I', HERE, HERE / 'probe.cpp', '-o', binary,
+    ], check=True)
+    return binary
+
+
+def test_guard_without_external_sources(tmp_path):
+    subprocess.run([compile_probe(tmp_path, 'GUARD_ONLY')], timeout=3, check=True)
+
+
+def upstream(folder, cpp, header, variant):
+    # Compile both versions of run() verbatim. Keep just the two relevant cases
+    # of the actual write callback. The host supplies decoded control items.
+    def section(start, end='\n}'):
+        pos = cpp.index(start)
+        return cpp[pos:cpp.index(end, pos) + (2 if end == '\n}' else 0)]
+
+    snippets = [
+        *header.splitlines()[39:41],
+        cpp.splitlines()[106],
+        'static bool get_connection_state_with_ros2_node();',
+        section('static ControlItemVariables control_items;', '/**'),
+        section('static bool connection_state_with_ros2_node = false;', '/**'),
+        section('void update_goal_velocity_from_3values(void)\n{'),
+        section('static void dxl_slave_write_callback_func(uint16_t item_addr,',
+                '    case ADDR_MODEL_INFORM:'),
+        section('    case ADDR_CMD_VEL_LINEAR_X:', '    case ADDR_PROFILE_ACC_L:'),
+        '  }\n  (void)dxl_err_code;\n}',
+        # The pinned status updater assigns pre_time_dxl without using it.
+        # Keep the upstream body intact and limit the diagnostic to this function.
+        '#pragma GCC diagnostic push',
+        '#pragma GCC diagnostic ignored "-Wunused-but-set-variable"',
+        section('void update_motor_status(uint32_t interval_ms)\n{'),
+        '#pragma GCC diagnostic pop',
+        section('void TurtleBot3Core::run()'),
+    ]
+    (folder / 'upstream.inc').write_text('\n'.join(snippets) + '\n')
+    return compile_probe(folder, variant)
+
+
+@pytest.fixture(scope='module')
+def probes(tmp_path_factory):
+    if not os.getenv('OPENCR_WAFFLE_SRC'):
+        pytest.skip('Set OPENCR_WAFFLE_SRC to the pinned turtlebot3_ros2 library')
+    root = Path(os.environ['OPENCR_WAFFLE_SRC'])
+    cpp = pinned(root / CPP,
+                 '60c2f9eb3fda9fc008970444eaf4de3c9e508cdd596efb5abb9cc1ae346201a1')
+    header = pinned(root / HEADER,
+                    'fa85d8ee0708cff37722e248c835879df7ff03b83528653495c8e7bf2182a8ca')
+    folder = tmp_path_factory.mktemp('board_guard')
+    stock = upstream(folder, cpp, header, 'STOCK')
+    target = folder / CPP
+    target.parent.mkdir(parents=True)
+    target.write_text(cpp)
+    subprocess.run(['git', 'apply', HERE / 'opencr.patch'], cwd=folder, check=True)
+    return stock, upstream(folder, target.read_text(), header, 'CANDIDATE')
+
+
+def test_stock_retains_goal_at_520ms(probes):
+    subprocess.run([probes[0], 'fast'], timeout=3, check=True)
+
+
+@pytest.mark.parametrize('case', [
+    'expiry_during_read', 'read_fault_before_packet',
+    'expiry_during_send', 'before_expiry', 'failed_once', 'expired_zero_failed',
+    'between_ticks', 'between_ticks_partial', 'between_ticks_no_link',
+    'between_ticks_bus_fault',
+    'boot', 'healthy', 'silence', 'heartbeat_only', 'linear_only', 'angular_only',
+    'fast', 'late', 'deadline_heartbeat', 'deadline_write', 'late_loop',
+    'debug', 'button', 'rc100', 'motor_link', 'failed_delivery', 'active_bus_fault', 'wrap',
+])
+def test_latched(probes, case):
+    # A fresh process resets the static firmware timers for each trace.
+    subprocess.run([probes[1], case], timeout=3, check=True)
+
+
+@pytest.mark.parametrize('phase', range(20))
+def test_heartbeat_expiry_at_each_motor_phase(probes, phase):
+    subprocess.run([probes[1], 'phase', str(phase)], timeout=3, check=True)
+
+
+@pytest.mark.parametrize('case', [
+    'approved', 'no_new_beat', 'one_axis', 'no_output', 'failed_output',
+    'lost_motor', 'lost_link', 'left_missing', 'right_missing', 'left_speed',
+    'right_speed', 'left_goal', 'right_goal', 'creep', 'counter_extremes',
+    'duplicate', 'future', 'before_output', 'stale_read', 'stale_output',
+    'stale_axis', 'stale_review', 'stale_heartbeat', 'rejected_motion',
+    'no_independent_stop', 'wrong_review', 'debug', 'rc100', 'button',
+    'before_motion', 'before_motion_timeout', 'residual_register',
+    'delayed_approval', 'after_link_loss', 'held_approval',
+    'missing_zero', 'same_tick_zero', 'half_zero', 'split_zero',
+    'normal_stop', 'after_normal_stop', 'turn_transition', 'inactive_motion',
+    'linear_y', 'linear_z', 'angular_x', 'angular_y',
+    'stale_start', 'overlap', 'first_linear', 'first_angular', 'duplicate_axis',
+    'pair_expiry', 'finish_expiry', 'pair_fresh', 'partial_stop',
+    'read_review_position', 'read_review_velocity', 'read_grant_position',
+    'read_grant_velocity', 'read_motion_position', 'read_motion_velocity',
+    'read_motion_both', 'read_success_alone',
+])
+def test_rearm(probes, case):
+    subprocess.run([probes[1], 'rearm_' + case], timeout=3, check=True)
+
+
+@pytest.fixture(scope='module')
+def host69(probes):
+    # probes leaves the pinned, patched upstream.inc in the private build directory.
+    return compile_probe(probes[1].parent, 'HOST69')
+
+
+@pytest.mark.parametrize('case', [
+    'short', 'lost_sample', 'no_local_event', 'no_independent_stop',
+    'missing_post_zero', 'expired_review', 'motion_then_loss',
+])
+def test_host69_board_approval(host69, case):
+    subprocess.run([host69, case], timeout=3, check=True)

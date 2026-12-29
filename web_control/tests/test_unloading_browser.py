@@ -141,4 +141,16 @@ def test_unloading_alerts_follow_only_current_server_event(db_path, mock_a, path
             send(None)
             pw.expect(alert).to_be_hidden()
             pw.expect(button).to_be_enabled()
+            # 칸이 비어도 인계가 끝난 것은 아니다. 확인 전까지 새 경보 없이 행동을 안내한다.
+            hint = page.locator("#now-action" if path == "/" else "#sub")
+            for _ in range(2):
+                send(None)
+                pw.expect(hint).to_contain_text("하역 확인을 눌러 주세요")
+                pw.expect(hint).to_be_in_viewport(ratio=1)
+                pw.expect(button).to_be_in_viewport(ratio=1)
+                pw.expect(popup).to_be_hidden()
+            slots["occupied"][slot - 1] = None
+            send(None)
+            pw.expect(button).to_be_disabled()
+            pw.expect(hint).not_to_contain_text("하역 확인을 눌러 주세요")
             assert not writes and goal["step_id"] not in mock_a.handoff_accept_count

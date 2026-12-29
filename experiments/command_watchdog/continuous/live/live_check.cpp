@@ -15,6 +15,7 @@ int main() {
   }
   std::cout<<"streams="<<input.streams()<<" groups="<<input.groups<<" scans="<<input.scans
            <<" post_only="<<input.post_only<<" other="<<input.mixed_or_other
+           <<" post_boundary_points="<<input.post_boundary_points<<" other_points="<<input.other_points
            <<" startup_partial="<<input.startup_partial<<" failed="<<input.failed()<<" blocked="<<input.blocked()<<" authorized=false\n";
   rclcpp::shutdown();
   return input.failed() || !input.groups || !input.scans || input.streams()!=6 ? 1 : 0;

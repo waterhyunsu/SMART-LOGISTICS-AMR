@@ -99,6 +99,42 @@ struct TestSDK {
   }
 };
 
+// Memory-only release test. No SDK, DDS, PTY or physical outputs. The fixture
+// provides five idle and two approved zero ticks, then a stop sample per read.
+struct LeaseSDK : TestSDK {
+  int reads=0, beats=0, fault_zeros=0;
+  std::string scenario;
+  explicit LeaseSDK(const std::string & name) : scenario(name) {
+    const int32_t voltage=1220;
+    std::memcpy(image.data()+42,&voltage,sizeof(voltage));
+    image[148]=image[149]=1;
+  }
+  void read_data_set() {
+    const uint32_t stamp=20*++reads;
+    std::memcpy(image.data()+10,&stamp,sizeof(stamp));
+    // The last heartbeat follows read 7. Drop the link at 500 ms,
+    // unless we are testing premature loss or a permanently high bit.
+    if (reads==10 && scenario=="early") image[15]=0;
+    if (reads==32 && scenario!="stuck") image[15]=0;
+    if (reads==33 && scenario=="reconnect") image[15]=1;
+  }
+  template<class F> void heartbeat_if(F allow, uint8_t counter) {
+    if (allow()) {
+      CHECK(reads==6+beats);
+      ++beats;
+      image[19]=counter;
+      image[15]=1;
+    }
+  }
+  template<class Select> bool write_guarded(Select select) {
+    std::array<uint8_t,24> data{};
+    select(data.data());
+    CHECK(std::all_of(data.begin(),data.end(),[](uint8_t byte){return !byte;}));
+    if (guard_fault) ++fault_zeros;
+    return true;
+  }
+};
+
 #endif
 
 Input synthetic(ros_input::NavFrame & receiver, const ros_input::BoardRead & board,
@@ -404,6 +440,21 @@ int main(int argc, char **argv) {
     TestSDK sdk({name, 200, 1000000, 2.0f});
     sdk.init_read_memory(10, 172);
 #else
+    const std::string test(argv[1]);
+    if (test.rfind("lease-",0)==0) {
+      LeaseSDK board(test.substr(6));
+      const bool bench=board.scenario=="bench";
+      FieldCheck verify;
+      if (!bench) verify=[](const std::string & op,uint64_t) {return op=="preflight" ? "ready" : "";};
+      const bool ok=serve_sdk_leg(0,bench ? "BENCH" : "REAL",board,sources,leg,
+        [](auto & receiver, const auto & frame, uint64_t seq, bool stopping) {
+          return synthetic(receiver,frame,seq,!stopping);
+        },std::move(verify));
+      CHECK(board.beats==(board.scenario=="unapproved" ? 0 : 2));
+      CHECK(board.guard_fault.load()==!ok);
+      CHECK(board.fault_zeros==(ok ? 0 : 1));
+      return ok ? 0 : 3;
+    }
     TestSDK sdk;
 #endif
     const bool slow = std::string(argv[1]) == "slow-link";

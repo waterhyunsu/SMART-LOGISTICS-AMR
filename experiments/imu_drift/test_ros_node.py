@@ -144,6 +144,8 @@ def test_live_node_discards_old_and_future_backlog():
     node.resolve_topic_name.side_effect = lambda topic: topic
     node.get_clock().now().nanoseconds = 10_500_000_000
     ros_node.connect(node)
+    # Logger cold-start must finish before we have to consume real samples.
+    node.get_logger().info.assert_called_once()
     callbacks = [c.args[2] for c in node.create_subscription.call_args_list]
     out = []
     node.create_publisher.return_value.publish.side_effect = out.append
@@ -151,6 +153,7 @@ def test_live_node_discards_old_and_future_backlog():
         for cb, msg in zip(callbacks, sample(ns)):
             cb(msg)
     assert [m.header.stamp.nanosec for m in out] == [495_000_000]
+    node.get_logger().info.assert_called_once()
 
 
 def test_health_signals_no_input_and_stale_output(monkeypatch):

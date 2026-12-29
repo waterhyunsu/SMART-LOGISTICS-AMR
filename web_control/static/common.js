@@ -251,6 +251,13 @@ function judgeHandoff(snap, { wsConnected, submitting = false, requireSensors = 
 // 적재·하역 대기인데 도착 뒤 센서 표본을 아직 못 받음 (A bag_slots.observed_after_arrival === false) — 필드가 없으면 판단하지 않음
 const notObserved = (j, a) => j?.phase === 'arrived' && a?.bag_slots?.observed_after_arrival === false;
 
+// 센서가 아는 것은 칸이 비었다는 사실뿐이다. 실제 인계는 직원이 확인한다.
+function needsDropoffConfirmation(j) {
+  const tile = j.tiles?.[j.target - 1];
+  return j.canConfirm && j.step?.kind === 'DROPOFF' && tile?.occ === false &&
+    tile.job === j.step.job_id && j.a.bag_slots.observed_after_arrival === true;
+}
+
 // 경과 시간과 단계는 A가 결정한다. 이전 목표나 복구 중인 화면에는 안내를 남기지 않는다.
 function currentUnloadingAlert(j) {
   const { a, goal, step, target, tiles } = j;

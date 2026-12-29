@@ -3,6 +3,7 @@
 #pragma once
 #include "leg_worker.hpp"
 #include <memory>
+#include <functional>
 #include <poll.h>
 #include <sstream>
 #include <sys/socket.h>
@@ -37,9 +38,14 @@ std::optional<Receipt> release_snapshot(Worker & worker, int64_t last_read,
   }
 }
 
+// A separate local supervisor verifies each REAL transaction. A preflight
+// is a fresh stationary board read, never a worker poll or a motion sample.
+using FieldCheck = std::function<std::string(const std::string &,uint64_t)>;
+
 template<class Device, class Observe, class Refresh>
 bool serve_leg(int fd, const std::string & mode, Device & device,
-               const Binding & sources, const LegPlan & leg, Observe observe, Refresh refresh) {
+               const Binding & sources, const LegPlan & leg, Observe observe, Refresh refresh,
+               FieldCheck verify = {}, std::function<bool()> lease_expired = {}) {
   using Worker = LegWorker<Device>;
   std::unique_ptr<Worker> worker;
   auto fail = [&] {
@@ -55,10 +61,11 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
   const auto limit = estimate_leg(leg);
   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_SEQPACKET ||
       getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &family, &size) || family != AF_UNIX ||
-      (mode != "BENCH" && mode != "REAL") || !limit || sources.goal != leg.goal_id)
+      (mode != "BENCH" && mode != "REAL") || (mode == "REAL" && (!verify || !lease_expired)) ||
+      !limit || sources.goal != leg.goal_id)
     return fail();
   bool bound = false, revoked = false, confirmed = false;
-  uint64_t sequence = 0;
+  uint64_t sequence = 0, parked = 0;
   int64_t last_read = 0;
   try {
     for (;;) {
@@ -79,7 +86,7 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
             tag != mode || goal != link_hex(sources.goal) || gid != link_hex(sources.navigator) ||
             plan != link_hex(leg.plan_id) || revision != leg.revision || length != leg.planned_m ||
             distance != limit->distance_m || duration != limit->duration_s ||
-            !reply("bound " + mode)) return fail();
+            (verify && !verify("bind",0).empty()) || !reply("bound " + mode)) return fail();
         bound = true;
         continue;
       }
@@ -90,7 +97,17 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
       }
       uint64_t seq;
       if (!(in >> seq)) return fail();
+      if (verify && op == "preflight") {
+        if (worker || revoked || sequence || !in.eof() || !seq || seq != ++parked) return fail();
+        auto result = verify(op, seq);
+        if (result.empty() || !reply(result)) return fail();
+        continue;
+      }
       if (op == "release" && in.eof() && revoked && confirmed && seq == sequence) {
+        // Wheel confirmation alone cannot retire the REAL reservation. Require
+        // the SDK's post-stop observation, even if the supervisor waited.
+        if (mode == "REAL" && !lease_expired()) return fail();
+        if (verify && !verify(op,seq).empty()) return fail();
         auto r = release_snapshot(*worker, last_read, [] {return local_time().mono;},
           [] {std::this_thread::sleep_for(std::chrono::microseconds(250));});
         if (!r || r->sequence != seq || r->stop.state != StopState::confirmed ||
@@ -107,7 +124,8 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
       // Charge the board read and ROS join against the same 65 ms deadline.
       // A disconnect or queued revoke during observation must veto submission.
       const auto started = local_time().mono;
-      auto frame = observe(seq, revoked);
+      if (verify && (!parked || !verify(op,seq).empty())) return fail();
+      auto frame = observe(seq, revoked, confirmed);
       const auto now = local_time().mono;
       pollfd pending{fd, POLLIN, 0};
       if (poll(&pending, 1, 0) != 0 || now-started >= 65000000 ||
@@ -135,6 +153,12 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
       std::ostringstream out;
       out << (confirmed ? "confirmed " : "pending ") << seq << ' ' << stop.zero_ack_at
           << ' ' << last_read << ' ' << stop.checked_at;
+      if (verify) {
+        if (receipt->written_at < last_read || receipt->written_at > stop.checked_at)
+          return fail();
+        out << ' ' << receipt->written_at << ' ' << receipt->written.linear
+            << ' ' << receipt->written.angular;
+      }
       if (!reply(out.str())) return fail();
     }
   } catch (...) { return fail(); }

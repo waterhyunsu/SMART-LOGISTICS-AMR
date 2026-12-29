@@ -203,6 +203,7 @@ function renderNow(a, j, stale) {
     const hint = j.block ? `<p class="small err">${esc(j.block)}</p>`
       : notObserved(j, a) ? '<p class="small">도착 뒤 두 칸의 센서 상태를 확인하고 있습니다. 가방은 그대로 두세요.</p>'
       : j.waitSensor ? `<p class="small">${j.target}번 칸${j.step.kind === 'PICKUP' ? '에 가방을 넣어' : '에서 가방을 꺼내'} 주세요. 센서가 확인되면 버튼이 켜집니다.</p>`
+      : needsDropoffConfirmation(j) ? `<p><strong>${j.target}번 칸이 비었습니다.</strong> 수령인에게 전달한 뒤 <strong>하역 확인</strong>을 눌러 주세요.</p>`
       : j.tiles ? '' : `<p class="small">${j.step.kind === 'PICKUP' ? '가방을 실은 뒤' : '가방을 내린 뒤'} 누르세요 <span class="muted">(센서 미사용 · 수동 인계)</span></p>`;
     html = `${hint}<button class="confirm wide" data-handoff="${esc(j.step.step_id)}" ${j.canConfirm ? '' : 'disabled'}>${
       S.submitting || S.awaitingState ? '확인 중…' : j.waitSensor ? '센서 확인 대기' : `${slotTxt}${j.kind} 확인`}</button>

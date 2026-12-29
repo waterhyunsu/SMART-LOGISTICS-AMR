@@ -308,6 +308,14 @@ _POST_BANDS_1228 = (
 )
 
 
+def post_offset_mm_1228(angle: int, mm: int) -> int | None:
+    """Signed gap to the measured band on this bearing, positive beyond it."""
+    for _, start, end, low, high in _POST_BANDS_1228:
+        if start <= angle <= end:
+            return mm - min(high, max(low, mm))
+    return None
+
+
 def post_label_mm_1228(angle: int, mm: int) -> str | None:
     """Match one rounded return, without inferring visibility behind it."""
     for name, start, end, low, high in _POST_BANDS_1228:
@@ -415,8 +423,35 @@ def post_residuals_1228(scan: Scan) -> dict[int, str]:
         if any(abs(j-i) == 1 and scan.step <= ANGLE_DEG
                and abs(distance-scan.ranges[j]) <= .002001 for j in neighbours):
             result[i] = 'adjacent_similar_unverified'
+        elif post_offset_mm_1228(angle, round(distance * 1000)) == 1:
+            result[i] = 'outer_boundary_unverified'
         elif neighbours:
             result[i] = 'separate_return_unverified'
         else:
             result[i] = 'unexplained'
+    return result
+
+
+def compare_residuals_1229(windows):
+    """Count recurring residuals across disjoint, stationary sensor recordings.
+
+    Input maps recording names to {(rounded bearing, mm): hit count}. Only
+    compare adjacent bins, not chains. No inferred cause or clearance.
+    """
+    result = {}
+    for name, rows in windows.items():
+        if sum(rows is other for other in windows.values()) != 1:
+            raise ValueError('expected separate recordings')
+        repeated, isolated = {}, {}
+        for (angle, mm), count in rows.items():
+            if (not all(type(v) is int for v in (angle, mm, count))
+                    or not -180 <= angle <= 180 or not 0 <= mm <= 300 or count <= 0
+                    or post_offset_mm_1228(angle, mm) in (0, 1)):
+                raise ValueError('expected unmatched near samples outside the boundary')
+            match = any(
+                abs(wrap(angle - a)) <= 1 and abs(mm - r) <= 1
+                for key, other in windows.items() if key != name
+                for a, r in other)
+            (repeated if match else isolated)[angle, mm] = count
+        result[name] = repeated, isolated
     return result

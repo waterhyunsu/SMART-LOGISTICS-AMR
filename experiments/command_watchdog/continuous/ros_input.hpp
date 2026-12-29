@@ -125,7 +125,10 @@ inline Scan scan(const sensor_msgs::msg::LaserScan & msg, bool independently_cov
       declared < emitted-epsilon || declared > emitted+step+epsilon)
     throw std::invalid_argument("inconsistent scan geometry");
 
-  unsigned hits = 0, candidates = 0;
+  struct Band { int first, last, low_mm, high_mm; };
+  constexpr Band bands[] = {{-58,-54,155,165}, {56,59,162,163},
+                             {120,121,164,164}, {122,124,192,196}};
+  unsigned hits = 0, candidates = 0, boundary_hits = 0;
   bool has_data = false;
   for (size_t i = 0; i < n; ++i) {
     const float r = msg.ranges[i];
@@ -135,10 +138,14 @@ inline Scan scan(const sensor_msgs::msg::LaserScan & msg, bool independently_cov
       // Sensor-frame profile from recurring.post_labels_1228, not a free ray.
       const double a = std::nearbyint(std::remainder(msg.angle_min + i*step, turn)*360/turn);
       const double mm = std::nearbyint(double(r)*1000);
-      if ((a >= -58 && a <= -54 && mm >= 155 && mm <= 165) ||
-          (a >= 56 && a <= 59 && mm >= 162 && mm <= 163) ||
-          (a >= 120 && a <= 121 && mm == 164) ||
-          (a >= 122 && a <= 124 && mm >= 192 && mm <= 196)) ++candidates;
+      for (const auto & band : bands) {
+        if (a < band.first || a > band.last) continue;
+        if (mm >= band.low_mm && mm <= band.high_mm) ++candidates;
+        // Separate the next rounded mm outside a band for diagnosis.
+        // No angular widening and no allowance for closer obstacles.
+        else if (mm == band.high_mm + 1) ++boundary_hits;
+        break;
+      }
     }
     if (r > 0 && r >= msg.range_min && r <= msg.range_max) has_data = true;
   }
@@ -146,7 +153,7 @@ inline Scan scan(const sensor_msgs::msg::LaserScan & msg, bool independently_cov
   // contain unseen regions. The independent coverage verdict is mandatory.
   const bool usable = independently_covered && has_data && msg.range_min <= .30f &&
                       n * step >= 355./360.*turn && step <= turn/180.+epsilon;
-  return {detail::stamp(msg.header), usable, hits, candidates};
+  return {detail::stamp(msg.header), usable, hits, candidates, boundary_hits};
 }
 
 struct BoardRead {
