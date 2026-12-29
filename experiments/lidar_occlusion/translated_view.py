@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .field import NEAR_M
 from .occlusion import wrap
-from .recurring import _POST_BANDS_1228
+from .recurring import MIN_FRAMES, _POST_BANDS_1228
 from .stationary_posts import _read
 from .reobserve import _View, _record, _support_bins, _supported
 from .swept_shadow import report as sweep
@@ -110,6 +110,34 @@ def _inverse(pose):
     return -c*x-s*y, s*x-c*y, -yaw
 
 
+def _background(scans, bins, position_error_m, yaw_error_deg):
+    """Require the closest direct depth itself to recur in both halves.
+
+    A single transient short return must still veto free rays, but cannot
+    register a room. Unstable bins count as misses in the match denominator.
+    """
+    chord = 2*sin(radians(min(180., 1.+yaw_error_deg)/2))
+    stable = bins.copy()
+    split = len(scans)//2
+    for rows in (scans[:split], scans[split:]):
+        direct = dict.fromkeys(bins, 0)
+        close = dict.fromkeys(bins, 0)
+        for row in rows:
+            scan, _ = _read(row)
+            nearest = {}
+            for i, depth in enumerate(scan.ranges):
+                a = wrap(round(scan.angle(i)))
+                if a in bins and NEAR_M < depth < scan.maximum and depth >= scan.minimum:
+                    nearest[a] = min(depth, nearest.get(a, depth))
+            for a, depth in nearest.items():
+                direct[a] += 1
+                close[a] += depth-bins[a] <= position_error_m+bins[a]*chord
+        for a in bins:
+            if close[a] < MIN_FRAMES or 5*close[a] < 4*direct[a]:
+                stable[a] = None
+    return stable
+
+
 def _parallax(source, destination, pose, offset_m, position_error_m, yaw_error_deg):
     """Compare stable distant endpoints with translation and stationary controls.
 
@@ -122,6 +150,8 @@ def _parallax(source, destination, pose, offset_m, position_error_m, yaw_error_d
     def matches(x, y, yaw):
         sectors = [0]*4
         for angle, r in source.items():
+            if r is None:
+                continue
             ray = radians(angle+yaw)
             px, py = x+r*cos(ray), y+r*sin(ray)
             bearing = wrap(round(degrees(atan2(py, px))))
@@ -144,7 +174,8 @@ def _parallax(source, destination, pose, offset_m, position_error_m, yaw_error_d
     n, hits = len(source), sum(quadrants)
     consistent = (sum(k >= 10 for k in quadrants) >= 3
                   and 5*hits >= 3*n and 5*(hits-best_control) >= n)
-    return dict(rays=n, matches=hits, best_stationary=best_control,
+    return dict(rays=n, unstable=sum(r is None for r in source.values()),
+                matches=hits, best_stationary=best_control,
                 quadrants=quadrants, consistent=consistent)
 
 
@@ -192,8 +223,11 @@ def report(capture, *, repeat=(), second=None, relative_pose=None,
         other = _support_bins(summary)
         result['second_raw_near'] = summary['raw_near']
         checks = []
-        for _, bins in profiles:
-            for a, b, pose in ((other, bins, relative_pose), (bins, other, _inverse(relative_pose))):
+        later = _background(second['scans'], other, position_error_m, yaw_error_deg)
+        stable_rays = {a: d for a, d in later.items() if d is not None}
+        for item, (_, bins) in zip(originals, profiles):
+            first = _background(item['scans'], bins, position_error_m, yaw_error_deg)
+            for a, b, pose in ((later, first, relative_pose), (first, later, _inverse(relative_pose))):
                 checks.append(_parallax(a, b, pose, offset_m, position_error_m, yaw_error_deg))
         result['second_parallax'] = dict(
             consistent=all(c['consistent'] for c in checks), checks=checks)
@@ -208,17 +242,21 @@ def report(capture, *, repeat=(), second=None, relative_pose=None,
                 regions[a] = tuple(_tiles(a, interval, position_error_m, yaw_error_deg))
         target = sorted(regions)
         unresolved = target
-        frames = unsupported = None
+        frames = unsupported = unstable = None
         if other is not None:
             frames = _return_frames(regions, relative_pose, yaw_error_deg, second['scans'])
             unsupported = sorted(_unsupported(regions, relative_pose, yaw_error_deg, other))
+            # The rest of the room can register well while the small sector
+            # behind this particular post changes during the observation.
+            weak = _unsupported(regions, relative_pose, yaw_error_deg, stable_rays)
+            unstable = sorted(set(weak)-set(unsupported))
             if result['second_parallax']['consistent']:
-                unresolved = [a for a in target if a in unsupported or frames[str(a)]]
+                unresolved = [a for a in target if a in weak or frames[str(a)]]
         result[side] = dict(
             target_deg=target,
             hypothetical=_search(regions, profiles, position_error_m, yaw_error_deg),
             second_return_frames=frames, second_unsupported_deg=unsupported,
-            second_unresolved_deg=unresolved)
+            second_unstable_deg=unstable, second_unresolved_deg=unresolved)
     return result
 
 

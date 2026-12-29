@@ -140,3 +140,41 @@ def test_each_reference_must_independently_support_the_second_pose():
         True, True, False, False]
     assert not result['second_parallax']['consistent']
     assert result['forward']['second_unresolved_deg'] == result['forward']['target_deg']
+
+
+@pytest.mark.parametrize('changed', ['reference', 'second'])
+@pytest.mark.parametrize('start, end', [(0, 12), (12, 24), (3, 24)])
+def test_transient_minimum_does_not_establish_a_static_background(changed, start, end):
+    pose = (-.25, .05, 0.)
+    base, _ = _scene(-56, backdrop=_room)
+    other, _ = _scene(-56, pose, target=False, backdrop=_room)
+    rows = (base if changed == 'reference' else other)['scans']
+    # The closest ranges still fit perfectly. The other half of this
+    # stationary window sees a completely different set of surfaces.
+    for row in rows[start:end]:
+        row['ranges'] = [r if r <= .30 else r + .5 for r in row['ranges']]
+    result = report(base, second=other, relative_pose=pose)
+    assert not result['second_parallax']['consistent']
+    assert -56 in result['forward']['second_unresolved_deg']
+    for side in ('forward', 'reverse'):
+        assert result[side]['second_unresolved_deg'] == result[side]['target_deg']
+    assert not result['real_evidence'] and not result['motion_authorized']
+
+
+def test_local_change_leaves_that_target_unresolved_even_when_room_matches():
+    pose = (-.25, .05, 0.)
+    base, _ = _scene(-56, backdrop=_room)
+    other, _ = _scene(-56, pose, target=False, backdrop=_room)
+    for row in other['scans'][12:]:
+        for i, depth in enumerate(row['ranges']):
+            a = degrees(row['angle_min'] + i*row['angle_increment'])
+            if 325 < a < 335 and depth > .30:
+                row['ranges'][i] = depth + .5
+    result = report(base, second=other, relative_pose=pose)
+    assert result['second_parallax']['consistent']
+    side = result['forward']
+    assert -56 not in side['second_unsupported_deg']
+    assert -56 in side['second_unresolved_deg']
+    assert -56 in side['second_unstable_deg']
+    assert 57 not in side['second_unstable_deg']
+    assert not result['motion_authorized']

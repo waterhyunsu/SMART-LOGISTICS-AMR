@@ -90,11 +90,12 @@ def test_duplicate_smoother_tick_cannot_forward_change_or_refresh_lease():
     assert s.timing['duplicates_since_valid'] == 1
 
 
-def test_twice_as_many_smoother_ticks_still_allow_only_one_write_per_header():
+@pytest.mark.parametrize('control_hz', [20, 25], ids=['S1', 'F75'])
+def test_twice_as_many_smoother_ticks_still_allow_only_one_write_per_header(control_hz):
     s = prepared()
-    for i in range(40):
-        now = 1. + i*.025
-        stamp = 1. + (i//2)*.05
+    for i in range(2 * control_hz):
+        now = 1. + i / (2 * control_hz)
+        stamp = 1. + (i // 2) / control_hz
         if i:
             inputs(s, now, stopped=False)
         value = s.command(now, now, stamp, (.1, .2))
@@ -103,7 +104,7 @@ def test_twice_as_many_smoother_ticks_still_allow_only_one_write_per_header():
         else:
             assert value == (.1, .2)
         assert s.last_command == (stamp + .2, stamp)
-    assert s.duplicates == 20
+    assert s.duplicates == control_hz
     assert s.command(1.98, 1.98, stamp, ZERO) == ZERO
     assert s.reason == 'zero'
 
