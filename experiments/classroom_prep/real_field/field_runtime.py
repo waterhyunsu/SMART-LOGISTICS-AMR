@@ -451,7 +451,8 @@ def _device_sources(node, pins, process=None):
 
 
 @contextmanager
-def device_control_session(node, executable, files, revision, *, sensor_gids, **settings):
+def device_control_session(node, executable, files, revision, *, sensor_gids,
+                           peer_gids=None, **settings):
     """Single local supervisor; requires independent field evidence each step.
 
     No approval, goal, clock echo or fake observation is supplied here.
@@ -469,17 +470,20 @@ def device_control_session(node, executable, files, revision, *, sensor_gids, **
             or os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST'
             or os.environ.get('MOVEIT_FIELD_PTY') is not None):
         raise ValueError('expected a private local field build')
+    from .peer_nav import peer_arguments
+    args = peer_arguments(node, peer_gids)
     pins = _device_sources(node, sensor_gids)
     with ExitStack() as stack:
         control, child, proof, evidence = [
             stack.enter_context(s) for _ in range(2)
             for s in socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)]
         device = DeviceWatchdog(control, proof)
-        proc = subprocess.Popen([path, '--supervised'], stdin=child, stdout=evidence)
+        proc = subprocess.Popen([path, *args], stdin=child, stdout=evidence)
         child.close()
         evidence.close()
         try:
             sources = _device_sources(node, pins, proc)
+            peer_arguments(node, peer_gids)
             with control_session(node, device, files, revision,
                                  sensor_gids=sources, **settings) as session:
                 yield session

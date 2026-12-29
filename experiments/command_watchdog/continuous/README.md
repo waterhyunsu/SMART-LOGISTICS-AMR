@@ -257,4 +257,13 @@ ROS_DOMAIN_ID=93 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
 3. 웹 접수, 경로 승인, 목표 실행, 모터 승인은 구분한다. [DeviceWatchdog](../../classroom_prep/real_field/device_watchdog.py)는 계획·목표 ID와 유효한 현장 관측을 별도 채널에서 대조한다. 실행 중인 목표가 보일 때까지는 정지 표본만 확인한다. 모터 승인은 현장 감독자의 일회성 `approve_motor` 호출이 필요하며 승인 후 새 정지 명령도 필요하다. 첫 속도가 이미 0이 아니면 실패한다.
 4. 철회 즉시 하트비트를 중단한다. 정지 확인 뒤에만 연결 표시가 꺼지는 것을 허용한다. 이후 양륜 움직임·잔류 명령·하트비트 카운터 변경·재연결은 실패다. 최종 정지 관측과 해제 뒤에는 같은 승인으로 재개할 수 없다.
 
-**적용 경계** — 감독 모드는 같은 컴퓨터의 신뢰된 부모 프로세스를 전제로 한다. 소켓 확인만으로 부모가 제공한 현장 판단의 진위가 입증되지 않는다. 현재 격리 설정은 강의실 PC의 원격 Nav2를 직접 발견하지 않는다. 실제 AMCL 위치·동적 장애물·기둥 뒤 독립 시야·시계 대조·감독자·제동 결과를 공급하는 통합 환경과 현장 속도 발행 순서는 미검증이다. 기본 브링업에서 자동 실행하지 않는다. [보드 정지 판정](live/BOARD_STOP.md)을 참고한다.
+### 강의실 PC와 기체의 정지 연결
+
+- 기본값은 로컬 전용이다. 두 장비를 대조할 때만 같은 전용 ROS 도메인, Jazzy Fast DDS, `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, `SKIP_DEFAULT_XML=1`을 사용한다. `ROS_STATIC_PEERS`에는 상대 장비의 사설 IPv4 하나만 둔다. 별도 프로필·탐색 서버·시뮬레이션 시계는 사용하지 않는다. 이 설정은 인증 수단이 아니다.
+- 빈 도메인에서 PC의 [peer_nav](../../classroom_prep/real_field/peer_nav.py)를 먼저 시작한다. D의 파라미터로 `collision_monitor`와 `bt_navigator`를 구성하여 비활성 상태로 둔다. `PEER_PINS`는 차례로 최종 속도와 목표 상태의 발행자 ID다. 신뢰하는 별도 연결로 그 회차의 두 ID를 기체에 전달한다. 재기동한 노드에 이전 ID를 재사용하지 않는다.
+- 정지 점검에서는 기체의 실제 라이다·보정 IMU와 [inspect_feed](live/inspect_feed.py)의 `inspect(binary, cmd_gid_hex, status_gid_hex)`를 사용한다. 실행기가 두 발행자를 확인한 뒤 OpenCR을 읽고 보정 오도메트리와 같은 시각에 `odom → base_footprint`를 발행한다. 속도·목표·추가 발행자가 나타나면 점검을 중단한다. 기체의 `MATCHED_SENSORS`와 PC의 `SENSOR_PINS`가 모두 일치하는지 확인한다.
+- PC가 수신한 표본의 나이가 0 이상 180ms 미만이고 역순·중복이 없는지 `PEER_TIME_READY`로 확인한다. `ODOM_TF_MATCH`는 최근 최대 60개 오도메트리 각각과 동일 시각의 원본 변환을 정확히 대조한다. TF 버퍼가 재구성한 값만 성분별 절대 오차 1e-12 이하를 허용한다. `base_to_scan`과 `map_to_base`는 별도 확인값이다. 프로세스의 정상 종료는 시간·위치·주행 승인을 의미하지 않는다.
+- PC의 선택 옵션 `--waffle-pi-model`은 설치된 `turtlebot3_description`의 Waffle Pi URDF와 `xacro`, `robot_state_publisher`로 고정 변환을 확인한다. 불필요한 원격 양륜 구독은 분리한다. 출고 기준상의 차체와 라이다 연결만 확인하며, 재조립 후 센서 위치 실측이나 AMCL의 지도 위치를 대신하지 않는다. 이미 다른 TF 발행자가 있는 환경에서 함께 사용하지 않는다.
+- 감독 경로에서는 부모가 `device_control_session(..., peer_gids=(cmd_gid, status_gid))`에 각 16바이트 ID를 전달해야 한다. [PeerRoute](live/peer_route.hpp)는 장치를 열기 전에 확인하고 대기 중 매 주기 및 예약 인계 시 다시 확인한다. 주행 중 발행자·센서·목표 감시는 기존 구동기가 맡는다. 정지 점검 프로그램은 승인과 목표를 발행하지 않는다.
+
+**적용 경계** — 감독 모드는 기체 내 신뢰된 부모 프로세스를 전제로 한다. 소켓 확인만으로 부모가 제공한 현장 판단의 진위가 입증되지 않는다. 활성 Nav2 전체 경로, 실제 AMCL 위치와 차체·라이다 변환, 동적 장애물, 기둥 뒤 독립 시야, 주행 중 시계 대조와 제동 결과를 결합한 감독 운전은 미검증이다. 기본 브링업에서 자동 실행하지 않는다. [보드 정지 판정](live/BOARD_STOP.md)을 참고한다.

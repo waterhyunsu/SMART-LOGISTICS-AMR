@@ -6,6 +6,7 @@ import select
 import socket
 import subprocess
 import sys
+import re
 
 from experiments.lidar_occlusion.recurring import post_offset_mm_1228, NEAR_M
 from .sensor_feed import types, receive
@@ -19,6 +20,7 @@ class Audit:
         self.partial = defaultdict(set)
         self.near = Counter()
         self.other = Counter()
+        self.scans = []
 
     def sample(self, topic, msg, gid, seq):
         if (self.gids.setdefault(topic, gid) != gid or
@@ -33,6 +35,7 @@ class Audit:
             t = msg.header.stamp
             self.partial[t.sec, t.nanosec].add(topic)
             return
+        self.scans.append(msg)
         for i, r in enumerate(msg.ranges):
             if 0 < r <= NEAR_M:
                 angle = round(math.degrees(math.remainder(
@@ -55,16 +58,22 @@ class Audit:
                     residuals=sorted(self.other.items()), authorized=False)
 
 
-def inspect(binary):
+def inspect(binary, *peers):
     kinds, audit = types(), Audit()
     if Path(binary).name not in ('field_owner', 'field_owner_pty'):
         raise ValueError('unexpected inspector')
+    args = [binary, '--inspect-feed']
+    if peers:
+        if (len(peers) != 2 or peers[0] == peers[1]
+                or any(not re.fullmatch('[0-9a-f]{32}', p) or not int(p,16) for p in peers)):
+            raise ValueError('expected two distinct Nav2 GIDs')
+        args = [binary, '--inspect-peer', *peers]
     rx, tx = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    with rx, tx, subprocess.Popen([binary, '--inspect-feed'], stdin=subprocess.DEVNULL,
+    with rx, tx, subprocess.Popen(args, stdin=subprocess.DEVNULL,
                                   stdout=tx) as child:
         tx.close()
         try:
-            while select.select([rx], [], [], 5)[0]:
+            while select.select([rx], [], [], 5 if audit.count else 12)[0]:
                 if not rx.recv(1, socket.MSG_PEEK):
                     break
                 receive(rx, kinds, audit.sample)
@@ -75,8 +84,13 @@ def inspect(binary):
         finally:
             if child.poll() is None:
                 child.terminate()  # --inspect-feed has no motion or control interface
-    return audit.summary()
+    result = audit.summary()
+    if peers:
+        # Avoid signal processing and additional disk I/O on the read deadline.
+        from experiments.lidar_occlusion.stationary_posts import report
+        result['visibility'] = report(audit.scans)
+    return result
 
 
 if __name__ == '__main__':
-    print(inspect(sys.argv[1]))
+    print(inspect(*sys.argv[1:]))

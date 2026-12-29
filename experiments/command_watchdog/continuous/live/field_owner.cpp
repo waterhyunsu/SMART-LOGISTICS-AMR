@@ -1,6 +1,6 @@
 // One Linux process owns board reads, the staged SDK writer and odometry.
 // With no inherited supervisor channels the only permitted path is inspection.
-#include "field_proof.hpp"
+#include "peer_route.hpp"
 #include "board_pump.hpp"
 #include "turtlebot3_node/dynamixel_sdk_wrapper.hpp"
 #include "turtlebot3_node/odometry.hpp"
@@ -45,6 +45,7 @@ struct Parked {
   Executor &exec;
   BoardPublishers &pubs;
   Intake &intake;
+  PeerRoute *peer;
   int64_t stamp=0,start=0;
   uint32_t last=0,peak=0;
   std::array<int32_t,2> lo{},hi{};
@@ -55,6 +56,11 @@ struct Parked {
     const ros_input::OpenCRFrame frame(sdk,t.mono,t.wall);
     const auto &b=frame.board();
     auto byte=[this](int a){return sdk.get_data_from_device<uint8_t>(a,1);};
+#ifndef MOVEIT_FIELD_TEST_PTY
+    constexpr uint8_t identity[]={0,0x50,2,0,0,0,5,200};
+    for (int i=0;i<8;++i) check(byte(i)==identity[i],"unexpected OpenCR identity");
+#endif
+    check(!byte(18) && !byte(26) && !byte(27) && !byte(59) && byte(149)==1,"board interlock");
     check(!byte(14) && !byte(15) && byte(148)==1 && !b.velocity[0] && !b.velocity[1],
           "not idle or another heartbeat owner");
     for (int a=150;a<174;++a) check(!byte(a),"residual command");
@@ -83,6 +89,7 @@ struct Parked {
     bool initial_report=false;
     const auto until=local_time().mono+(inspect?26000000000LL:120000000000LL);
     while (local_time().mono<until) {
+      if (peer) check(peer->ready(node),"lost pinned Nav2 endpoints");
       sample();
       do {
         spin();
@@ -103,10 +110,15 @@ struct Parked {
               initial_report=true;
             }
           }
-        } else check(!node.count_publishers("/cmd_vel"),"unexpected command publisher");
+        } else if (!peer) check(!node.count_publishers("/cmd_vel"),"unexpected command publisher");
       } while (local_time().mono-start<33000000);
     }
     check(inspect,"no reservation");
+    if (peer) {
+      check(peer->ready(node),"peer dropped");
+      std::cout<<"MATCHED_SENSORS "<<link_hex(endpoint(node,"/scan"))<<" "
+               <<link_hex(endpoint(node,"/odom"))<<" authorized=false\n";
+    }
     std::cout<<"streams="<<intake.streams()<<" groups="<<intake.groups
              <<" scans="<<intake.scans<<" post_only="<<intake.post_only
              <<" other="<<intake.mixed_or_other
@@ -151,13 +163,17 @@ struct Supervisor {
 }
 
 int main(int argc,char **argv) try {
-  const bool stream=argc==2 && std::string(argv[1])=="--inspect-feed";
+  const bool peer_inspect=argc==4 && std::string(argv[1])=="--inspect-peer";
+  const bool peer_live=argc==4 && std::string(argv[1])=="--supervised-peer";
+  const bool stream=peer_inspect || (argc==2 && std::string(argv[1])=="--inspect-feed");
   const bool inspect=stream || (argc==2 && std::string(argv[1])=="--inspect");
 #ifdef MOVEIT_FIELD_TEST_PTY
   check(inspect || (argc==2 && std::string(argv[1])=="--virtual-supervised"),"expected test mode");
 #else
-  check(inspect || (argc==2 && std::string(argv[1])=="--supervised"),"expected one mode");
+  check(inspect || peer_live || (argc==2 && std::string(argv[1])=="--supervised"),"expected one mode");
 #endif
+  std::optional<PeerRoute> peer;
+  if (peer_inspect || peer_live) peer.emplace(argv[2],argv[3]);
   int proof_fd=-1;
   if (!inspect) {
     require_parent(0);
@@ -171,7 +187,7 @@ int main(int argc,char **argv) try {
   }
   check(getenv("ROS_AUTOMATIC_DISCOVERY_RANGE") &&
         std::string(getenv("ROS_AUTOMATIC_DISCOVERY_RANGE"))=="LOCALHOST" &&
-        !getenv("ROS_DISCOVERY_SERVER") && !getenv("ROS_STATIC_PEERS") &&
+        !getenv("ROS_DISCOVERY_SERVER") && (peer || !getenv("ROS_STATIC_PEERS")) &&
         !getenv("ROS_LOCALHOST_ONLY") && !getenv("ROS_NAMESPACE"),"local graph required");
   rclcpp::init(0,nullptr);
   rclcpp::NodeOptions topics;
@@ -185,10 +201,20 @@ int main(int argc,char **argv) try {
     .parameter_overrides({rclcpp::Parameter("odometry.use_imu",true),
       rclcpp::Parameter("odometry.frame_id","odom"),
       rclcpp::Parameter("odometry.child_frame_id","base_footprint"),
-      rclcpp::Parameter("namespace",""),rclcpp::Parameter("odometry.publish_tf",false)}));
+      // Peer bringup owns odom -> base_footprint. The isolated inspector and
+      // existing local bringup retain their original TF ownership.
+      rclcpp::Parameter("namespace",""),rclcpp::Parameter("odometry.publish_tf",peer.has_value())}));
   robotis::turtlebot3::Odometry odom(odom_node,.287,.033);
   Executor exec;
   exec.add_node(node); exec.add_node(odom_node);
+  if (peer) {
+    peer->watch(*node);
+    const auto until=local_time().mono+8000000000LL;
+    while (!peer->ready(*node)) {
+      check(rclcpp::ok() && local_time().mono<until,"Nav2 discovery timeout");
+      exec.spin_once(std::chrono::milliseconds(30));
+    }
+  }
   BoardPublishers pubs(*node);
   Intake intake(*node,true);
   if (stream) intake.feed.attach(proof_fd);
@@ -202,8 +228,8 @@ int main(int argc,char **argv) try {
 #endif
   Driver sdk({port,200,1000000,2.f});
   exclusive(port);
-  sdk.init_read_memory(10,164);
-  Parked parked{sdk,*node,exec,pubs,intake};
+  sdk.init_read_memory(0,174);
+  Parked parked{sdk,*node,exec,pubs,intake,peer ? &*peer : nullptr};
   parked.await_reservation(inspect,proof_fd);
   if (inspect) {rclcpp::shutdown();return 0;}
   const auto plan=reservation(0);
@@ -211,6 +237,7 @@ int main(int argc,char **argv) try {
       {pubs.imu_id(),pubs.joints_id(),endpoint(*node,"/moveit/imu_corrected"),
        endpoint(*node,"/odom")},endpoint(*node,"/scan"),
        endpoint(*node,"/navigate_to_pose/_action/status","bt_navigator")};
+  if (peer) peer->handoff(binding);
   FieldProof proof(proof_fd,plan);
   Supervisor local{parked,proof};
   const bool ok=run_with_intake(0,sdk,*node,exec,pubs,binding,plan,local,"REAL",intake,
