@@ -12,6 +12,9 @@ static bool wheel_stop_ready() { return false; }
 static bool wheel_approval_high() { return false; }
 #endif
 
+#ifdef MOVEIT_BUS_TRIAL
+static bool ordinary_stop;
+#endif
 static bool wheels_armed = false;
 static uint32_t active_wheel_event;
 static uint32_t linear_at_ms, angular_at_ms, heartbeat_at_ms;
@@ -60,6 +63,9 @@ static void clear_wheel_goals()
 
 static void lock_wheels()
 {
+#ifdef MOVEIT_BUS_TRIAL
+  ordinary_stop = false;
+#endif
   wheels_armed = false;
   active_wheel_event = 0;
   observed_heartbeat = control_items.heart_beat;
@@ -166,6 +172,9 @@ static void finish_wheel_packet()
       stopped.post_approval_zero = true;
   } else if (!moving) {
     lock_wheels();  // Ordinary stop also ends the single-use leg.
+#ifdef MOVEIT_BUS_TRIAL
+    ordinary_stop = true;
+#endif
   }
 }
 
@@ -244,7 +253,7 @@ static uint64_t request_wheel_review()
 {
   static uint64_t last_review;
   const uint32_t now = millis();
-  if (enforce_wheel_guard(now) || stopped.samples < 4) return 0;
+  if (enforce_wheel_guard(now) || unconfirmed_stop || stopped.samples < 4) return 0;
   if (!stopped.review) {
     if (last_review == UINT32_MAX) return 0;
     stopped.review = ++last_review;
@@ -258,7 +267,7 @@ static uint64_t request_wheel_review()
 static bool approve_wheels_locally(uint64_t review, bool independent_stop_ready)
 {
   const uint32_t now = millis();
-  if (enforce_wheel_guard(now) || !review || review != stopped.review) return false;
+  if (enforce_wheel_guard(now) || unconfirmed_stop || !review || review != stopped.review) return false;
   if (!independent_stop_ready ||
       control_items.cmd_vel_linear[0] != 0 || control_items.cmd_vel_angular[2] != 0) {
     lock_wheels();

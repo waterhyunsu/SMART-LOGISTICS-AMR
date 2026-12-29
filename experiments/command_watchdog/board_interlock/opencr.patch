@@ -33,34 +33,46 @@
 +  if (wheel_reset_ok) sensors.calibrationGyro();
 +  begin_wheel_torque(wheel_reset_ok);
 
-@@ -579,2 +586,15 @@
+@@ -579,2 +586,27 @@
    update_connection_state_with_ros2_node();
 +  // A failed or late nonzero send may still have reached one or both wheels.
 +  // Try a single zero on lock, without deferring to the next periodic call.
 +  static bool motion_attempted;
 +  const auto stop_on_lock = []() {
++#ifdef MOVEIT_BUS_TRIAL
++    if (bus_fault.latched()) { service_failed_bus(); return; }
++    if (motion_attempted && !wheels_armed && (!ordinary_stop || !get_connection_state_with_motors())) {
++      motion_attempted = false;
++      fail_wheel_bus();
++      return;
++    }
++#endif
 +    if (!motion_attempted || wheels_armed || !get_connection_state_with_motors()) return;
 +    motion_attempted = false;  // Further attempts use the regular motor period.
 +    const uint32_t now = millis();
 +    if (now - pre_time_to_control_motor >= INTERVAL_MS_TO_CONTROL_MOTOR)
 +      pre_time_to_control_motor = now;
-+    record_wheel_output(motor_driver.control_motors(p_tb3_model_info->wheel_separation, 0, 0, sent_wheel_goal));
++    const bool sent = motor_driver.control_motors(p_tb3_model_info->wheel_separation, 0, 0, sent_wheel_goal);
++    record_wheel_output(sent);
++#ifdef MOVEIT_BUS_TRIAL
++    if (!sent) fail_wheel_bus(true);
++#endif
 +  };
 +  enforce_wheel_guard(millis());
 +  stop_on_lock();
 
-@@ -585,4 +605,3 @@
+@@ -585,4 +617,3 @@
    diagnosis.updateVoltageCheck(true);
 -  // Check push button pressed for simple test drive
 -  test_motors_with_buttons(diagnosis.getButtonPress(3000));
 +  // Raw switches veto the guard. Never run the test-drive position read.
 
-@@ -606,2 +625,4 @@
+@@ -606,2 +637,4 @@
    update_motor_status(INTERVAL_MS_TO_UPDATE_CONTROL_ITEM);
 +  enforce_wheel_guard(millis());
 +  stop_on_lock();
    update_battery_status(INTERVAL_MS_TO_UPDATE_CONTROL_ITEM);
-@@ -611,3 +632,9 @@
+@@ -611,3 +644,9 @@
    // Packet processing with ROS2 Node.
 -  dxl_slave.processPacket();
 +  publish_wheel_status();
@@ -71,7 +83,7 @@
 +  poll_wheel_review();
 +  stop_on_lock();
 
-@@ -617,8 +644,15 @@
+@@ -617,8 +656,19 @@
      pre_time_to_control_motor = millis();
 -    if(get_connection_state_with_ros2_node() == false){
 -      memset(goal_velocity_from_cmd, 0, sizeof(goal_velocity_from_cmd));
@@ -84,6 +96,10 @@
      if(get_connection_state_with_motors() == true){
 -      motor_driver.control_motors(p_tb3_model_info->wheel_separation, goal_velocity[VelocityType::LINEAR], goal_velocity[VelocityType::ANGULAR]);
 +      enforce_wheel_guard(millis());
++#ifdef MOVEIT_BUS_TRIAL
++      stop_on_lock();
++      if (bus_fault.latched() || !get_connection_state_with_motors()) return;
++#endif
 +      motion_attempted = goal_velocity[VelocityType::LINEAR] != 0 ||
 +                         goal_velocity[VelocityType::ANGULAR] != 0;
 +      record_wheel_output(motor_driver.control_motors(p_tb3_model_info->wheel_separation,
@@ -91,11 +107,11 @@
 +          motion_attempted);
 +      stop_on_lock();
      }
-@@ -737,3 +771,2 @@
+@@ -737,3 +787,2 @@
    static uint32_t pre_time;
 -  int16_t current_l, current_r;
 
-@@ -743,14 +776,19 @@
+@@ -743,14 +792,37 @@
 
 -    uint32_t pre_time_dxl;
 -
@@ -113,6 +129,10 @@
 +      WheelReading pair[2]{};
 +      const uint32_t started = millis();
 +      if (!read_wheel_feedback(pair)) {
++#ifdef MOVEIT_BUS_TRIAL
++        fail_wheel_bus(zero_transmitted && !wheels_armed);
++        return;
++#endif
 +        require_wheel_stop_readback();
 +        control_items.motor_torque_enable_state = false;
 +        lock_wheels();
@@ -120,14 +140,28 @@
 +      }
 +      const bool active = wheels_armed;
 +      observe_wheels(started, pair[0], pair[1]);
++#ifdef MOVEIT_BUS_TRIAL
++      if (active && !wheels_armed) { fail_wheel_bus(); return; }
++      if (!active && unconfirmed_stop && (!zero_transmitted || started != zero_transmitted_at)) {
++        fail_wheel_bus(true);
++        return;
++      }
++      control_items.motor_torque_enable_state = wheel_torque_authorized &&
++          trial_watchdog(wheel_watchdog::Check::active);
++      if (!control_items.motor_torque_enable_state) {
++        fail_wheel_bus(zero_transmitted && !active);
++        return;
++      }
++#else
 +      if (active && !wheels_armed) return;  // Stop before a second bus transaction.
 +      control_items.motor_torque_enable_state = verify_wheel_torque(true);
++#endif
 +      if (!control_items.motor_torque_enable_state) {
 +        wheel_torque_authorized = false;
 +        lock_wheels();
 +      }
      }
-@@ -784,2 +822,21 @@
+@@ -784,2 +856,24 @@
 
 +  // Waffle only. Do not start blocking calibration, profile, test or
 +  // manipulator operations from this command channel.
@@ -135,6 +169,9 @@
 +  if (item_addr == ADDR_MOTOR_TORQUE && !control_items.motor_torque_enable_state) {
 +    lock_wheels();
 +    wheel_torque_authorized = false;
++#ifdef MOVEIT_BUS_TRIAL
++    if (bus_fault.latched()) { dxl_err_code = DXL_ERR_ACCESS; return; }
++#endif
 +    if (!motor_driver.set_torque(false)) dxl_err_code = DXL_ERR_ACCESS;
 +    return;
 +  }
@@ -149,11 +186,11 @@
 +    return;
 +  }
    switch(item_addr)
-@@ -815,2 +872,3 @@
+@@ -815,2 +909,3 @@
      case ADDR_CMD_VEL_LINEAR_X:
 +      if (!accept_axis_write(WheelAxis::Linear, control_items.cmd_vel_linear[0], dxl_err_code)) break;
        goal_velocity_from_cmd[VelocityType::LINEAR] = constrain((float)(control_items.cmd_vel_linear[0]*0.01f), min_linear_velocity, max_linear_velocity);
-@@ -819,2 +877,3 @@
+@@ -819,2 +914,3 @@
      case ADDR_CMD_VEL_ANGULAR_Z:
 +      if (!accept_axis_write(WheelAxis::Angular, control_items.cmd_vel_angular[2], dxl_err_code)) break;
        goal_velocity_from_cmd[VelocityType::ANGULAR] = constrain((float)(control_items.cmd_vel_angular[2]*0.01f), min_angular_velocity, max_angular_velocity);

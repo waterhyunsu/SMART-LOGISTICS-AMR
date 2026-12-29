@@ -99,12 +99,13 @@ struct {
 } diagnosis;
 void test_motors_with_buttons(int) {}
 struct { void getRCdata(float *) {} } controllers;
+static unsigned delay_on_led;
 struct {
   void initIMU() {}
   void calibrationGyro() { delay(5000); }
   void updateIMU() {}
   void onMelody() {}
-  void setLedPattern(float, float) {}
+  void setLedPattern(float, float) { now += delay_on_led; delay_on_led = 0; }
 } sensors;
 void update_imu(uint32_t) {}
 void update_times(uint32_t) {}
@@ -182,11 +183,42 @@ struct Motor {
   int32_t goal[2]{}, speed[2]{};
   int16_t current = 0;
   bool lose_stop_on_read = false, lose_stop_on_send = false;
+  bool port_open = true;
+  Motor *getPort() { return this; }
+  bool getOpenState() const { return port_open; }
+  void setOpenState(bool open) { port_open = open; }
+  unsigned reads = 0;
+  uint8_t ticks[2] = {5, 5};
   Motor &getDxl() { return *this; }
   bool syncRead(const ParamForSyncReadInst_t &request, RecvInfoFromStatusInst_t &result,
                 uint32_t timeout) {
     assert(request.id_count == 2 && request.xel[0].id == 1 && request.xel[1].id == 2);
+    if (!port_open) return false;
+    ++reads;
     assert(timeout <= 10);
+#ifdef MOVEIT_BUS_TRIAL
+    if (request.addr != 104 && !(request.addr == 64 && request.length == 1)) {
+      result.id_count = 2;
+      for (int i = 0; i < 2; ++i) {
+        auto &x = result.xel[i];
+        x.id = i + 1;
+        x.error = 0;
+        x.length = request.length;
+        std::memset(x.data, 0, sizeof(x.data));
+        if (!request.addr) {
+          x.data[0] = fault == "wrong_model" ? 5 : 6;
+          x.data[1] = 4;
+          x.data[6] = 45;
+          x.data[7] = i + 1;
+          x.data[11] = 1;
+        } else if (request.addr == 98) x.data[0] = ticks[i];
+        else if (request.addr == 64) x.data[0] = torque;
+        else assert(request.addr == 60);
+      }
+      if (fault == "read_expiry") ++now;
+      return fault != "failed_at_boot";
+    }
+#endif
     if (request.addr == 64) {
       assert(request.length == 1);
       ++torque_reads;
@@ -267,6 +299,7 @@ struct Motor {
   bool tried_motion = false, moving = false;
 #ifdef PINNED_MOTOR
   bool syncWrite(const MotorWrite &packet) {
+    if (!port_open) return false;
     if (packet.addr == 64) {
       assert(packet.length == 1 && packet.xel[0].data[0] == packet.xel[1].data[0]);
       return torque_write(packet.xel[0].data[0]);
@@ -287,6 +320,7 @@ struct Motor {
   }
 #endif
   bool transmit(int32_t left, int32_t right) {
+    if (!port_open) return false;
     attempted_at = now;
     tried_motion = left != 0 || right != 0;
     ++attempts;
@@ -359,6 +393,9 @@ void assert_locked() {
   for (const auto value : goal_velocity) assert(value == 0);
 }
 #include "loop_cases.inc"
+#ifdef BUS_TRIAL
+#include "fault_cases.inc"
+#endif
 #include "rearm_cases.inc"
 #ifdef HOST69
 #include "host69_cases.inc"
@@ -373,6 +410,10 @@ int main(int argc, char **argv) {
   assert(phase < INTERVAL_MS_TO_CONTROL_MOTOR);
   const uint32_t start = test == "wrap" ? UINT32_MAX - 60 : 3;
 #ifdef CANDIDATE
+#ifdef BUS_TRIAL
+  check_fault_trial(test);
+  return 0;
+#endif
 #ifdef HOST69
   wheel_torque_authorized = true;
   host69::check(test);

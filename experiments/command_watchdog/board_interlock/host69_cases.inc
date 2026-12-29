@@ -312,9 +312,18 @@ void check(const std::string &test) {
     step(620);
     assert_locked();
     assert(!motor_driver.moving && motor_driver.attempted_at == 620);
+#ifdef MOVEIT_BUS_TRIAL
+    assert(wheel_status.phase == WheelStatus::inhibited && !wheel_status.event);
+    step(621);
+    assert(!motor_driver.port_open && !wheel_torque_authorized);
+    assert(bus_fault.result() == bus_stop::Result::zero_observed);
+    // Even a successful stop snapshot does not reinstate a board grant.
+    trial.expect_veto(16);
+#else
     assert(wheel_status.phase == WheelStatus::stopping && !wheel_status.event);
     step(639);
     assert(BoardGrant::locked(wheel_status));
+#endif
     return;
   }
   assert(test == "motion_then_loss");

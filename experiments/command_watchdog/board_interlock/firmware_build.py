@@ -10,6 +10,7 @@ HERE = Path(__file__).resolve().parent
 OPENCR = '68ec75d8a400949580ecf263e0105ea9743b878e'
 DYNAMIXEL = '89f1387f6973a4acf4911785d741db2b99afa2bb'
 HEADERS = ('wheel_guard.hpp', 'wheel_io.hpp', 'wheel_status.hpp', 'wheel_transport.hpp')
+TRIAL_HEADERS = ('wheel_watchdog.hpp', 'bus_stop.hpp', 'fault_bus.hpp', 'wheel_fault.hpp')
 
 
 def check_source(root, revision):
@@ -34,6 +35,7 @@ def verify_dependencies(depfile, core, dxl, exercise=False):
     shared = [dxl / 'src/Dynamixel2Arduino.h', motor]
     required = [core / name for name in ('turtlebot3.cpp', *HEADERS)]
     if exercise:
+        required.extend(core / name for name in TRIAL_HEADERS)
         required.append(core / 'inert_inputs.hpp')
     _require(depfile, required + shared)
     _require(depfile.with_name('turtlebot3_motor_driver.cpp.d'),
@@ -60,7 +62,7 @@ def build(opencr, dxl, out, cli, gcc, exercise=False):
         source.write_text(source.read_text(encoding='utf-8'), encoding='utf-8')
     subprocess.run(['git', 'apply', HERE / 'opencr.patch', HERE / 'motor_feedback.patch'],
                    cwd=library, check=True)
-    for name in HEADERS:
+    for name in HEADERS + (TRIAL_HEADERS if exercise else ()):
         shutil.copyfile(HERE / name, core / name)
     if exercise:
         # Keep all branches in the cross-build. Neither volatile fixture has
@@ -70,7 +72,7 @@ def build(opencr, dxl, out, cli, gcc, exercise=False):
             'static bool wheel_stop_ready() { return monitor_fixture; }\n'
             'static bool wheel_approval_high() { return edge_fixture; }\n')
         source = core / 'turtlebot3.cpp'
-        source.write_text('#define MOVEIT_WHEEL_INPUT_HEADER "inert_inputs.hpp"\n'
+        source.write_text('#define MOVEIT_BUS_TRIAL\n#define MOVEIT_WHEEL_INPUT_HEADER "inert_inputs.hpp"\n'
                           + source.read_text())
     sketch = library / 'examples/turtlebot3_waffle'
     dest = out / 'build'

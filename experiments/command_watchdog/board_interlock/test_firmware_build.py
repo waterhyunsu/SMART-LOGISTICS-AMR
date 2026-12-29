@@ -9,12 +9,13 @@ HERE = Path(__file__).resolve().parent
 
 
 def test_stock_or_wrong_deps_cannot_pass(tmp_path):
-    from firmware_build import verify_dependencies
+    from firmware_build import TRIAL_HEADERS, verify_dependencies
 
     core = tmp_path / 'library/src/turtlebot3'
     core.mkdir(parents=True)
     dxl = tmp_path / 'dxl'
-    for path in ('turtlebot3.cpp', 'wheel_guard.hpp', 'wheel_io.hpp', 'wheel_status.hpp', 'wheel_transport.hpp'):
+    for path in ('turtlebot3.cpp', 'wheel_guard.hpp', 'wheel_io.hpp',
+                 'wheel_status.hpp', 'wheel_transport.hpp'):
         (core / path).touch()
     (dxl / 'src').mkdir(parents=True)
     (dxl / 'src/Dynamixel2Arduino.h').touch()
@@ -31,6 +32,13 @@ def test_stock_or_wrong_deps_cannot_pass(tmp_path):
             verify_dependencies(dest, core, dxl)
     dest.write_text('test.o: ' + ' '.join(map(str, deps)))
     verify_dependencies(dest, core, dxl)
+    extras = [core / x for x in (*TRIAL_HEADERS, 'inert_inputs.hpp')]
+    for missing in extras:
+        dest.write_text('test.o: ' + ' '.join(str(x) for x in deps + extras if x != missing))
+        with pytest.raises(ValueError):
+            verify_dependencies(dest, core, dxl, exercise=True)
+    dest.write_text('test.o: ' + ' '.join(map(str, deps + extras)))
+    verify_dependencies(dest, core, dxl, exercise=True)
     other.write_text(f'motor.o: /wrong/turtlebot3_motor_driver.cpp {header} {deps[-2]}')
     with pytest.raises(ValueError):
         verify_dependencies(dest, core, dxl)

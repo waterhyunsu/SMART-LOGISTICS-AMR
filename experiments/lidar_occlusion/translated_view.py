@@ -192,12 +192,10 @@ def _joint_survey(originals, profiles, regions, position_error_m, yaw_error_deg)
         background = _background(item['scans'], bins, position_error_m, yaw_error_deg)
         stable.append((ref, {a: d for a, d in background.items() if d is not None}))
         unseen.update(ref['no_direct_deg'])
-    expanded = {a: tuple((x, y, r+position_error_m) for x, y, r in disks)
-                for a, disks in regions.items()}
-    blind = {a: disks for a, disks in expanded.items() if a in unseen}
-    return dict(no_direct_near_deg=sorted(blind), all_near_deg=sorted(expanded),
+    blind = {a: disks for a, disks in regions.items() if a in unseen}
+    return dict(no_direct_near_deg=sorted(blind), all_near_deg=sorted(regions),
                 hypothetical=_search(blind, stable, position_error_m, yaw_error_deg),
-                all_near_hypothetical=_search(expanded, stable, position_error_m, yaw_error_deg))
+                all_near_hypothetical=_search(regions, stable, position_error_m, yaw_error_deg))
 
 
 def report(capture, *, repeat=(), second=None, relative_pose=None, joint_survey=False,
@@ -261,7 +259,10 @@ def report(capture, *, repeat=(), second=None, relative_pose=None, joint_survey=
         for ref, _ in profiles:
             for a in ref[side]['new_near_deg']:
                 interval = ref['bearings'][str(a)][side]['new_near_m']
-                regions[a] = tuple(_tiles(a, interval, position_error_m, yaw_error_deg))
+                # Bound both the original sector and the independent origin
+                # measurement. Use the same envelope for survey planning,
+                # measured return endpoints and every line-of-sight veto.
+                regions[a] = tuple(_tiles(a, interval, 2*position_error_m, yaw_error_deg))
         if joint_survey:
             for a, disks in regions.items():
                 combined[a] = combined.get(a, ()) + disks

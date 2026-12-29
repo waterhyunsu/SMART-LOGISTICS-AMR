@@ -24,6 +24,12 @@ def reply_breakdown(seq, stamp, arrival, info):
                 dds_ms=(receive-source)/1e6, callback_ms=(arrival-receive)/1e6)
 
 
+def _echo_request(data, wall, mono, info, publish, message):
+    """Reply before processing the request metadata, preserving the wire layout."""
+    publish(message(data=[*data, wall, mono, time.time_ns(), time.monotonic_ns()]))
+    return reply_breakdown(data[1], data[2], wall, info)
+
+
 def report(sent, replies):
     """Rows are (seq, t1, t2, t3, t4, mono1, mono4, mono2, mono3) in ns."""
     from .field_replay import ClockWindow, CLOCK_STEP_NS, DEADLINE_NS
@@ -152,7 +158,9 @@ def run(mode, seconds, *, trace=None):
             elif echo_session != data[0]:
                 rejected += 1
             received += 1
-            pub.publish(Msg(data=[*data, wall, mono, time.time_ns(), time.monotonic_ns()]))
+            stage = _echo_request(data, wall, mono, info, pub.publish, Msg)
+            if trace is not None and stage is not None and echo_session == data[0]:
+                stages.append(stage)
         else:
             rejected += 1
 
@@ -199,7 +207,8 @@ def run(mode, seconds, *, trace=None):
                 result['issues'].append('unmatched_echo')
         else:
             if trace is not None:
-                trace.update(session=echo_session, received=received, unmatched=rejected)
+                trace.update(session=echo_session, received=received, unmatched=rejected,
+                             request_stages=stages)
             result = dict(received=received, motion_authorized=False)
         print('CLOCK_REPORT', json.dumps(dict(result, unmatched=rejected)), flush=True)
     finally:
@@ -214,17 +223,24 @@ def main():
     parser.add_argument('--timing-file', metavar='NEW_ABSOLUTE_FILE',
                         help='PC probe trace in an existing private directory (0700), source only')
     parser.add_argument('--source-file', metavar='NEW_ABSOLUTE_FILE',
-                        help='Pi only: record local chrony selection around the echo session')
+                        help='Pi only: record request DDS stages and local chrony selection')
+    parser.add_argument('--chrony-port', type=int, metavar='1..65535',
+                        help='query this local chronyc port for echo --source-file only')
     args = parser.parse_args()
+    if args.chrony_port is not None:
+        if args.mode != 'echo' or args.source_file is None or not 1 <= args.chrony_port <= 65535:
+            parser.error('--chrony-port requires echo --source-file and a port in 1..65535')
     if args.source_file is not None:
         if args.mode != 'echo' or args.timing_file is not None:
             parser.error('--source-file needs the Pi echo role alone')
         from .clock_restart import source_selected
         from .pair_timing import capture_trace
         with capture_trace(args.source_file, 'echo') as trace:
-            trace['selected_before'] = source_selected(trace['peer'])
+            options = {} if args.chrony_port is None else {'chrony_port': args.chrony_port}
+            trace.update(options)
+            trace['selected_before'] = source_selected(trace['peer'], **options)
             run(args.mode, args.seconds, trace=trace)
-            trace['selected_after'] = source_selected(trace['peer'])
+            trace['selected_after'] = source_selected(trace['peer'], **options)
         return
     if args.timing_file is None:
         run(args.mode, args.seconds)
