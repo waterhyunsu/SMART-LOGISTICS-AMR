@@ -96,7 +96,7 @@ def report(sent, replies):
                 diagnostic_only=True, motion_authorized=False)
 
 
-def run(mode, seconds):
+def run(mode, seconds, *, trace=None):
     check_env(os.environ)
     import rclpy
     from std_msgs.msg import UInt64MultiArray as Msg
@@ -160,6 +160,8 @@ def run(mode, seconds):
             until = time.monotonic() + .4
             while time.monotonic() < until:
                 step(.02)
+            if trace is not None:
+                trace.update(sent=len(sent), rows=replies, unmatched=rejected)
             result = report(len(sent), replies)
             if rejected:
                 result['issues'].append('unmatched_echo')
@@ -171,9 +173,22 @@ def run(mode, seconds):
         rclpy.try_shutdown()
 
 
-if __name__ == '__main__':
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=['source', 'echo'])
     parser.add_argument('--seconds', type=int, default=20, choices=range(2, 181), metavar='2..180')
+    parser.add_argument('--timing-file', metavar='NEW_ABSOLUTE_FILE',
+                        help='PC probe trace in an existing private directory (0700), source only')
     args = parser.parse_args()
-    run(args.mode, args.seconds)
+    if args.timing_file is None:
+        run(args.mode, args.seconds)
+        return
+    if args.mode != 'source':
+        parser.error('--timing-file needs the PC source role')
+    from .pair_timing import capture_trace
+    with capture_trace(args.timing_file, 'clock') as trace:
+        run(args.mode, args.seconds, trace=trace)
+
+
+if __name__ == '__main__':
+    main()

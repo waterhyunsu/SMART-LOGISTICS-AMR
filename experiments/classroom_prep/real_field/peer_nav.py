@@ -1,7 +1,7 @@
 """Stationary Jazzy peer check only. No goals, synthetic pose or activation."""
 import argparse
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from ipaddress import IPv4Address, IPv4Network
 from math import isfinite
 import os
@@ -241,7 +241,7 @@ def matches_odom_tf(odom, tf, *, lookup=False):
             all(abs(a-b) <= 1e-12 for a, b in zip(values, received)))
 
 
-def observe(node, children, seconds, *, model=False, capture=None):
+def observe(node, children, seconds, *, model=False, capture=None, trace=None):
     import rclpy
     from action_msgs.msg import GoalStatusArray
     from geometry_msgs.msg import TwistStamped
@@ -266,13 +266,20 @@ def observe(node, children, seconds, *, model=False, capture=None):
             if transform.child_frame_id == 'base_footprint':
                 raw.append(transform)
 
+    if trace is not None:
+        from .pair_timing import sensor_row
+
     def sample(topic, msg, info):
         now = time.time_ns()
+        if trace is not None:
+            mono = time.monotonic_ns()
         if not visible or pins(node, expected, wait=True) != visible:
             return
         ts = msg.header.stamp
         stamp = ts.sec * 10**9 + ts.nanosec if 0 <= ts.nanosec < 10**9 else 0
         timing[topic].add(stamp, now, info)
+        if trace is not None:
+            trace['rows'].append(sensor_row(topic, stamp, now, mono, info))
         if capture is not None and topic == '/scan' and stamp > 0:
             capture.scan(msg, stamp)
         if topic == '/odom' and stamp > 0:
@@ -387,8 +394,12 @@ def main():
                         help='stationary map server and AMCL only, requires model and new capture')
     parser.add_argument('--offline-replay', action='store_true',
                         help='isolated PC, replay publisher only, never a field result')
+    parser.add_argument('--timing-file', type=Path, metavar='NEW_ABSOLUTE_FILE',
+                        help='PC timing trace in an existing private directory (0700)')
     args = parser.parse_args()
     if args.offline_replay:
+        if args.timing_file is not None:
+            parser.error('live paired timing is unavailable in offline replay')
         from .replay_parked import check_env as replay_env
         replay_env(os.environ)
         if not args.localize:
@@ -413,7 +424,11 @@ def main():
 
     base = Path(get_package_share_directory('nav2_bringup'))/'params/nav2_params.yaml'
     merged = build(yaml.safe_load(base.read_text()), yaml.safe_load(OVERRIDES.read_text()))
-    with TemporaryDirectory() as tmp:
+    trace_context = nullcontext()
+    if args.timing_file is not None:
+        from .pair_timing import capture_trace
+        trace_context = capture_trace(args.timing_file, 'sensors')
+    with trace_context as trace, TemporaryDirectory() as tmp:
         config = Path(tmp)/'stationary.yaml'
         params = {k: merged[k] for k in NODES}
         if args.waffle_pi_model:
@@ -429,7 +444,8 @@ def main():
                 raise RuntimeError('start on the PC first in an empty peer domain')
             with inactive(node, config, model=args.waffle_pi_model,
                           localization=bool(args.localize)) as children:
-                observe(node, children, args.seconds, model=args.waffle_pi_model, capture=capture)
+                observe(node, children, args.seconds, model=args.waffle_pi_model,
+                        capture=capture, trace=trace)
         finally:
             node.destroy_node()
             rclpy.try_shutdown()
