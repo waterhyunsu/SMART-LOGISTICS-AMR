@@ -4,7 +4,10 @@ import json
 from math import asin, atan2, ceil, cos, degrees, hypot, isfinite, radians, sin
 from pathlib import Path
 
+from .field import NEAR_M
 from .occlusion import wrap
+from .recurring import _POST_BANDS_1228
+from .stationary_posts import _read
 from .reobserve import _View, _record, _support_bins, _supported
 from .swept_shadow import report as sweep
 
@@ -44,6 +47,42 @@ def _grid():
 def _unsupported(regions, pose, error, bins):
     return [a for a, tiles in regions.items()
             if not all(_supported(_project_disk(tile, pose, error), bins) for tile in tiles)]
+
+
+def _inside_disk(bearing, depth, center, distance, radius, yaw_error_deg):
+    # Shortest distance to the disk center over the allowed yaw range.
+    gap = max(0., abs(wrap(bearing-center))-yaw_error_deg)
+    squared = (depth-distance)**2 + 4*depth*distance*sin(radians(gap)/2)**2
+    return squared <= radius**2
+
+
+def _return_frames(regions, pose, yaw_error_deg, scans):
+    """Count frames with a direct endpoint inside the projected uncertainty envelope.
+
+    A missing beam, a shorter foreground or a post can all veto support. None of
+    these proves a return at the target. Count actual ray endpoints separately,
+    at most once per source bearing per frame, never as an obstacle identity.
+    """
+    disks = {a: [(hypot(x-pose[0], y-pose[1]),
+                  degrees(atan2(y-pose[1], x-pose[0]))-pose[2], radius)
+                 for x, y, radius in tiles] for a, tiles in regions.items()}
+    limit = max((d+r for group in disks.values() for d, _, r in group), default=0.)
+    posts = {a for _, lo, hi, _, _ in _POST_BANDS_1228 for a in range(lo, hi+1)}
+    counts = {str(a): 0 for a in disks}
+    if limit <= NEAR_M:
+        return counts
+    for row in scans:
+        scan, _ = _read(row)
+        rays = [(wrap(scan.angle(i)), r) for i, r in enumerate(scan.ranges)
+                if NEAR_M < r <= limit and scan.minimum <= r < scan.maximum
+                and round(wrap(scan.angle(i))) not in posts]
+        if not rays:
+            continue
+        for a, group in disks.items():
+            if any(_inside_disk(b, r, center, d, radius, yaw_error_deg)
+                   for d, center, radius in group for b, r in rays if abs(r-d) <= radius):
+                counts[str(a)] += 1
+    return counts
 
 
 def _search(regions, profiles, position_error_m, yaw_error_deg):
@@ -120,6 +159,9 @@ def report(capture, *, repeat=(), second=None, relative_pose=None,
         result[side] = dict(
             target_deg=sorted(regions),
             hypothetical=_search(regions, profiles, position_error_m, yaw_error_deg),
+            second_return_frames=(None if other is None else
+                                  _return_frames(regions, relative_pose, yaw_error_deg,
+                                                 second['scans'])),
             second_unsupported_deg=(None if other is None else
                                     sorted(_unsupported(regions, relative_pose, yaw_error_deg, other))))
     return result
