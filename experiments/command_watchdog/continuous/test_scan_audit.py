@@ -19,8 +19,8 @@ def audit(tmp_path_factory):
                     Path(__file__).with_name('scan_audit.cpp'), f'-L{prefix}/lib', '-lrclcpp',
                     '-lsensor_msgs__rosidl_typesupport_cpp', '-lrcutils', '-o', exe], check=True)
 
-    def replay(data):
-        return subprocess.run([exe], input=data, capture_output=True, timeout=5)
+    def replay(data, *args):
+        return subprocess.run([exe, *args], input=data, capture_output=True, timeout=5)
     return replay
 
 
@@ -68,3 +68,19 @@ def test_controller_matches_stationary_profile(audit):
             assert report['post_candidates'] == report['post_only'] == len(expected)
             assert report['points'] == int(value <= .30)
             assert not report['motion_authorized']
+
+
+def test_replay_profile_preserves_external_points(audit, tmp_path):
+    profile = tmp_path/'profile.txt'
+    profile.write_text('base_scan_mm_v1 -180 180 -180 180 '
+                       '120 120 9 1 120 -120 9 1 -120 120 9 1 -120 -120 9 1')
+    msg = cdr.deserialize_message(record(1)[4:], sensor.LaserScan)
+    msg.ranges[45], msg.ranges[44] = .161, .25
+    payload = cdr.serialize_message(msg)
+    result = audit(struct.pack('<I', len(payload))+payload, '--split', profile)
+    view = json.loads(result.stdout)
+    assert view['self'] == [45]
+    assert 44 in view['masked'] and 45 in view['masked']
+    assert not view['motion_authorized']
+    profile.write_text('bad')
+    assert audit(record(1), '--split', profile).returncode == 2
