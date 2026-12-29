@@ -96,6 +96,7 @@ struct {
   // Failure leaves the preceding control-table values intact.
   bool position_ok = true, velocity_ok = true;
   int32_t position = 0, velocity = 0;
+  uint32_t read_delay = 0;
   unsigned position_reads = 0, velocity_reads = 0;
   bool read_present_position(int32_t &left, int32_t &right) {
     ++position_reads;
@@ -106,6 +107,8 @@ struct {
   }
   bool read_present_velocity(int32_t &left, int32_t &right) {
     ++velocity_reads;
+    now += read_delay;
+    read_delay = 0;
     if (!velocity_ok) return false;
     left = velocity;
     right = -velocity;
@@ -116,14 +119,22 @@ struct {
     return true;
   }
   bool get_torque() { return true; }
-  bool deliver = true;
+  bool deliver = true, fail_once = false, ignore_zero = false;
+  uint32_t send_delay = 0;
+  unsigned attempts = 0, motion_attempts = 0;
   uint32_t attempted_at = 0;
   bool tried_motion = false, moving = false;
   bool control_motors(float, float linear, float angular) {
     attempted_at = now;
     tried_motion = linear != 0 || angular != 0;
-    if (deliver) moving = tried_motion;
-    return deliver;
+    ++attempts;
+    if (tried_motion) ++motion_attempts;
+    now += send_delay;
+    send_delay = 0;
+    const bool success = deliver && !fail_once;
+    fail_once = false;
+    if (success && (tried_motion || !ignore_zero)) moving = tried_motion;
+    return success;
   }
 } motor_driver;
 
@@ -217,11 +228,79 @@ int main(int argc, char **argv) {
   assert(motor_driver.moving && goal_velocity[0] != 0 && goal_velocity[1] != 0);
 
 #ifdef CANDIDATE
+  if (test == "expiry_during_read" || test == "read_fault_before_packet") {
+    // An unrelated packet handler can stall the loop. If a status read fails
+    // or outlasts the command, zero must already have been attempted by then.
+    if (test == "expiry_during_read") motor_driver.read_delay = 63;
+    else motor_driver.velocity_ok = false;
+    step(40, [] {
+      assert_locked();
+      assert(motor_driver.attempted_at == now && !motor_driver.tried_motion);
+      assert(!motor_driver.moving);
+      now += 200;
+    });
+    assert_locked();
+    assert(motor_driver.motion_attempts == 1);
+    return 0;
+  }
+  if (test == "expiry_during_send" || test == "before_expiry" ||
+      test == "failed_once" || test == "expired_zero_failed") {
+    // Last complete motion was at 3ms. Start a new transmission at age 99ms.
+    // The mock may accept it even when the write finishes on the deadline.
+    motor_driver.send_delay = test == "expiry_during_send" ? 1 :
+                              test == "expired_zero_failed" ? 7 : 0;
+    motor_driver.fail_once = test == "failed_once";
+    motor_driver.ignore_zero = test == "expired_zero_failed";
+    step(102);
+    assert(motor_driver.motion_attempts == 2);
+    if (test == "before_expiry") {
+      assert(wheels_armed && motor_driver.moving && motor_driver.attempts == 2);
+      return 0;
+    }
+    assert_locked();
+    assert(motor_driver.attempts == 3 && !motor_driver.tried_motion);
+    assert(motor_driver.attempted_at == now);
+    // A successful return cannot prove either wheel actually accepted a stop.
+    assert(motor_driver.moving == (test == "expired_zero_failed"));
+    motor_driver.ignore_zero = false;
+    step(122, reject_motion);
+    assert_locked();
+    assert(!motor_driver.moving && motor_driver.motion_attempts == 2);
+    return 0;
+  }
+  if (test == "between_ticks" || test == "between_ticks_partial" ||
+      test == "between_ticks_no_link" || test == "between_ticks_bus_fault") {
+    if (test == "between_ticks_no_link") motors_connected = false;
+    if (test == "between_ticks_bus_fault") motor_driver.deliver = false;
+    if (test == "between_ticks_partial") {
+      step(21, [] { assert(write_axis(ADDR_CMD_VEL_LINEAR_X, 0)); });
+    } else {
+      step(21, zero);
+    }
+    assert_locked();
+    if (!motors_connected) {
+      assert(motor_driver.attempts == 1 && motor_driver.moving);
+      motors_connected = true;
+      step(22);
+    }
+    assert(motor_driver.attempts == 2 && !motor_driver.tried_motion);
+    assert(motor_driver.attempted_at == now);
+    assert(motor_driver.moving == !motor_driver.deliver);
+    for (unsigned t = 23; t < 40; ++t) step(t);
+    assert(motor_driver.attempts == 2);  // No tight retry loop on failure.
+    motor_driver.deliver = true;
+    step(40, reject_motion);
+    assert_locked();
+    assert(motor_driver.attempts == 3 && !motor_driver.moving);
+    return 0;
+  }
   if (test == "active_bus_fault") {
     // Error on a fresh nonzero write, without heartbeat or axis expiration.
     motor_driver.deliver = false;
     step(40, motion);
-    assert(motor_driver.attempted_at == 40 && motor_driver.tried_motion);
+    assert(motor_driver.motion_attempts == 2 && motor_driver.attempts == 3);
+    assert(motor_driver.attempted_at == 40 && !motor_driver.tried_motion);
+    assert(motor_driver.moving);  // Neither write made it to the mock motor.
     assert_locked();
     step(60, reject_motion);
     assert(motor_driver.attempted_at == 60 && !motor_driver.tried_motion);
@@ -302,14 +381,14 @@ int main(int argc, char **argv) {
   if (test == "phase") {
     assert(!control_items.is_connect_ros2_node);
     const uint32_t next = 503 + (phase + 20 - 3) % 20;
-    assert(motor_driver.moving == (503 < next));
-    if (next == 503) assert(motor_driver.attempted_at == next && !motor_driver.tried_motion);
+    assert(!motor_driver.moving && motor_driver.attempted_at == 503);
+    assert(!motor_driver.tried_motion);
     ++control_items.heart_beat;
     for (uint32_t t = 504; t <= next + 20; ++t) {
       step(t);
       if (t >= 505) assert(control_items.is_connect_ros2_node);
       assert_locked();
-      assert(motor_driver.moving == (t < next));
+      assert(!motor_driver.moving);
       if (t == next || t == next + 20) {
         assert(motor_driver.attempted_at == t && !motor_driver.tried_motion);
       }
@@ -320,7 +399,11 @@ int main(int argc, char **argv) {
   assert(goal_velocity_from_cmd[0] != 0 && goal_velocity_from_cmd[1] != 0);
 #endif
   assert(control_items.is_connect_ros2_node == (test == "deadline_heartbeat"));
+#ifdef STOCK
   assert(motor_driver.attempted_at == 500 && motor_driver.moving);
+#else
+  assert(motor_driver.attempted_at == 503 && !motor_driver.moving);
+#endif
   step(504);
   if (test != "late") ++control_items.heart_beat;
   step(505);

@@ -87,6 +87,10 @@ def test_stock_retains_goal_at_520ms(probes):
 
 
 @pytest.mark.parametrize('case', [
+    'expiry_during_read', 'read_fault_before_packet',
+    'expiry_during_send', 'before_expiry', 'failed_once', 'expired_zero_failed',
+    'between_ticks', 'between_ticks_partial', 'between_ticks_no_link',
+    'between_ticks_bus_fault',
     'boot', 'healthy', 'silence', 'heartbeat_only', 'linear_only', 'angular_only',
     'fast', 'late', 'deadline_heartbeat', 'deadline_write', 'late_loop',
     'debug', 'button', 'rc100', 'motor_link', 'failed_delivery', 'active_bus_fault', 'wrap',
