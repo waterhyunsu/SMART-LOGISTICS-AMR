@@ -45,11 +45,12 @@ public:
       wheels.velocity.push_back(b.velocity[i]*(.229*.0034557519189487725));
     }
     Battery battery;
-    battery.header=wheels.header;
+    battery.header.stamp=stamp;
     battery.voltage=sdk.template get_data_from_device<int32_t>(42,4)*.01f;
     if (sdk.template get_data_from_device<uint32_t>(10,4)!=b.board_ms ||
         sdk.guard_fault.load() || !(battery.voltage>=11.2f && battery.voltage<=13.f))
       throw std::invalid_argument("mixed register image");
+    battery.present=true;
     battery_->publish(battery);
     joints_->publish(wheels);
     imu_->publish(imu);
@@ -59,13 +60,14 @@ public:
 // Corrected IMU, odometry and scan must arrive independently. The local
 // supervisor supplies an expiring observation, not an automatic grant.
 template<class SDK, class Supervisor>
-bool run_reserved(int fd, SDK & sdk, rclcpp::Node & node,
+bool run_with_intake(int fd, SDK & sdk, rclcpp::Node & node,
                   rclcpp::executors::SingleThreadedExecutor & exec,
                   BoardPublishers & pubs, const Binding & binding,
-                  const LegPlan & plan, Supervisor & supervisor, const std::string & mode) {
+                  const LegPlan & plan, Supervisor & supervisor, const std::string & mode,
+                  Intake & intake,FieldCheck verify = {}) {
   if (binding.sensors[0]!=pubs.imu_id() || binding.sensors[1]!=pubs.joints_id())
     throw std::invalid_argument("unbound sensor owner");
-  Intake intake(node);
+
   NavOwner owner(node,binding,[&](const auto & read,uint64_t seq,bool stopping){
     pubs.publish(sdk,read);
     supervisor.observe(read,seq,stopping);
@@ -83,6 +85,15 @@ bool run_reserved(int fd, SDK & sdk, rclcpp::Node & node,
     return supervisor.evidence(read,seq,stopping);
   });
   supervisor.prepare(exec);
-  return serve_live_leg(fd,sdk,binding,plan,intake,owner,mode);
+  return serve_live_leg(fd,sdk,binding,plan,intake,owner,mode,std::move(verify));
 }
+
+template<class SDK, class Supervisor>
+bool run_reserved(int fd, SDK & sdk, rclcpp::Node & node,
+                  rclcpp::executors::SingleThreadedExecutor & exec,
+                  BoardPublishers & pubs, const Binding & binding,
+                  const LegPlan & plan, Supervisor & supervisor, const std::string & mode) {
+  Intake intake(node);
+  return run_with_intake(fd,sdk,node,exec,pubs,binding,plan,supervisor,mode,intake);
 }
+} // namespace moveit_guard::continuous

@@ -8,7 +8,8 @@ namespace moveit_guard::continuous {
 // No mode switch, port opening, automatic approval or recovery here.
 template<class SDK, class Owner>
 bool serve_live_leg(int fd, SDK & sdk, const Binding & binding,
-                    const LegPlan & plan, Intake & intake, Owner & owner, const std::string & mode="REAL") {
+                    const LegPlan & plan, Intake & intake, Owner & owner, const std::string & mode="REAL", FieldCheck verify = {}) {
+  if (mode == "REAL" && !verify) return false;
   return serve_sdk_leg(fd,mode,sdk,binding,plan,
     [&](ros_input::NavFrame & receiver, const ros_input::BoardRead & read,
         uint64_t seq, bool stopping) {
@@ -23,6 +24,6 @@ bool serve_live_leg(int fd, SDK & sdk, const Binding & binding,
       auto input=intake.join(receiver,read,std::move(meta),proof.covered,stopping);
       if (!stopping) input.manual=owner.take_local_approval();
       return input;
-    });
+    }, std::move(verify));
 }
 }  // namespace moveit_guard::continuous

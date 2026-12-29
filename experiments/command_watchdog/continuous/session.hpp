@@ -42,6 +42,7 @@ struct Scan {
   bool coverage_ok = false;
   unsigned raw_near_hits = 0;  // all raw positives <= 0.30 m, including candidate pairs
   unsigned post_candidates = 0;  // subset only, never subtract from the stop count
+  unsigned post_boundary_hits = 0;  // outside the band, diagnostic only; still an obstacle
 };
 struct Input {
   Binding sources;  // verified identities, not the configured expectations

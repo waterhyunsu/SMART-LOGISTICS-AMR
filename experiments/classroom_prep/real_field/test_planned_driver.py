@@ -282,3 +282,74 @@ def test_owner_gap_never_replays_expired_motion(run, gap):
     for _ in range(4):
         run.tick((.03, 0.))
     assert run.state() == 'REVIEW' and run.beat is beat and not run.released
+
+
+class ExecutingRun(Run):
+    """The endpoint cannot observe an executing goal before Nav2 receives it."""
+    requires_executing = True
+
+    def __init__(self, file):
+        self.calls = []
+        super().__init__(file)
+
+    def preflight(self, beat):
+        self.calls.append(('preflight', self.nav.state, beat.seq))
+        return super().exchange(beat)
+
+    def exchange(self, beat):
+        self.calls.append(('live', self.nav.state, beat.seq))
+        return super().exchange(beat)
+
+
+@pytest.fixture
+def staged(tmp_path):
+    trial = ExecutingRun(tmp_path/'owner.db')
+    try:
+        yield trial
+    finally:
+        trial.owner.close()
+
+
+def test_bind_and_pending_take_only_stationary_receipts(staged):
+    staged.begin()
+    assert staged.nav.sent == [(2., 0., 0.)]
+    staged.nav.state = 'pending'
+    staged.tick()
+    assert staged.calls == [('preflight', 'idle', 1), ('preflight', 'pending', 2)]
+    staged.nav.state = 'active'
+    staged.tick()
+    staged.tick((.03, 0.))
+    assert staged.calls[2:] == [('live', 'active', 3), ('live', 'active', 4)]
+    assert staged.state() == 'NAVIGATING' and staged.driver.moving
+
+
+@pytest.mark.parametrize('case', ['missing', 'stale', 'foreign', 'confirmed'])
+def test_preflight_failure_never_dispatches(staged, case):
+    def corrupt(report):
+        if case == 'missing':
+            return None
+        if case == 'stale':
+            return replace(report, stamp=staged.t-.2)
+        if case == 'foreign':
+            return replace(report, binding=replace(report.binding, status_gid=b'v'*16))
+        return replace(report, state='confirmed', zero_ack_ns=report.read_ns-1)
+
+    staged.change = corrupt
+    with pytest.raises(RuntimeError, match='driver reservation'):
+        staged.begin()
+    assert staged.calls == [('preflight', 'idle', 1)]
+    assert not staged.nav.sent and staged.revoked and staged.state() == 'REVIEW'
+
+
+@pytest.mark.parametrize('case', ['pending_motion', 'first_motion', 'lost_preflight', 'mode'])
+def test_invalid_preflight_never_transitions_to_live(staged, case):
+    staged.begin()
+    if case in ('pending_motion', 'lost_preflight'):
+        staged.nav.state = 'pending'
+    if case == 'lost_preflight':
+        staged.change = lambda _: None
+    if case == 'mode':
+        staged.requires_executing = False
+    staged.tick((.03, 0.) if case.endswith('motion') else (0., 0.))
+    assert all(call[0] == 'preflight' for call in staged.calls)
+    assert staged.revoked and staged.nav.canceled and staged.state() == 'REVIEW'

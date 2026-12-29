@@ -473,7 +473,8 @@ class FieldNavigation:
             self._early_zero = self._clock()
             return self._driver.observe_stop()
         return ((state == 'active' or not any(plan.frame.command))
-                and self._fresh() and self._driver.advance() and self._fresh())
+                and self._fresh() and self._driver.advance(executing=state == 'active')
+                and self._fresh())
 
     def step(self, observation, *, plan=None):
         """One serialized ROS owner tick. Keep polling even on loss for late cancellation."""

@@ -264,3 +264,43 @@ def test_two_residuals_stay_blocking():
     assert set(post_labels_1228(s)) == {58, 121}
     assert post_views_1228(s)['front_left'].other_near == (57,)
     assert post_views_1228(s)['rear_left'].other_near == (123,)
+
+
+def test_outer_residual_and_separated_depth_never_clear_a_ray():
+    from .recurring import (post_offset_mm_1228, post_labels_1228,
+                            post_residuals_1228, stationary_labels)
+    rays = [inf]*360
+    rays[57], rays[124] = .164, .213
+    scan = Scan(0., 0., 1., tuple(rays), .16)
+    assert post_offset_mm_1228(57, 164) == 1
+    assert post_offset_mm_1228(124, 213) == 17
+    assert post_offset_mm_1228(57, 161) == -1
+    assert post_offset_mm_1228(55, 164) is None
+    assert not post_labels_1228(scan)
+    assert post_residuals_1228(scan) == {
+        57: 'outer_boundary_unverified', 124: 'unexplained'}
+    assert stationary_labels(scan, ())['raw_near'] == (57, 124)
+    for i in (57, 124):
+        assert observe(scan, Sector(i, 1.), (), .30).state == 'obstacle'
+
+
+def test_cross_record_residuals_keep_both_distances_and_single_hits():
+    from .recurring import compare_residuals_1229
+    a = {(123, 180): 1, (124, 214): 5}
+    b = {(-54, 174): 1, (123, 179): 3, (123, 214): 1, (124, 214): 1}
+    before = a.copy(), b.copy()
+    result = compare_residuals_1229({'first': a, 'second': b})
+    assert result['first'] == (a, {})
+    assert result['second'] == ({(123, 179): 3, (123, 214): 1, (124, 214): 1},
+                                {(-54, 174): 1})
+    assert (a, b) == before
+    assert compare_residuals_1229({'single': a})['single'] == ({}, a)
+    with pytest.raises(ValueError):
+        compare_residuals_1229({'a': a, 'copy': a})
+
+
+@pytest.mark.parametrize('hit', [(57, 163), (57, 164), (57, 301), (-181, 165)])
+def test_cross_record_residuals_reject_bad_bins(hit):
+    from .recurring import compare_residuals_1229
+    with pytest.raises(ValueError):
+        compare_residuals_1229({'record': {hit: 1}})

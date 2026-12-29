@@ -1,0 +1,223 @@
+// One Linux process owns board reads, the staged SDK writer and odometry.
+// With no inherited supervisor channels the only permitted path is inspection.
+#include "field_proof.hpp"
+#include "board_pump.hpp"
+#include "turtlebot3_node/dynamixel_sdk_wrapper.hpp"
+#include "turtlebot3_node/odometry.hpp"
+#include <filesystem>
+#include <iostream>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/file.h>
+#include <termios.h>
+
+using namespace moveit_guard::continuous;
+namespace {
+using Driver=robotis::turtlebot3::DynamixelSDKWrapper;
+using Executor=rclcpp::executors::SingleThreadedExecutor;
+void check(bool ok,const char *why) {
+  if (!ok) throw std::runtime_error(why);
+}
+void exclusive(const std::string & path) {
+  struct stat port{};
+  check(stat(path.c_str(),&port)==0 && S_ISCHR(port.st_mode),"board device");
+  int owned=-1;
+  for (const auto & entry:std::filesystem::directory_iterator("/proc/self/fd")) {
+    const int fd=std::stoi(entry.path().filename().string());
+    struct stat info{};
+    if (!fstat(fd,&info) && S_ISCHR(info.st_mode) && info.st_rdev==port.st_rdev) {
+      check(owned<0 && fd>2,"shared board descriptor");
+      owned=fd;
+    }
+  }
+  check(owned>=0 && !flock(owned,LOCK_EX|LOCK_NB) && !ioctl(owned,TIOCEXCL),"port not exclusive");
+}
+Gid endpoint(rclcpp::Node &node,const std::string &topic,const std::string &owner="") {
+  const auto list=node.get_publishers_info_by_topic(
+      node.get_node_topics_interface()->resolve_topic_name(topic));
+  check(list.size()==1 && (owner.empty() || list.front().node_name()==owner),"publisher not unique or unexpected");
+  const auto &id=list.front().endpoint_gid();
+  return Gid(reinterpret_cast<const char*>(id.data()),id.size());
+}
+struct Parked {
+  Driver &sdk;
+  rclcpp::Node &node;
+  Executor &exec;
+  BoardPublishers &pubs;
+  Intake &intake;
+  int64_t stamp=0,start=0;
+  uint32_t last=0,peak=0;
+  std::array<int32_t,2> lo{},hi{};
+  int min_cv=1300;
+  void sample() {
+    const auto t=local_time();
+    sdk.read_data_set();
+    const ros_input::OpenCRFrame frame(sdk,t.mono,t.wall);
+    const auto &b=frame.board();
+    auto byte=[this](int a){return sdk.get_data_from_device<uint8_t>(a,1);};
+    check(!byte(14) && !byte(15) && byte(148)==1 && !b.velocity[0] && !b.velocity[1],
+          "not idle or another heartbeat owner");
+    for (int a=150;a<174;++a) check(!byte(a),"residual command");
+    if (!stamp) lo=hi=b.ticks;
+    else {
+      check(b.board_ms>last && b.board_ms-last<100 && t.mono>start &&
+            t.mono-start<100000000 && t.wall>stamp,"board interval");
+      peak=std::max(peak,b.board_ms-last);
+    }
+    last=b.board_ms;
+    start=t.mono;
+    stamp=t.wall;
+    for (size_t i=0;i<2;++i) {
+      lo[i]=std::min(lo[i],b.ticks[i]); hi[i]=std::max(hi[i],b.ticks[i]);
+      check(int64_t(hi[i])-lo[i]<=2,"encoder excursion");
+    }
+    min_cv=std::min(min_cv,sdk.get_data_from_device<int32_t>(42,4));
+    pubs.publish(sdk,b);
+  }
+  void spin() {
+    exec.spin_once(std::chrono::milliseconds(2));
+    intake.audit();
+    check(rclcpp::ok() && !intake.failed() && !node.count_publishers("/clock"),"sensor audit");
+  }
+  void await_reservation(bool inspect,int proof_fd) {
+    bool initial_report=false;
+    const auto until=local_time().mono+(inspect?26000000000LL:120000000000LL);
+    while (local_time().mono<until) {
+      sample();
+      do {
+        spin();
+        if (!inspect) {
+          pollfd req{0,POLLIN,0};
+          if (poll(&req,1,0)) {
+            check(req.revents==POLLIN && !intake.blocked(),"lost supervisor or obstructed");
+            if (!intake.feed.attached()) {
+              check(packet(0)=="sensors","expected sensor receiver");
+              intake.feed.attach(proof_fd);
+            } else if (intake.parked(stamp)) {
+              if (initial_report) return;
+              check(packet(0)=="idle","expected stationary output request");
+              // sample() verified all 24 command bytes and both velocities.
+              const auto out="idle "+std::to_string(start);
+              check(send(0,out.data(),out.size(),MSG_DONTWAIT|MSG_NOSIGNAL)==ssize_t(out.size()),
+                    "lost idle reader");
+              initial_report=true;
+            }
+          }
+        } else check(!node.count_publishers("/cmd_vel"),"unexpected command publisher");
+      } while (local_time().mono-start<33000000);
+    }
+    check(inspect,"no reservation");
+    std::cout<<"streams="<<intake.streams()<<" groups="<<intake.groups
+             <<" scans="<<intake.scans<<" post_only="<<intake.post_only
+             <<" other="<<intake.mixed_or_other
+             <<" boundary_points="<<intake.post_boundary_points
+             <<" unknown_points="<<intake.other_points
+             <<" peak_ms="<<peak<<" min_cv="<<min_cv
+             <<" blocked="<<intake.blocked()<<" authorized=false\n";
+    check(intake.streams()==6 && intake.groups && intake.scans,"incomplete inspection");
+  }
+};
+struct Supervisor {
+  Parked &p;
+  FieldProof &proof;
+  FieldEvidence current{};
+  void prepare(Executor &) {}
+  void observe(const ros_input::BoardRead &,uint64_t,bool) {}
+  FieldEvidence evidence(const ros_input::BoardRead &,uint64_t,bool) {
+    return std::exchange(current,FieldEvidence{});
+  }
+  std::string verify(const std::string &op,uint64_t seq) {
+    auto value=proof.take(op,seq);
+    if (op=="preflight") {
+      p.sample();
+      do {
+        p.spin();
+        check(!p.intake.blocked() && local_time().mono-p.start<50000000,"preflight timeout");
+      } while (!p.intake.parked(p.stamp));
+      const auto now=local_time().mono;
+      check(now-value.view.observed_ns<100000000,"expired preflight");
+      return "pending "+std::to_string(seq)+" 0 "+std::to_string(p.start)+" "+std::to_string(now);
+    }
+    if (op=="tick" || op=="stop") {
+      if (seq==1) {
+        check(op=="tick" && local_time().mono-p.start<100000000,"stale stationary evidence");
+        p.intake.activate(p.stamp);
+      }
+      current=value;
+    }
+    return {};
+  }
+};
+}
+
+int main(int argc,char **argv) try {
+  const bool stream=argc==2 && std::string(argv[1])=="--inspect-feed";
+  const bool inspect=stream || (argc==2 && std::string(argv[1])=="--inspect");
+#ifdef MOVEIT_FIELD_TEST_PTY
+  check(inspect || (argc==2 && std::string(argv[1])=="--virtual-supervised"),"expected test mode");
+#else
+  check(inspect || (argc==2 && std::string(argv[1])=="--supervised"),"expected one mode");
+#endif
+  int proof_fd=-1;
+  if (!inspect) {
+    require_parent(0);
+    struct stat cmd{}, evidence{};
+    check(!fstat(0,&cmd) && !fstat(1,&evidence) && cmd.st_ino!=evidence.st_ino,"shared control channels");
+  }
+  if (stream || !inspect) {
+    require_parent(1);
+    proof_fd=dup(1);
+    check(proof_fd>2 && dup2(2,1)==1,"reserve proof channel");
+  }
+  check(getenv("ROS_AUTOMATIC_DISCOVERY_RANGE") &&
+        std::string(getenv("ROS_AUTOMATIC_DISCOVERY_RANGE"))=="LOCALHOST" &&
+        !getenv("ROS_DISCOVERY_SERVER") && !getenv("ROS_STATIC_PEERS") &&
+        !getenv("ROS_LOCALHOST_ONLY") && !getenv("ROS_NAMESPACE"),"local graph required");
+  rclcpp::init(0,nullptr);
+  rclcpp::NodeOptions topics;
+#ifdef MOVEIT_FIELD_TEST_PTY
+  topics.arguments({"--ros-args","-r","/cmd_vel:=/mock_owner_velocity",
+                     "-r","/navigate_to_pose/_action/status:=/mock_owner_status"});
+#endif
+  auto node=std::make_shared<rclcpp::Node>("moveit_field_owner",topics);
+  auto odom_node=std::make_shared<rclcpp::Node>("moveit_field_odom",rclcpp::NodeOptions()
+    .arguments({"--ros-args","-r","imu:=moveit/imu_corrected"})
+    .parameter_overrides({rclcpp::Parameter("odometry.use_imu",true),
+      rclcpp::Parameter("odometry.frame_id","odom"),
+      rclcpp::Parameter("odometry.child_frame_id","base_footprint"),
+      rclcpp::Parameter("namespace",""),rclcpp::Parameter("odometry.publish_tf",false)}));
+  robotis::turtlebot3::Odometry odom(odom_node,.287,.033);
+  Executor exec;
+  exec.add_node(node); exec.add_node(odom_node);
+  BoardPublishers pubs(*node);
+  Intake intake(*node,true);
+  if (stream) intake.feed.attach(proof_fd);
+#ifdef MOVEIT_FIELD_TEST_PTY
+  const char *path=getenv("MOVEIT_FIELD_PTY");
+  check(path && std::string(path).rfind("/dev/pts/",0)==0,"test requires PTY");
+  const std::string port(path);
+  check(port.size()>9 && port.find_first_not_of("0123456789",9)==std::string::npos,"invalid PTY");
+#else
+  const std::string port="/dev/ttyACM0";
+#endif
+  Driver sdk({port,200,1000000,2.f});
+  exclusive(port);
+  sdk.init_read_memory(10,164);
+  Parked parked{sdk,*node,exec,pubs,intake};
+  parked.await_reservation(inspect,proof_fd);
+  if (inspect) {rclcpp::shutdown();return 0;}
+  const auto plan=reservation(0);
+  Binding binding{plan.goal_id,endpoint(*node,"/cmd_vel","collision_monitor"),
+      {pubs.imu_id(),pubs.joints_id(),endpoint(*node,"/moveit/imu_corrected"),
+       endpoint(*node,"/odom")},endpoint(*node,"/scan"),
+       endpoint(*node,"/navigate_to_pose/_action/status","bt_navigator")};
+  FieldProof proof(proof_fd,plan);
+  Supervisor local{parked,proof};
+  const bool ok=run_with_intake(0,sdk,*node,exec,pubs,binding,plan,local,"REAL",intake,
+    [&](const std::string &op,uint64_t seq){return local.verify(op,seq);});
+  rclcpp::shutdown();
+  return ok?0:3;
+} catch (const std::exception &e) {
+  std::cerr<<"field owner held: "<<e.what()<<std::endl;
+  return 4;
+}

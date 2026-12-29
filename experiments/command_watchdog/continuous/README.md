@@ -230,3 +230,31 @@ python3 -m pytest -q "$live/test_nav_pty.py"
 ```
 
 가상 직렬 포트와 시험용 속도 토픽만 사용한다. 라이다, 위치 신뢰도, 시야 확보, 보드 정지 보장, 작업자 승인은 시험 입력이다. 이 프로그램을 REAL 실행기로 사용하지 않는다. Gazebo 공항 시험과 관제 BENCH는 각각 별개이며 세 결과를 합쳐 실차 왕복 성공으로 해석하지 않는다.
+
+## #69 단일 장치 실행기 [초안-팀합의필요]
+
+[장치 실행기](live/field_owner.cpp)는 기체에서 OpenCR을 단독으로 열고 같은 읽기에서 IMU·양륜·배터리를 발행한다. 보정 IMU로 오도메트리를 만들고 라이다를 포함해 여섯 토픽을 구독한다. 보정 노드와 LiDAR 드라이버는 별도 프로세스다. 위의 Jazzy SDK 빌드 준비 이후 다음 두 타깃을 구별한다.
+
+| 타깃 | 허용 범위 |
+|---|---|
+| `field_owner_pty` | 숫자 형태의 가상 직렬 포트만 사용한다. 속도와 목표 상태도 시험 전용 토픽을 쓴다. |
+| `field_owner` | 기체 전용이다. `--inspect`와 `--inspect-feed`는 읽기 전용이다. 감독 모드는 같은 호스트의 부모 프로세스가 만든 독립 소켓 두 개 없이는 시작되지 않는다. |
+
+가상 포트 재현은 기체와 분리된 PC에서만 수행한다. Jazzy와 위의 시험용 의존성, PYTHONPATH, 빌드 디렉터리가 필요하다. 비어 있는 로컬 도메인에서만 시험한다.
+
+```bash
+cmake --build "$work/build" --target field_owner_pty
+ROS_DOMAIN_ID=93 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
+  RMW_IMPLEMENTATION=rmw_fastrtps_cpp SKIP_DEFAULT_XML=1 \
+  MOVEIT_FIELD_OWNER_PTY="$work/build/field_owner_pty" \
+  python3 -m pytest -q "$live/test_field_owner.py"
+```
+
+### 감독 프로그램과의 연결
+
+1. [device_control_session](../../classroom_prep/real_field/field_runtime.py)에 현장에서 확인한 지도·목표·점유 영역·계획 발행자, 라이다와 보정 IMU의 발행자 ID를 넘긴다. 실행 전 다른 보드 발행자가 있으면 중지한다. 실행 후 새로 나타난 발행자의 이름·타입·ID를 확인한다.
+2. 감독 루프는 매 주기 `poll_device()`로 같은 DDS 표본의 발행자 ID·원본 순번·메시지를 읽는다. 보드가 직접 확인하는 원본 IMU 외의 다섯 토픽이 Python으로 전달된다. 양륜·보정 IMU·오도메트리 시각이 일치하면 `step(observation)`으로 독립적인 현장 판정과 대조한다. 목표 발송 전에는 보드에 남은 명령 24바이트와 양륜 속도가 모두 0인지 본다. 이후에는 SDK가 쓰기를 완료한 시각과 정수로 변환한 실제 명령을 쓴다. 이 응답은 바퀴가 움직였다는 증거가 아니다.
+3. 웹 접수, 경로 승인, 목표 실행, 모터 승인은 구분한다. [DeviceWatchdog](../../classroom_prep/real_field/device_watchdog.py)는 계획·목표 ID와 유효한 현장 관측을 별도 채널에서 대조한다. 실행 중인 목표가 보일 때까지는 정지 표본만 확인한다. 모터 승인은 현장 감독자의 일회성 `approve_motor` 호출이 필요하며 승인 후 새 정지 명령도 필요하다. 첫 속도가 이미 0이 아니면 실패한다.
+4. 철회 즉시 하트비트를 중단한다. 정지 확인 뒤에만 연결 표시가 꺼지는 것을 허용한다. 이후 양륜 움직임·잔류 명령·하트비트 카운터 변경·재연결은 실패다. 최종 정지 관측과 해제 뒤에는 같은 승인으로 재개할 수 없다.
+
+**적용 경계** — 감독 모드는 같은 컴퓨터의 신뢰된 부모 프로세스를 전제로 한다. 소켓 확인만으로 부모가 제공한 현장 판단의 진위가 입증되지 않는다. 현재 격리 설정은 강의실 PC의 원격 Nav2를 직접 발견하지 않는다. 실제 AMCL 위치·동적 장애물·기둥 뒤 독립 시야·시계 대조·감독자·제동 결과를 공급하는 통합 환경과 현장 속도 발행 순서는 미검증이다. 기본 브링업에서 자동 실행하지 않는다. [보드 정지 판정](live/BOARD_STOP.md)을 참고한다.

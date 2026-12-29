@@ -19,6 +19,8 @@ struct Receipt {
   LegPlan leg;
   StopReport stop;
   Reason reason;
+  Command written{};
+  int64_t written_at{};
 };
 
 // Submit one complete observed frame per cycle, including the first at
@@ -186,7 +188,8 @@ private:
       return std::nullopt;
     auto report = cycle_.stop_report(local_time());
     if (failed_.load() || device_.guard_fault.load()) report.state = StopState::fault;
-    return Receipt{checked_, leg_, std::move(report), cycle_.reason()};
+    return Receipt{checked_, leg_, std::move(report), cycle_.reason(),
+                   cycle_.written(), cycle_.written_at()};
   }
 
 public:

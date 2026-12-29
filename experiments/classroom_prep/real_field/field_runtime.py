@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from .budget_bench import estimate
 from .field_clearance import SweptClearance
+from .device_watchdog import DeviceWatchdog
 from .field_inputs import read_action_path, read_grid, read_path
 from .field_replay import ClockWindow
 from .field_sensors import LiveSensors
@@ -60,6 +61,8 @@ class FieldRuntime:
                 or node.get_parameter('use_sim_time').value is not False
                 or node.get_clock().ros_time_is_active or node.count_publishers('/clock')):
             raise ValueError('expected non-simulated field dependencies')
+        self._device = watchdog if isinstance(watchdog, DeviceWatchdog) else None
+        self._device_frame = False
         self.revision = revision
         self._sensors = LiveSensors(sensor_gids)
         inputs = (*sensor_gids.values(), planner_gid, grid_gid)
@@ -133,6 +136,24 @@ class FieldRuntime:
         paired = self._sensors.paired_message()
         if paired is not None:
             self.owner.odometry(*paired)
+
+    def poll_device(self):
+        """Drain original DDS evidence until the next exact board group is ready.
+
+        The caller must service this on its serialized executor, provide current
+        independent interlocks to step(), then continue polling. No grants here.
+        """
+        try:
+            if self._device is None:
+                self._fault()
+            while not self.paired_ready():
+                if not self._device.receive_sensor(self.sensor):
+                    return False
+            self._device_frame = True
+            return True
+        except Exception:
+            self.owner.halt()
+            raise
 
     def paired_ready(self):
         """Run step once per complete board tuple, irrespective of callback order."""
@@ -260,6 +281,15 @@ class FieldRuntime:
         self._plan = None
         return future
 
+    def approve_motor(self, goal_id, plan_id):
+        """Local operator only. Never called by the console or a timer."""
+        ticket = self.owner.reservation()
+        if (self._device is None or ticket is None or ticket.goal_uuid != goal_id
+                or not self._permit or self._permit[:2] != (ticket.command_id, plan_id)
+                or not self._device.approve_motor(goal_id, plan_id)):
+            self._fault()
+        return True
+
     def _progress(self, ticket, issued, replan):
         if (type(issued) is not Issued or not self._permit
                 or self._permit[0] != ticket.command_id or issued.goal_id != ticket.goal_uuid):
@@ -301,10 +331,21 @@ class FieldRuntime:
             self._pose = obs.pose
             ticket = self.owner.reservation()
             progress = None
+            if isinstance(self._device, DeviceWatchdog):
+                if not self._device_frame or issued is not None:
+                    self._fault()
+                self._device_frame = False
+                if ticket is not None:
+                    # One verified output per matched odometry cycle, including
+                    # the pre-dispatch zero and the post-revoke stop samples.
+                    when, speed = self._device.output()
+                    issued = Issued(ticket.goal_uuid, self._sensors.odometry()[0], when, speed)
             if issued is not None or replan is not None:
                 if ticket is None or not obs.valid(_now(), self.revision):
                     self._fault()
                 progress = self._progress(ticket, issued, replan)
+            if self._device is not None and not self._device.observe(obs, ticket):
+                self._fault()
             self.owner.step(obs, plan=progress)
         except Exception:
             self.owner.halt()
@@ -357,3 +398,94 @@ def local_control_session(node, channel, files, revision, **settings):
         port = LocalWatchdog(channel, mode='REAL')
         with control_session(node, port, files, revision, **settings) as session:
             yield session
+
+
+# The LiDAR and corrector are already running. The board owner's publishers
+# do not exist until Popen, so a GID from a previous process must never be used.
+_EXTERNAL = {'/scan': 'sensor_msgs/msg/LaserScan',
+             '/moveit/imu_corrected': 'sensor_msgs/msg/Imu'}
+_CHILD = {'/imu': ('moveit_field_owner', 'sensor_msgs/msg/Imu'),
+          '/joint_states': ('moveit_field_owner', 'sensor_msgs/msg/JointState'),
+          '/battery_state': ('moveit_field_owner', 'sensor_msgs/msg/BatteryState'),
+          '/odom': ('moveit_field_odom', 'nav_msgs/msg/Odometry')}
+
+
+def _device_sources(node, pins, process=None):
+    """Reject conflicts immediately. Wait only for absent child publishers."""
+    if (type(pins) is not dict or pins.keys() != _EXTERNAL.keys()
+            or not all(_valid_gid(value) for value in pins.values())):
+        raise ValueError('pin the running LiDAR and corrected IMU only')
+    ids = dict(pins)
+    deadline = time.monotonic() + 5.
+    while True:
+        if node.count_publishers('/clock') or (process is not None and process.poll() is not None):
+            raise RuntimeError('simulated clock or field owner exited')
+        for topic in (*_EXTERNAL, *_CHILD):
+            endpoints = node.get_publishers_info_by_topic(topic)
+            if topic in _CHILD and process is None:
+                if endpoints:
+                    raise ValueError('board publisher already present')
+                continue
+            if not endpoints and topic not in ids:
+                continue
+            if len(endpoints) != 1:
+                raise ValueError('missing or competing sensor source')
+            pub = endpoints[0]
+            gid = bytes(pub.endpoint_gid)
+            if (not _valid_gid(gid) or ids.setdefault(topic, gid) != gid
+                    or (topic in _EXTERNAL and pub.topic_type != _EXTERNAL[topic])
+                    or (topic in _CHILD and (pub.node_namespace != '/'
+                        or (pub.node_name, pub.topic_type) != _CHILD[topic]))):
+                raise ValueError('unexpected sensor source')
+        if len(set(ids.values())) != len(ids):
+            raise ValueError('sensor sources share a GID')
+        if process is None:
+            return ids
+        if time.monotonic() >= deadline:
+            raise TimeoutError('field sensor discovery incomplete')
+        if ids.keys() == _EXTERNAL.keys() | _CHILD.keys():
+            # Raw /imu is consumed and checked by the C++ owner itself.
+            del ids['/imu']
+            return ids
+        time.sleep(.02)
+
+
+@contextmanager
+def device_control_session(node, executable, files, revision, *, sensor_gids, **settings):
+    """Single local supervisor; requires independent field evidence each step.
+
+    No approval, goal, clock echo or fake observation is supplied here.
+    Bring up the LiDAR and exact IMU corrector first. Supply only their
+    trusted /scan and /moveit/imu_corrected publisher IDs in sensor_gids.
+    """
+    import os
+    import socket
+    import subprocess
+    from contextlib import ExitStack
+
+    path = Path(executable).resolve(strict=True)
+    if (path.name != 'field_owner' or not path.is_file()
+            or path.stat().st_mode & 0o022 or path.stat().st_uid != os.geteuid()
+            or os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST'
+            or os.environ.get('MOVEIT_FIELD_PTY') is not None):
+        raise ValueError('expected a private local field build')
+    pins = _device_sources(node, sensor_gids)
+    with ExitStack() as stack:
+        control, child, proof, evidence = [
+            stack.enter_context(s) for _ in range(2)
+            for s in socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)]
+        device = DeviceWatchdog(control, proof)
+        proc = subprocess.Popen([path, '--supervised'], stdin=child, stdout=evidence)
+        child.close()
+        evidence.close()
+        try:
+            sources = _device_sources(node, pins, proc)
+            with control_session(node, device, files, revision,
+                                 sensor_gids=sources, **settings) as session:
+                yield session
+        finally:
+            device.close()
+            # Allow the writer to invalidate and attempt zero on peer loss.
+            # Never kill a running board owner as a substitute for a stop.
+            if proc.wait(timeout=3) != 0:
+                raise RuntimeError('field owner held; check the board before reusing it')

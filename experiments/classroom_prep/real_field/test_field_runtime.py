@@ -1,6 +1,7 @@
 """Exercise REAL admission with synthetic messages and no graph or motor channel."""
 from dataclasses import replace
 import math
+import socket
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,6 +9,7 @@ import httpx
 import pytest
 
 from . import field_runtime as runtime
+from . import device_watchdog
 from .test_destinations import packet, EXTRA
 from .test_field_inputs import grid, path
 from .test_field_sensors import SOURCES, messages
@@ -107,6 +109,74 @@ def rig(tmp_path, monkeypatch):
         with httpx.Client(base_url=f'http://127.0.0.1:{port}', trust_env=False,
                           headers={'Authorization': 'Bearer ' + key}) as r.client:
             yield r
+
+
+@pytest.fixture
+def device(rig, monkeypatch):
+    """Exercise the real observation checks while keeping the stand's virtual driver."""
+    control, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    proofs, listener = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with control, peer, proofs, listener:
+        monkeypatch.setattr(device_watchdog, 'time', SimpleNamespace(monotonic_ns=rig.ns))
+        port = Mock(wraps=device_watchdog.DeviceWatchdog(control, proofs))
+        monkeypatch.setattr(rig.live, '_device', port)
+        yield port
+
+
+def test_device_observes_restricted_report_without_automatic_approval(rig, device):
+    rig.start()
+    rig.update()
+    rig.issue()
+    obs, ticket = device.observe.call_args.args
+    assert ticket == rig.live.owner.reservation() and obs.goal_id == rig.goal
+    assert rig.obs.voltage == 11.8 and obs.voltage == 11.5
+    device.approve_motor.assert_not_called()
+    device.approve_motor.return_value = True
+    plan = rig.bound.leg.plan_id
+    assert rig.live.approve_motor(rig.goal, plan) is True
+    device.approve_motor.assert_called_once_with(rig.goal, plan)
+
+
+@pytest.mark.parametrize('fault', ['near', 'output', 'grid'])
+def test_device_never_receives_unrestricted_clearance(rig, device, monkeypatch, fault):
+    rig.start()
+    rig.update(near=fault == 'near')
+    if fault == 'output':
+        rig.output.node_name = 'docking_server'
+    elif fault == 'grid':
+        monkeypatch.setattr(rig.live._area, 'current', lambda: False)
+    assert rig.obs.valid(rig.t, rig.revision)
+    device.observe.reset_mock()
+    with pytest.raises(ValueError):
+        rig.live.step(rig.obs)
+    device.observe.assert_called_once()
+    obs, ticket = device.observe.call_args.args
+    assert ticket.goal_uuid == rig.goal and not obs.valid(rig.t, rig.revision)
+    if fault == 'near':
+        assert obs.raw_near_hits > 0
+    elif fault == 'output':
+        assert not obs.navigation_ready
+    else:
+        assert not obs.clearance
+    with pytest.raises(ValueError):
+        rig.live.approve_motor(rig.goal, rig.bound.leg.plan_id)
+    device.approve_motor.assert_not_called()
+    assert rig.revoked and rig.nav.canceled and rig.state() == 'REVIEW'
+
+
+@pytest.mark.parametrize('fault', ['goal', 'plan', 'refusal'])
+def test_motor_grant_needs_ticket_plan_and_device_acceptance(rig, device, fault):
+    rig.start()
+    goal = 'wrong' if fault == 'goal' else rig.goal
+    plan = 'wrong' if fault == 'plan' else rig.bound.leg.plan_id
+    with pytest.raises(ValueError):
+        rig.live.approve_motor(goal, plan)
+    if fault == 'refusal':
+        # The device itself has no executing binding on this virtual stand.
+        device.approve_motor.assert_called_once_with(goal, plan)
+    else:
+        device.approve_motor.assert_not_called()
+    assert rig.revoked and rig.nav.canceled and rig.state() == 'REVIEW'
 
 
 def test_control_session_accepts_new_plan_but_never_extends_cap(rig):
@@ -445,3 +515,29 @@ def test_e_http_real_round_trip_without_ros_or_devices(tmp_path, monkeypatch):
     with sqlite3.connect(tmp_path/'operator.db') as db:
         assert db.execute('SELECT waypoint_id, attempts, state FROM nav_commands ORDER BY rowid'
                           ).fetchall() == [('G2', 1, 'ARRIVED'), ('HOME', 1, 'ARRIVED')]
+
+
+def test_device_packets_preserve_actual_source_and_drive_restrictions(rig, monkeypatch):
+    from rclpy.serialization import serialize_message
+    from .test_device_watchdog import Session
+    raw = Session()
+    with raw.c, raw.p:
+        monkeypatch.setattr(rig.live, '_device', raw.port)
+        try:
+            assert not rig.live.poll_device()
+            assert raw.c.recv(64) == b'sensors'
+            rows = messages(rig.ns()-5_000_000)
+            rows['/scan'].ranges[57] = .164
+            for topic in ('/scan', '/battery_state', '/joint_states', '/moveit/imu_corrected',
+                          '/odom'):
+                raw.p.send(topic.encode() + b'\0' + SOURCES[topic] +
+                           (42).to_bytes(8, 'little') + serialize_message(rows[topic]))
+            assert rig.live.poll_device()
+            assert rig.live.paired_ready()
+            obs = initial_observation(rig.t, rig.revision, (0., 0., 0.))
+            restricted = rig.live._sensors.restrict(
+                replace(obs, odom_gid=SOURCES['/odom']), rig.ns(), rig.ns())
+            assert restricted.voltage == pytest.approx(11.5)
+            assert restricted.raw_near_hits == 1 and not restricted.valid(rig.t, rig.revision)
+        finally:
+            raw.port.close()

@@ -1,6 +1,7 @@
 // Construct Jazzy message types in memory only. No ROS initialization.
 #include "driver_cycle.hpp"
 #include "feedback_join.hpp"
+#include "sdk_leg.hpp"
 #include <atomic>
 #include <iostream>
 
@@ -24,6 +25,32 @@ std_msgs::msg::Header header(const char * frame) {
   h.stamp.sec = 1;
   h.stamp.nanosec = 234567890;
   return h;
+}
+
+void revoked_lease() {
+  BoardLease lease;
+  std::array<uint8_t,174> registers{};
+  registers[148] = 1;
+  const auto byte = [&](int address) {return registers.at(address);};
+  lease.check(byte, std::nullopt, false, {});
+  registers[19] = 42;
+  registers[15] = 1;
+  lease.check(byte, 42, false, {1,1});
+  lease.check(byte, 42, true, {});
+  registers[15] = 0;
+  invalid([&]{lease.check(byte, 42, false, {});});
+  invalid([&]{lease.check(byte, 42, true, {0,1});});
+  invalid([&]{lease.check(byte, 41, true, {});});
+  for (int i=150; i<174; ++i) {
+    registers[i] = 1;
+    invalid([&]{lease.check(byte, 42, true, {});});
+    registers[i] = 0;
+  }
+  lease.check(byte, 42, true, {});
+  lease.check(byte, 42, true, {});
+  registers[15] = 1;
+  invalid([&]{lease.check(byte, 42, true, {});});
+  invalid([&]{lease.check(byte, 42, false, {});});
 }
 
 void commands() {
@@ -98,6 +125,23 @@ void scans() {
   s.ranges.assign(360, 2.);
   CHECK(!input::scan(s, false).coverage_ok);
   CHECK(input::scan(s, true).coverage_ok);
+  {
+    auto field = s;
+    // 12/29 observations. A 1 mm outer residual and a 17 mm offset
+    // remain real hits even if both neighbours look like post returns.
+    field.ranges[180+57] = .164f;
+    field.ranges[180+58] = .162f;
+    field.ranges[180+123] = .196f;
+    field.ranges[180+124] = .213f;
+    const auto diagnostic = input::scan(field, false);
+    CHECK(diagnostic.raw_near_hits == 4 && diagnostic.post_candidates == 2);
+    CHECK(diagnostic.post_boundary_hits == 1 && !diagnostic.coverage_ok);
+    field.ranges[180+57] = .161f;  // closer is never an outer residual
+    field.ranges[180+55] = .164f;  // outside the angular band
+    const auto changed = input::scan(field, true);
+    CHECK(changed.raw_near_hits == 5 && changed.post_candidates == 2);
+    CHECK(changed.post_boundary_hits == 0);
+  }
   s.ranges[0] = .001f;
   s.ranges[91] = .157f;
   s.ranges[92] = .157f;
@@ -359,6 +403,7 @@ void stopped_join() {
 }  // namespace
 
 int main() {
+  revoked_lease();
   commands();
   scans();
   feedback();

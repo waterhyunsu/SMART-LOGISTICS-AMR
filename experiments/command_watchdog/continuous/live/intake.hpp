@@ -3,6 +3,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include "../sdk_leg.hpp"
 #include <map>
+#include "sensor_feed.hpp"
 
 namespace moveit_guard::continuous {
 // One serialized executor. No device access, ROS publishers or automatic approval.
@@ -20,7 +21,7 @@ class Intake {
     bool complete() const {return raw.msg && corrected.msg && joints.msg && odom.msg;}
   };
   rclcpp::Node & node_;
-  const bool audit_only_;
+  bool audit_only_;
   std::optional<std::chrono::steady_clock::time_point> startup_end_;
   std::vector<rclcpp::SubscriptionBase::SharedPtr> subs_;
   std::map<int64_t, Group> pending_;
@@ -29,6 +30,7 @@ class Intake {
   Seen<Laser> laser_;
   bool failed_ = false, blocked_ = false;
   int64_t joined_ = 0;
+  bool parked_scan_ = false;
   void fault(const std::string & why) {
     if (!failed_) RCLCPP_ERROR(node_.get_logger(),"live intake %s groups=%zu",why.c_str(),groups);
     failed_=true;
@@ -52,6 +54,7 @@ class Intake {
           if (audit_only_ && !startup_end_ && topic!="/scan" && topic!="/battery_state")
             startup_end_=std::chrono::steady_clock::now()+std::chrono::seconds(6);
           store(t, Seen<M>{m,from});
+          if (!failed_) feed.forward(topic,*m,info);
           if (pending_.size()>4) {
             if (audit_only_ && !groups && !pending_.begin()->second.complete() &&
                 startup_end_ && std::chrono::steady_clock::now()<*startup_end_) ++startup_partial;
@@ -62,24 +65,30 @@ class Intake {
       }));
   }
 public:
+  SensorFeed feed;
   size_t startup_partial=0, groups=0, scans=0, post_only=0, mixed_or_other=0;
+  size_t post_boundary_points=0, other_points=0;
   explicit Intake(rclcpp::Node & node, bool audit_only=false) : node_(node), audit_only_(audit_only) {
     listen<Imu>("/imu",[this](auto t,auto v){pending_[t].raw=v;});
     listen<Imu>("/moveit/imu_corrected",[this](auto t,auto v){pending_[t].corrected=v;});
     listen<Joint>("/joint_states",[this](auto t,auto v){pending_[t].joints=v;});
     listen<Odom>("/odom",[this](auto t,auto v){pending_[t].odom=v;});
     listen<Battery>("/battery_state",[this](auto,auto v){
-      if (!(v.msg->voltage >= 11.2f && v.msg->voltage <= 13.f)) fault("battery");
+      if (!v.msg->present || !v.msg->header.frame_id.empty() || !(v.msg->voltage >= 11.2f && v.msg->voltage <= 13.f)) fault("battery");
     });
     listen<Laser>("/scan",[this](auto,auto v){
       const auto s = ros_input::scan(*v.msg,false);
       ++scans;
       if (s.raw_near_hits) {
         blocked_=true;
+        // Point counts complement the two per-scan counters below.
+        post_boundary_points+=s.post_boundary_hits;
+        other_points+=s.raw_near_hits-s.post_candidates-s.post_boundary_hits;
         if (s.post_candidates == s.raw_near_hits) ++post_only;
         else ++mixed_or_other;
       }
-      if (!audit_only_ && laser_.msg) fault("unconsumed scan");
+      if (!audit_only_ && laser_.msg && !parked_scan_) fault("unconsumed scan");
+      parked_scan_=false;
       laser_=v;
     });
   }
@@ -118,6 +127,19 @@ public:
       pending_.erase(pending_.begin());
     }
   }
+  // Transition once, preserving every earlier veto, source and stamp.
+  bool parked(int64_t stamp) const {
+    return audit_only_ && !failed_ && !blocked_ && streams()==6 && groups>=4 &&
+      pending_.empty() && joined_==stamp && stamps_.at("/battery_state")==stamp &&
+      laser_.msg && local_time().wall>=stamps_.at("/scan") &&
+      local_time().wall-stamps_.at("/scan")<500000000;
+  }
+  void activate(int64_t stamp) {
+    if (!parked(stamp)) throw std::invalid_argument("stationary intake not ready");
+    parked_scan_=true;
+    audit_only_=false;
+    groups=0;
+  }
   // Consume only the exact board transaction. Caller independently supplies the
   // graph binding, active goal, collision coverage and field interlocks.
   Input join(ros_input::NavFrame & target, const ros_input::BoardRead & board,
@@ -150,6 +172,7 @@ public:
     if (laser_.msg) {
       target.laser(*laser_.msg,covered,laser_.sender);
       laser_={};
+      parked_scan_=false;
     }
     if (stopping && meta.manual) throw std::invalid_argument("approval after revoke");
     failed_=false;

@@ -20,6 +20,7 @@ class DriverCycle {
   std::atomic<bool> revoked_{false};
   uint64_t acknowledged_ = 0;
   Time last_ack_{}, zero_ack_{};
+  Command written_{};
   StopEvidence stopped_;
 
   bool faulted() const {
@@ -56,6 +57,10 @@ public:
     : session_(std::move(binding), std::move(plan)) {}
   void revoke() { revoked_.store(true); }
   State state() const { return revoked_.load() ? State::ended : session_.state(); }
+  // Snapshot only while holding the writer lock. Never echo a requested
+  // velocity as the actual, quantized SDK output.
+  Command written() const {return written_;}
+  int64_t written_at() const {return last_ack_.mono;}
   Reason reason() const { return session_.reason(); }
 
   // The independent writer checks this even when its input source is silent.
@@ -96,6 +101,7 @@ public:
   // acquiring the serial lock. No delayed worker may reuse an earlier command.
   template<class Device, class Snapshot, class Clock>
   bool poll(Device & device, Snapshot snapshot, Clock clock) {
+    Command encoded{};
     bool selected = false, nonzero = false, stopping = false;
     // The previous output may remain in effect until this write completes.
     // advance() can replace its command or enter the stopped state.
@@ -129,6 +135,7 @@ public:
             return;
           }
           if (revoked_.load() || device.guard_fault.load()) return;
+          encoded = cmd;
           nonzero = cmd.linear || cmd.angular;
           std::memcpy(bytes, &cmd.linear, sizeof(cmd.linear));
           std::memcpy(bytes + 20, &cmd.angular, sizeof(cmd.angular));
@@ -153,6 +160,7 @@ public:
       if (nonzero ? !session_.output_current(completed) : !session_.observations_current(completed))
         return fail(device, Reason::timeout);
       acknowledged_ = session_.sequence();
+      written_ = encoded;
       last_ack_ = completed;
       if (stopping && !zero_ack_.mono) {
         zero_ack_ = completed;
