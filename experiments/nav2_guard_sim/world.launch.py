@@ -53,6 +53,10 @@ def parameters(params, directory, *, round_trip=False):
         max_velocity=[.16, 0., .60], min_velocity=[0., 0., -.60],
         max_accel=[.5, 0., 1.], max_decel=[-.5, 0., -1.],
         velocity_timeout=.2, stamp_smoothed_velocity_with_smoothing_time=False)
+    if round_trip:
+        # Two opportunities to pick up each original 20 Hz command. A tick
+        # with the same source stamp cannot renew the lease or move a wheel.
+        params['velocity_smoother']['ros__parameters']['smoothing_frequency'] = 40.
     params['collision_monitor']['ros__parameters'].update(
         cmd_vel_in_topic='cmd_vel_smoothed', cmd_vel_out_topic='/guard_sim/checked')
     return params
@@ -85,10 +89,12 @@ def generate_launch_description():
     round_trip = os.environ.get('MOVEIT_GUARD_ROUND_TRIP') == '1'
     parameters(params, folder, round_trip=round_trip)
     map_path = AIRPORT / 'assets/airport.yaml'
-    if os.environ.get('MOVEIT_CIRCUIT_CONFIG'):
-        from experiments.nav2_guard_sim.circuit import build_world, keep_valid_final_path
-        config = Path(os.environ['MOVEIT_CIRCUIT_CONFIG'])
+    if os.environ.get('MOVEIT_CIRCUIT_CONFIG') or os.environ.get('MOVEIT_GUARD_F75') == '1':
+        from experiments.nav2_guard_sim.circuit import keep_valid_final_path
         keep_valid_final_path(params['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml'])
+    if os.environ.get('MOVEIT_CIRCUIT_CONFIG'):
+        from experiments.nav2_guard_sim.circuit import build_world
+        config = Path(os.environ['MOVEIT_CIRCUIT_CONFIG'])
         sdf.find('world/physics/max_step_size').text = '0.010'
         build_world(sdf, model, params, json.loads(config.read_text()))
         map_path = config.with_name('map.yaml')

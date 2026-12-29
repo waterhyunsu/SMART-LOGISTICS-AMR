@@ -90,6 +90,24 @@ def test_duplicate_smoother_tick_cannot_forward_change_or_refresh_lease():
     assert s.timing['duplicates_since_valid'] == 1
 
 
+def test_twice_as_many_smoother_ticks_still_allow_only_one_write_per_header():
+    s = prepared()
+    for i in range(40):
+        now = 1. + i*.025
+        stamp = 1. + (i//2)*.05
+        if i:
+            inputs(s, now, stopped=False)
+        value = s.command(now, now, stamp, (.1, .2))
+        if i % 2:
+            assert value is None
+        else:
+            assert value == (.1, .2)
+        assert s.last_command == (stamp + .2, stamp)
+    assert s.duplicates == 20
+    assert s.command(1.98, 1.98, stamp, ZERO) == ZERO
+    assert s.reason == 'zero'
+
+
 def test_zero_still_stops_on_repeated_header():
     s = prepared()
     assert s.command(1., 1., 1., (.1, .2)) != ZERO
@@ -372,7 +390,8 @@ def test_missing_dds_timestamps_leave_deadlines_unchanged():
 def test_observed_clock_gap_survives_short_final_spin(monkeypatch):
     s = prepared()
     assert s.command(1., 1., 1., (.1, .2)) != ZERO
-    wall, cpu = iter((1., 1.13, 1.13, 1.14, 1.14, 1.182)), iter((2., 2.001, 2.004, 2.005))
+    wall = iter((1., 1.13, 1.13, 1.14, 1.14, 1.182))
+    cpu = iter((2., 2.001, 2.002, 2.003, 2.004, 2.005))
     monkeypatch.setattr(trial, 'monotonic', lambda: next(wall))
     monkeypatch.setattr(trial, 'thread_time', lambda: next(cpu))
     zeros = []
@@ -384,6 +403,28 @@ def test_observed_clock_gap_survives_short_final_spin(monkeypatch):
     assert s.timing['max_spin_ms'] == 130.
     assert s.timing['peak_spin_cpu_ms'] == 1.
     assert s.timing['peak_spin_sim_ms'] == 0.
+    assert s.timing['peak_spin_requested_ms'] == 10.
+    assert s.timing['stop_clock_window'] == s.timing['peak_clock_window'] == dict(
+        wall_ms=182., sim_ms=0., cpu_ms=5., spins=3, dds={})
+
+
+def test_peak_clock_gap_includes_only_its_own_dds_deliveries(monkeypatch):
+    s = prepared()
+    wall = iter((1., 1.008, 1.008, 1.061, 1.061, 1.065, 1.065, 1.069))
+    cpu = iter((2., 2.001, 2.001, 2.002, 2.002, 2.003, 2.003, 2.004))
+    sim = iter((1., 1.005, 1.005, 1.005, 1.005, 1.010, 1.010, 1.015))
+    monkeypatch.setattr(trial, 'monotonic', lambda: next(wall))
+    monkeypatch.setattr(trial, 'thread_time', lambda: next(cpu))
+    for topic, latency in [('odom', 30), ('imu', 2), ('imu', 3), ('imu', 25)]:
+        def receive(_):
+            info = dict(source_timestamp=900000000, received_timestamp=901000000)
+            s.observe_sensor(topic, 901000000+latency*10**6, info, .001)
+        trial.guarded_spin(s, receive, lambda: next(sim), lambda: pytest.fail('not expired'))
+    assert s.timing['imu_max_receive_to_callback_ms'] == 25.
+    assert s.timing['peak_clock_window'] == dict(
+        wall_ms=57., sim_ms=5., cpu_ms=2., spins=2,
+        dds={'imu': dict(callbacks=2, source_to_receive_ms=1., receive_to_callback_ms=3.)})
+    assert 'stop_clock_window' not in s.timing
 
 
 def test_gc_measurement_preserves_policy_and_cleans_up_on_exception(monkeypatch):
@@ -415,3 +456,23 @@ def test_sensor_dds_timing_cannot_renew_sample_or_mix_command_metrics():
                             odom_max_receive_to_callback_ms=5., odom_max_source_to_receive_ms=1.)
     assert not s.check(1.195, 1.02)
     assert s.reason == 'odom'
+
+
+def test_short_and_straight_legs_are_distinct():
+    from math import pi
+    assert trial.return_point(False) == ('S1', (.55, .20), pi / 2)
+    assert trial.return_point(True) == ('F75', (.75, 0.), pi)
+    assert trial.arrival_error((.75, 0.), -pi, (.75, 0.), pi, True) == (0., 0.)
+    with pytest.raises(RuntimeError):
+        trial.arrival_error((.75, 0.), 0., (.75, 0.), pi, True)
+
+
+def test_return_waits_for_odom_with_room_for_acceptance():
+    s = Session()
+    assert not trial.fresh_departure(s, 1., 1.)
+    inputs(s, 1.)
+    assert trial.fresh_departure(s, 1.02, 1.02)
+    assert not trial.fresh_departure(s, 1.08, 1.02)
+    assert not trial.fresh_departure(s, 1.02, 1.08)
+    assert not trial.fresh_departure(s, 1.01, .94)
+    assert s.started is None and s.reason is None

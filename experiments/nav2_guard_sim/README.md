@@ -7,7 +7,7 @@ A의 **Gazebo 전용 실험**이다. 공항 SIM의 공개 월드와 Waffle 모�
 계측 중에도 기존 전송 경로는 하나다. [D의 기록기](../../ros2_ws/src/amr_navigation/amr_navigation/sim_trace.py)가 같은 구독을 감싼다. 아래 세 가지 공개 공항 시험에는 다섯 지점 순회의 비공개 지도를 사용하지 않는다.
 
 - 초기 통합 실행에서 오도메트리 공백 229ms, HOME 명령 만료, 활성화 뒤 첫 정지 근거 만료, 위치 추정 종료 요청 시간 초과가 각각 있었다. 실패한 실행을 성공에 포함하지 않았다.
-- 공개 월드에는 물리 주기 5ms, 목표 실시간 배율 1, 오도메트리 50Hz, IMU 100Hz를 사용한다. 사용하지 않는 깊이 영상 생성은 제외한다. 20Hz 제어·감속, 5Hz 스캔과 모든 만료 한도는 유지한다. 강의실 순회는 기존 10ms·100Hz 오도메트리 설정을 유지한다.
+- 당시 공개 월드에는 물리 주기 5ms, 목표 실시간 배율 1, 오도메트리 50Hz, IMU 100Hz를 사용했다. 사용하지 않는 깊이 영상 생성은 제외했다. 20Hz 제어·감속, 5Hz 스캔과 모든 만료 한도는 유지했다. 12월 29일 공개 왕복만 감속 주기를 변경했다. 강의실 순회는 기존 10ms·100Hz 오도메트리 설정을 유지한다.
 - 위치 추정 관리 서비스에 미리 연결하고, 활성화 뒤 첫 목표 직전에도 정지 표본을 다시 받는다. 각 시험은 내비게이션과 위치 추정 종료 응답을 받은 뒤 ROS 브리지를 닫고 마지막에 전용 Gazebo 서버를 종료한다. SIGTERM 강제 전환, 노드 오류나 비정상 반환은 전체 실패다. D의 과거 공용 PC 종료 오류 원인은 그 환경에서 재확인해야 한다.
 - UTM ARM64 Jazzy에서 이 설정으로 D 기록기를 사용한 S1 왕복·취소·단일 도착이 각 1회 정상 종료했다. 왕복의 독립 오차는 S1 5.03cm·0.0244rad, HOME 5.28cm·0.0253rad였다. 취소 시 마지막 전달부터 0까지 158.5ms, 복구 뒤 비영 입력 거절 1건이었다. 단일 도착은 자체 기준으로 9.92cm·0.1536rad였다. 이 단일 결과는 왕복 기준 8cm·0.10rad를 충족하지 않는다.
 
@@ -67,6 +67,48 @@ NavigateToPose → controller_server (RPP)
 
 소수의 비교 실행이며 한 가지 변경의 효과로 단정할 수 없다. 방향과 회전 여유를 함께 정해야 한다. HTTP를 통과하는 [BENCH](../classroom_prep/real_field/README.md)와 이 실험은 별개다. 이 실험은 Nav2 액션부터 Gazebo까지 확인한다. 실측 좌표, E의 화면, 실차 드라이버, 적재·인계는 사용하지 않는다.
 
+### 12월 29일 공개 왕복에서 명령 처리 간격 단축
+
+20Hz 제어기와 20Hz 감속기가 한 주기씩 엇갈리면 같은 원본 시각을 두 번 받고 다음 갱신까지 약 100ms가 걸릴 수 있다.
+공개 `--round-trip`과 `--near-trip`에서 감속 계산을 40Hz로 설정해 원본 명령을 25ms 간격으로 확인한다.
+같은 시각의 비영 명령은 폐기하고 정지는 즉시 전달한다. 가감속·속도·충돌 감시·명령과 센서 만료 기준은 유지했다.
+단일 도착과 중단 시험은 20Hz, 강의실 순회는 기존 50Hz 감속 설정을 유지한다.
+
+UTM ARM64의 공개 공항 SIM에서 앞선 세 번은 HOME 명령 만료, HOME 오도메트리 만료, S1 명령 만료로 중단됐다.
+HOME 두 건에서 실행기 호출은 각각 99.247ms와 192.574ms였고 관측한 SIM 시각은 0ms와 5ms만 진행했다.
+이후 비교 결과는 아래와 같다. 명령 간격은 새 원본 헤더의 콜백 진입 시각과 직전 승인 시각의 차이 중 최댓값이다.
+
+| 감속 주기 | S1 / HOME 최대 명령 간격(ms) | S1 / HOME 월드 정차 오차(cm) | 종료 |
+|---|---|---|---|
+| 20Hz 재확인 | 99.367 / 123.242 | 4.92 / 3.64 | 정상 |
+| 40Hz 1회 | 60.230 / 82.916 | 4.67 / 5.38 | 정상 |
+| 40Hz 2회 | 68.932 / 84.576 | 4.57 / 6.58 | 정상 |
+| 40Hz 3회 | 71.714 / 99.589 | 4.77 / 3.44 | 정상 |
+| 40Hz 4회 | 84.264 / 118.480 | 4.72 / 4.57 | 정상 |
+
+네 번 모두 공개 왕복 기준 8cm·0.10rad 안이지만 HOME 두 건은 5cm를 넘었다. 동일한 부하를 재현한 비교가 아니므로 간헐 정체 해소는 미확인이다.
+별도 20Hz `--interrupt` 두 회에서 마지막 전달 후 127.4ms와 149.2ms에 0을 출력하고 복구 뒤 비영 명령을 거절했다.
+공개 합성 구간은 직선 약 58.5cm다. 이 시험으로 실차 75cm 왕복이나 OpenCR 제동을 판정하지 않는다.
+
+### 정면 75cm 왕복 · 공개 공항 월드
+
+`--near-trip`은 정면 75cm에 놓은 F75에서 HOME을 바라보고 멈춘다. 정지 확인 후 새 목표로 HOME에 돌아와 처음 방향을 맞춘다. [기체의 구간별 시간 계산](../classroom_prep/real_field/near_trip.py)과 같은 자세 순서를 쓴다. 이 SIM의 설정 속도는 0.16m/s와 0.50rad/s다. 기체용 저속 설정이나 SDK를 사용하지 않는다.
+
+UTM의 초기 비교 두 번 중 첫 회는 HOME 25초 만료, 다음은 완주였다. 두 번째 실행에서 반환점에서 방향을 바꾸다 되돌리는 동작이 있었고 전진 구간에 20.6초가 걸렸다. 최종 정렬 중에도 새 경로가 반복 전달됐다. 강의실 순회에서 쓰던 [기존 경로 유효성 검사](circuit.py)를 이 시험에도 적용했다. 목표가 같고 8cm 이내에서 경로가 유효할 때만 그 경로를 유지한다. 충돌 감시와 정지 기준은 유지한다.
+
+경로 처리만 바꾼 첫 회는 HOME 시작 때 기체 이동 기록의 나이가 183.567ms로 180ms를 넘었다. HOME 비영 출력은 0건이었다. 두 목표 모두 보내기 전 남은 센서 유효 시간이 두 시계에서 120ms 이상 확보될 때까지 최대 2초 기다리도록 했다. 기다리는 동안 주행하지 않으며 명령·관측의 기존 기한을 연장하지 않는다.
+
+| 환경 · 최종 반복 | F75 오차 cm / rad | HOME 오차 cm / rad | 결과 |
+|---|---:|---:|---|
+| UTM ARM64 1 | 4.81 / 0.0466 | 2.70 / 0.0270 | 정상 |
+| UTM ARM64 2 | 도착 전 중단 | 미발송 | 비영 출력 5건 후 명령 만료 |
+| UTM ARM64 3 | 4.89 / 0.0473 | 3.75 / 0.0294 | 정상 |
+| 강의실 PC x86_64 1 | 4.88 / 0.0447 | 3.36 / 0.0419 | 정상 |
+| 강의실 PC x86_64 2 | 4.55 / 0.0376 | 2.44 / 0.0097 | 정상 |
+| 강의실 PC x86_64 3 | 4.90 / 0.0359 | 2.76 / 0.0249 | 정상 |
+
+종료 코드와 Gazebo 월드의 최종 위치·방향으로 판정했다. UTM 두 번째 실행에서 직전 유효 명령 이후 단조 시계로 196.047ms, 남아 있던 유효 시간은 182.822ms였다. 이때 시뮬레이션 시계 기준으로는 115ms가 남았다. 멈춘 회차는 재시도로 대체하지 않았다. 최초 지연 위치는 [미확인]이다.
+
 ## 중단 시각 확인
 
 속도 명령을 처리하기 전 매번 전체 발행·구독 경로를 확인한다. 그 조회 전후와 ROS 콜백 대기 전후에 기존 만료 기준을 검사한다. `spin_once`에 요청하는 대기 시간은 10ms와 두 시계에서 가장 먼저 닿는 명령·센서·목표 기한 중 짧은 값이다. 이미 시작한 동기 조회나 콜백이 늦게 끝날 수 있으므로 실제 정지 시간의 상한으로 쓰지 않는다.
@@ -75,6 +117,7 @@ NavigateToPose → controller_server (RPP)
 
 - 모든 시험에서 명령 콜백 진입과 경로 조회 직후에 원래 헤더로 유효 기한을 계산하고 더 이른 값을 적용한다. 실행기가 조회 중에 `/clock`을 갱신하지 못해도 기한을 늘리지 않는다. 같은 지연을 두 번 차감하지 않는다. DDS 송수신 시각이 제공되면 `max_source_to_receive_ms`, `max_receive_to_callback_ms`를 진단용으로만 기록한다.
 - `phase`는 최초 만료를 발견한 곳이다. `spin_ms`는 마지막 콜백 대기·처리 구간, `graph_ms`는 마지막 속도 경로 조회 구간이다. 조회가 직전 콜백에서 수행됐을 수도 있어 두 시간을 합산하거나 지연 원인으로 단정하지 않는다.
+- `peak_spin_requested_ms`는 가장 긴 실행기 호출에 요청한 대기 시간이다. `peak_clock_window`에는 SIM 시각 갱신 관측 사이 가장 오래 걸린 구간의 경과 시간, 실행 스레드 CPU 시간, SIM 시간 변화, 호출 횟수와 그 구간에서 처리한 명령·센서의 DDS 단계별 최대 지연을 모은다. 검사 중 정지한 호출에는 `stop_clock_window`도 남는다. `dds`에 없는 주제는 해당 구간에서 진단한 콜백이 없어 지연을 모른다는 뜻이다. 세 번째 40Hz HOME에서 시각 공백 53.241ms 중 CPU 35.084ms, 이때 오도메트리의 전송은 0.097ms, 수신 후 콜백 진입까지는 36.809ms였다. CPU 시간과 수신 대기 시간은 겹칠 수 있다.
 - 명령 만료 시 `expired_wall`과 `expired_sim`을 구분한다. `effective_wall_budget_ms`는 전달 지연을 차감한 단조 시계 기준 유효 시간이다. `since_valid_wall_ms`와 `duplicates_since_valid`는 마지막 유효 명령 이후 경과 시간과 중복 횟수다.
 - 센서 이상 시 `sample_wall_ms`·`sample_sim_ms`는 관측 나이를 나타낸다. `phase=sample`이면 수신 간격 `wall_gap_ms`와 원본 시각 간격 `stamp_gap_ms`를 본다. 중복·역행과 수신 공백을 구분한다.
 
@@ -86,7 +129,8 @@ Ubuntu 24.04 ARM64 UTM, ROS 2 Jazzy, Gazebo Harmonic 8.15, Nav2 bringup 1.3.14, 
 set -e
 source /opt/ros/jazzy/setup.bash
 unset ROS_STATIC_PEERS ROS_DISCOVERY_SERVER ROS_LOCALHOST_ONLY GZ_RELAY
-unset FASTRTPS_DEFAULT_PROFILES_FILE FASTDDS_DEFAULT_PROFILES_FILE
+unset FASTRTPS_DEFAULT_PROFILES_FILE FASTDDS_DEFAULT_PROFILES_FILE FASTDDS_ENVIRONMENT_FILE
+export PYTHONPATH="$PWD:$PYTHONPATH"
 export ROS_DOMAIN_ID=76 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp SKIP_DEFAULT_XML=1 GZ_IP=127.0.0.1
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 LP_NUM_THREADS=2
@@ -96,6 +140,7 @@ python3 -m pytest -q experiments/nav2_guard_sim
 python3 -m experiments.nav2_guard_sim.trial --log "$work/goal.log"
 python3 -m experiments.nav2_guard_sim.trial --interrupt --log "$work/loss.log"
 python3 -m experiments.nav2_guard_sim.trial --round-trip --log "$work/round.log"
+python3 -m experiments.nav2_guard_sim.trial --near-trip --log "$work/near.log"
 ```
 
 실행기는 매번 임의의 Gazebo 파티션을 만들고 처음 3초간 다른 ROS 노드가 보이면 거부한다. `use_sim_time`만으로 격리하지 않는다. 공개 월드의 실시간 배율 목표는 1.0이다. 하위 목표의 종료 대기가 실패하면 현재 구간 전체 상태와 취소 직전 활성 목표의 상태를 구분해 남긴다. 지연으로 검사에 실패하면 로그와 부하를 먼저 확인한다.

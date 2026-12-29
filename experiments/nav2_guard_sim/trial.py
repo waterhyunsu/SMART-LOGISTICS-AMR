@@ -157,25 +157,40 @@ def guarded_spin(session, spin, now, zero):
         zero()
         return
     cpu = thread_time()
-    spin(session.wait_budget(wall, sim))
+    requested = session.wait_budget(wall, sim)
+    spin(requested)
     end = monotonic()
     after = now()
     # The deadline check and stop take precedence over diagnostics.
     if not session.reason and not session.check(end, after, phase='post_spin'):
         zero()
     timing = session.timing
+    cpu_end = thread_time()
     timing['spin_ms'] = milliseconds(end - wall)
     if timing['spin_ms'] > timing.get('max_spin_ms', 0.):
         timing.update(max_spin_ms=timing['spin_ms'],
-                      peak_spin_cpu_ms=milliseconds(thread_time() - cpu),
+                      peak_spin_cpu_ms=milliseconds(cpu_end - cpu),
+                      peak_spin_requested_ms=milliseconds(requested),
                       peak_spin_sim_ms=milliseconds(after - sim))
-    previous_wall, previous_sim = session.clock_observed or (wall, sim)
+    previous_wall, previous_sim, previous_cpu = session.clock_observed or (wall, sim, cpu)
+    session.clock_spins += 1
     gap = milliseconds(end - previous_wall)
-    timing['max_clock_gap_ms'] = max(timing.get('max_clock_gap_ms', 0.), gap)
+    # Bind delivered DDS samples to the same interval as the stalled clock.
+    # Lifetime maxima from different parts of a leg cannot explain one stall.
+    if gap > timing.get('max_clock_gap_ms', 0.) or session.reason:
+        window = dict(wall_ms=gap, cpu_ms=milliseconds(cpu_end - previous_cpu),
+                      sim_ms=milliseconds(after - previous_sim), spins=session.clock_spins,
+                      dds={k: dict(v) for k, v in session.clock_dds.items()})
+        if gap > timing.get('max_clock_gap_ms', 0.):
+            timing.update(max_clock_gap_ms=gap, peak_clock_window=window)
+        if session.reason:
+            timing['stop_clock_window'] = window
     if after != previous_sim:
-        session.clock_observed = end, after
+        session.clock_observed = end, after, cpu_end
+        session.clock_dds.clear()
+        session.clock_spins = 0
     elif session.clock_observed is None:
-        session.clock_observed = previous_wall, previous_sim
+        session.clock_observed = previous_wall, previous_sim, previous_cpu
 
 
 @contextmanager
@@ -220,7 +235,19 @@ def arrival_error(position, heading, target, yaw, round_trip):
     return distance, angle
 
 
-def verify(node, process, interrupt, round_trip=False, circuit=None):
+def fresh_departure(session, wall, sim):
+    """F75 only. Before dispatch, leave 120 ms of the 180 ms odometry lease."""
+    return session.missing(wall, sim) is None and session.missing(wall + .12, sim + .12) is None
+
+
+def return_point(near_trip):
+    """Synthetic world only. Split the two half-turns across separate goals."""
+    return ('F75', (.75, 0.), tau / 2) if near_trip else ('S1', SHORT_GOAL, tau / 4)
+
+
+def verify(node, process, interrupt, round_trip=False, circuit=None, *, near_trip=False):
+    if near_trip and (not round_trip or circuit is not None):
+        raise ValueError('F75 is a separate public round trip')
     if interrupt and round_trip:
         raise ValueError('interrupted sessions cannot have a return leg')
     from action_msgs.msg import GoalStatus, GoalStatusArray
@@ -390,6 +417,9 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
 
     def run_leg(target, yaw=0.):
         nonlocal handle, result
+        if near_trip:
+            wait(lambda: settled(0) and fresh_departure(session, monotonic(), now()),
+                 2, 'fresh F75 departure data')
         paths.begin_leg()
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = 'map'
@@ -544,9 +574,9 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
             report = dict(mode='SIM', legs=circuit.legs)
             circuit.state['status'] = 'DONE'
         elif round_trip:
-            # Side-facing S1 avoids two near half-turns on the return leg.
-            phase = 'S1'
-            report = run_leg(SHORT_GOAL, tau / 4)
+            marker, target, yaw = return_point(near_trip)
+            phase = marker
+            report = run_leg(target, yaw)
             # New measurements and a fresh stop gate. Preserve the graph and
             # old action identities to distinguish retained status history.
             phase = 'HOME readiness'
@@ -557,7 +587,7 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
             wait(lambda: monotonic() - since >= .5 and settled(since), 4, 'HOME readiness')
             phase = 'HOME'
             home = run_leg((0., 0.))
-            report = dict(mode='SIM', S1=report, HOME=home)
+            report = {'mode': 'SIM', marker: report, 'HOME': home}
         else:
             phase = 'interrupt' if interrupt else 'outbound'
             report = run_leg(GOAL)
@@ -661,10 +691,14 @@ def main():
     mode.add_argument('--interrupt', action='store_true')
     mode.add_argument('--round-trip', action='store_true',
                       help='after a confirmed stop, send a new synthetic HOME goal')
+    mode.add_argument('--near-trip', action='store_true',
+                      help='drive 75 cm in the public world, face HOME, stop, then return')
     parser.add_argument('--log', type=Path, required=True)
     mode.add_argument('--circuit', nargs=3, type=Path, metavar=('MAP', 'DRAFT', 'PRIVATE_DIR'))
     parser.add_argument('--obstacle', type=float, nargs=5, metavar=('X', 'Y', 'DX', 'DY', 'HEIGHT'))
     args = parser.parse_args()
+    if args.near_trip:
+        args.round_trip = True
     if args.obstacle and not args.circuit:
         parser.error('obstacle needs a circuit')
     circuit = None
@@ -696,6 +730,7 @@ def main():
                 raise RuntimeError('simulation domain is already occupied')
         with args.log.open('x') as log, TemporaryDirectory(prefix='guard-world-') as tmp:
             env = dict(os.environ, MOVEIT_GUARD_ROUND_TRIP='1' if args.round_trip else '0')
+            env['MOVEIT_GUARD_F75'] = '1' if args.near_trip else '0'
             env.pop('MOVEIT_CIRCUIT_CONFIG', None)
             if circuit:
                 env['MOVEIT_CIRCUIT_CONFIG'] = str(circuit.config.resolve())
@@ -708,7 +743,8 @@ def main():
                 gazebo = start_gazebo(p, world_dir / 'trial.sdf', log)
                 server = circuit.serve() if circuit else None
                 try:
-                    evidence = verify(node, p, args.interrupt, args.round_trip, circuit)
+                    evidence = verify(node, p, args.interrupt, args.round_trip, circuit,
+                                      near_trip=args.near_trip)
                 except Exception as exc:
                     if circuit:
                         circuit.state.update(status='FAILED', reason=str(exc))
