@@ -35,15 +35,48 @@ inline Time board_time() {
           duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count()};
 }
 
+// Snapshot from one report() call. A cached session reason (even "stop")
+// does not identify which deadline subsequently invalidated that report.
+struct ReportCheck {
+  Reason reason = Reason::none;
+  bool sdk_fault = false;
+  int64_t ack_age = 0, read_age = 0, wheel_age = 0, scan_age = 0;
+  int64_t wall_elapsed = 0, skew = 0;  // all intervals in ns
+  const char * failure = nullptr;
+};
+
+namespace detail {
+inline StopReport review_report(StopReport result, const DriverCycle & cycle, Time now,
+                                bool pending, ReportCheck & check) {
+  constexpr int64_t ms = 1000000;
+  check.failure = nullptr;
+  if (result.state == StopState::fault) check.failure = "worker";
+  else if (check.sdk_fault) check.failure = "sdk";
+  else if (check.ack_age >= 100*ms) check.failure = "ack_age";
+  else if (check.read_age >= 180*ms) check.failure = "read_age";
+  else if (check.wall_elapsed < 0) check.failure = "wall_rollback";
+  else if (check.wheel_age >= 180*ms) check.failure = "wheel_age";
+  else if (check.scan_age >= 500*ms) check.failure = "scan_age";
+  else if (std::abs(check.skew) > 30*ms) check.failure = "clock_skew";
+  // An ACK may trail the decision. Check the original decision deadline
+  // even after an ordered stop, without requiring another motion command.
+  else if (!cycle.current(now)) check.failure = "cycle";
+  if (check.failure) result.state = StopState::fault;
+  else if (pending && result.state == StopState::confirmed) result.state = StopState::pending;
+  return result;
+}
+}  // namespace detail
+
 template<class Device>
 class OpenCrBridge {
   Device & sdk_;
   DriverCycle cycle_;
-  std::mutex poll_mutex_;
+  mutable std::mutex poll_mutex_;
   // Single reader publishes complete frames. The watcher never waits for
   // the reader and never mistakes mutex contention for a sensor failure.
   std::array<BoardFrame, 9> frames_{};
   std::atomic<size_t> head_{0}, tail_{0};  // one slot distinguishes full from empty
+  std::atomic<bool> reading_{false};
   std::atomic<int> voltage_{0};
   int64_t read_at_ = 0;
   uint32_t board_ms_ = 0;
@@ -53,7 +86,6 @@ class OpenCrBridge {
   int64_t wheel_stamp_ = 0, scan_stamp_ = 0;
   Time sampled_{};
   std::atomic<Reason> reason_{Reason::none};
-  std::atomic<int64_t> healthy_at_{0};
   std::atomic<bool> closing_{false}, overrun_{false};
   std::thread worker_;
   std::mutex wake_mutex_;
@@ -101,7 +133,6 @@ class OpenCrBridge {
   }
 
   void shutdown_zero() noexcept {
-    healthy_at_ = 0;
     cycle_.revoke();
     // Closing is never proof of standstill. Do not recycle this SDK instance.
     sdk_.guard_fault = true;
@@ -122,6 +153,7 @@ public:
   // Sole reader, replacing (not duplicating) the driver's read_data_set().
   // Use start.wall for the joint/IMU publication from this exact read.
   BoardFrame read() {
+    reading_ = true;
     try {
       if (sdk_.guard_fault) throw std::runtime_error("OpenCR locked");
       const Time start = board_time();
@@ -143,9 +175,11 @@ public:
       frames_[tail] = frame;
       voltage_ = voltage;
       tail_ = next;
+      reading_ = false;
       return frame;
     } catch (...) {
       sdk_.guard_fault = true;
+      reading_ = false;
       revoke();
       throw;
     }
@@ -155,7 +189,9 @@ public:
   // Reject overload rather than queuing commands behind delayed writes.
   bool submit(Input input) {
     std::shared_ptr<Input> empty;
-    if (sdk_.guard_fault || closing_ || !std::atomic_compare_exchange_strong(
+    // Only the watchdog's internal tick may lack a new observation. A
+    // producer must not renew motion against the previous wheel sample.
+    if (!input.sample || sdk_.guard_fault || closing_ || !std::atomic_compare_exchange_strong(
           &next_, &empty, std::make_shared<Input>(std::move(input)))) {
       sdk_.guard_fault = true;
       if (empty) overrun_ = true;  // failed CAS returned the unconsumed input
@@ -182,11 +218,19 @@ public:
           }
           {
             std::lock_guard<std::mutex> lock(poll_mutex_);
-            const bool live = cycle_.poll(sdk_, [this] {return checked();}, board_time);
+            // A timer wake owns no fresh observation. Check the existing
+            // leases, but do not retransmit an old motion packet. Revocation
+            // must still write zero immediately, without a new sensor frame.
+            const bool stop_due = cycle_.state() == State::ended && cycle_.reason() != Reason::stop;
+            if (!std::atomic_load(&next_) && !stop_due) {
+              if (!sdk_.guard_fault && cycle_.current(board_time())) continue;
+              cycle_.abort(sdk_, Reason::watchdog);
+            } else {
+              cycle_.poll(sdk_, [this] {return checked();}, board_time);
+            }
             reason_ = cycle_.reason();
             sampled_ = board_time();
             latest_ = cycle_.stop_report(sampled_);
-            healthy_at_ = live ? latest_->checked_at : 0;
             if (latest_->state == StopState::fault) break;
           }
         }
@@ -199,34 +243,37 @@ public:
 
   bool input_overrun() const { return overrun_.load(); }
   Reason reason() const { return reason_.load(); }
-  void revoke() { cycle_.revoke(); healthy_at_ = 0; notify_worker(); }
+  void revoke() {
+    cycle_.revoke();
+    notify_worker();
+  }
   void heartbeat(uint8_t count) {
     sdk_.heartbeat_if([this] {return healthy();}, count);
   }
 
   bool healthy() const {
-    const auto at = healthy_at_.load();
-    return at > 0 && !sdk_.guard_fault && board_time().mono - at < 100000000;
+    // Called inside the SDK lock. Never wait for a writer waiting on us.
+    std::unique_lock<std::mutex> lock(poll_mutex_, std::try_to_lock);
+    return lock && !sdk_.guard_fault && cycle_.state() != State::ended &&
+      cycle_.can_heartbeat(board_time());
   }
 
   // Never serve a cached confirmation past an input deadline. Access to
   // DriverCycle is serialized with poll. No report while a write is in flight.
-  std::optional<StopReport> report() {
+  std::optional<StopReport> report(ReportCheck * diagnostic = nullptr) {
     std::unique_lock<std::mutex> lock(poll_mutex_, std::try_to_lock);
     if (!lock || !latest_) return std::nullopt;
-    auto result = *latest_;
+    // A read is pending from before the SDK call until the frame or the
+    // fault is published. Check the marker before the queue and fault.
+    const bool pending = reading_.load() || head_.load() != tail_.load() || std::atomic_load(&next_);
     const auto now = board_time();
-    constexpr int64_t ms = 1000000;
-    if (sdk_.guard_fault || now.mono - result.checked_at >= 100*ms ||
-        now.mono - result.last_read_at >= 180*ms || now.wall < sampled_.wall ||
-        now.wall - wheel_stamp_ >= 180*ms || now.wall - scan_stamp_ >= 500*ms ||
-        std::abs((now.wall - sampled_.wall) - (now.mono - sampled_.mono)) > 30*ms)
-      result.state = StopState::fault;
-    if (result.state == StopState::confirmed) {
-      // A newer read must be matched and consumed before handoff.
-      if (head_.load() != tail_.load() || std::atomic_load(&next_))
-        result.state = StopState::pending;
-    }
+    const auto wall_elapsed = now.wall - sampled_.wall;
+    ReportCheck check{cycle_.reason(), sdk_.guard_fault.load(),
+                      now.mono - latest_->checked_at, now.mono - latest_->last_read_at,
+                      now.wall - wheel_stamp_, now.wall - scan_stamp_,
+                      wall_elapsed, wall_elapsed - (now.mono - sampled_.mono)};
+    auto result = detail::review_report(*latest_, cycle_, now, pending, check);
+    if (diagnostic) *diagnostic = check;
     return result;
   }
 

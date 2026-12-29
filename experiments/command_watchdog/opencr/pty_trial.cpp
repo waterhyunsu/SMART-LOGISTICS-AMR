@@ -35,6 +35,10 @@ int main(int argc, char **argv) {
   std::signal(SIGTERM, terminate_trial);
   SDK sdk({name, 200, 1000000, 2.0f});  // waffle_pi.yaml
   const bool tight = mode == "tight_left" || mode == "tight_right";
+  const bool wheel_test = tight || mode == "left" || mode == "right";
+  const bool interlock_test = mode == "torque" || mode == "button" ||
+                              mode == "battery" || mode == "calibration";
+  bool interlock_seen = false;
   OpenCrBridge<SDK> bridge(sdk, sources);
   // The duration test needs >1 s of driving. For stop-specific cases
   // allow 6 moving reads, then the zero frame and 19 more reads.
@@ -44,10 +48,25 @@ int main(int argc, char **argv) {
       std::cout << "closing" << std::endl;
       return 0;  // destructor must stop the sole writer
     }
-    auto report = bridge.report();
+    ReportCheck check;
+    auto report = bridge.report(&check);
     if (report && report->state == StopState::fault) {
-      std::cerr << "frame " << n << " guard reason " << static_cast<int>(bridge.reason())
-                << " sdk fault " << sdk.guard_fault.load() << std::endl;
+      std::cerr << "frame " << n << " guard reason " << static_cast<int>(check.reason)
+                << " sdk fault " << check.sdk_fault << " report=" << check.failure
+                << " ack_age_ns=" << check.ack_age << " read_age_ns=" << check.read_age
+                << " wheel_age_ns=" << check.wheel_age << " scan_age_ns=" << check.scan_age
+                << " wall_elapsed_ns=" << check.wall_elapsed
+                << " clock_skew_ns=" << check.skew << std::endl;
+      if (interlock_test && !interlock_seen) return 11;
+      // The writer, its idle timer or this very report may be first to
+      // observe the stall. The PTY also requires the actual wheel pattern
+      // and the stall time window. Reject unrelated SDK/ACK failures.
+      if (wheel_test) {
+        const bool detected_here = check.reason == Reason::none &&
+          std::string(check.failure) == "cycle" && !check.sdk_fault;
+        if (check.ack_age >= 100000000 || (!detected_here && check.reason != Reason::watchdog &&
+            check.reason != Reason::stall)) return 12;
+      }
       std::cout << "fault" << std::endl;
       return 0;
     }
@@ -58,6 +77,12 @@ int main(int argc, char **argv) {
     }
     if (sdk.guard_fault && !report) {
       std::this_thread::sleep_for(1ms);
+      continue;
+    }
+    if (n == 14 && mode == "revoke") {
+      bridge.revoke();
+      if (bridge.healthy()) return 10;
+      std::this_thread::sleep_for(35ms);
       continue;
     }
     if (n == 14 && mode == "silence") {
@@ -78,20 +103,31 @@ int main(int argc, char **argv) {
         in.scan = Scan{stamp, true, 0};
         if (n == 7 && mode != "reconnect") in.manual = Approval{sources.goal, f.start.mono};
         if (n == stop_frame) in.command = Twist{sources.goal, sources.sender, sources.navigator, stamp};
-        if (n < stop_frame && !(mode == "expiry" && n >= 14))
+        if (n < stop_frame && !((mode == "expiry" || mode == "revoke") && n >= 14))
           in.command = Twist{sources.goal, sources.sender, sources.navigator, stamp,
                              n < 9 ? 0. : (tight ? .01 : .02),
                              n < 9 ? 0. : (tight ? (mode == "tight_left" ? .07 : -.07) : .03)};
+        // A command in an external submission must never be paired with an
+        // earlier wheel sample, even inside its nominal freshness window.
+        if (n == 9 && mode == "missing") in.sample.reset();
         if (!bridge.submit(std::move(in))) {
+          if (n == 9 && mode == "missing") {
+            if (!sdk.guard_fault || bridge.healthy() || bridge.input_overrun()) return 9;
+            std::cout << "missing locked" << std::endl;
+            return 0;
+          }
           std::cerr << "frame " << n << " submit rejected pending="
                     << bridge.input_overrun() << std::endl;
           continue;
         }
         if (!n && mode == "backlog") {
           // Deterministic overload: no worker yet to consume the first input.
-          if (bridge.submit(observation()) || !bridge.input_overrun() ||
+          auto duplicate = observation();
+          duplicate.sample = Sample{f.start.mono, f.millis, stamp, stamp, stamp,
+                                    f.ticks, f.velocity, 0, 0, 0};
+          if (bridge.submit(duplicate) || !bridge.input_overrun() ||
               !sdk.guard_fault || bridge.healthy()) return 6;
-          if (bridge.submit(observation())) return 7;
+          if (bridge.submit(duplicate)) return 7;
           try { bridge.start(); } catch (const std::logic_error &) {
             std::cout << "overrun locked" << std::endl;
             return 0;
@@ -115,6 +151,7 @@ int main(int argc, char **argv) {
           return 0;
         }
       } catch (const std::runtime_error &error) {
+        if (std::string(error.what()) == "OpenCR interlock") interlock_seen = true;
         std::cerr << "read " << n << " failed: " << error.what() << std::endl;
         if (!sdk.guard_fault || !n) return 4;
       }
