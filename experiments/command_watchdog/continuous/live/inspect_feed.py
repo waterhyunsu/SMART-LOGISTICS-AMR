@@ -58,8 +58,15 @@ class Audit:
                     residuals=sorted(self.other.items()), authorized=False)
 
 
-def inspect(binary, *peers):
-    kinds, audit = types(), Audit()
+def inspect(binary, *peers, audit=None):
+    # The initial ROS type support imports can exceed the freshness budget on
+    # the Pi. Load and check the local codecs before opening the inspector.
+    from rclpy.serialization import deserialize_message, serialize_message
+    kinds = types()
+    for kind in kinds.values():
+        deserialize_message(serialize_message(kind()), kind)
+    if audit is None:
+        audit = Audit()
     if Path(binary).name not in ('field_owner', 'field_owner_pty'):
         raise ValueError('unexpected inspector')
     args = [binary, '--inspect-feed']

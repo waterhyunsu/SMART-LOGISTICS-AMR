@@ -255,3 +255,28 @@ def test_pinned_device_route(monkeypatch, error):
         graph[peer.CMD][0].topic_type = 'geometry_msgs/msg/Twist'
     with pytest.raises(ValueError):
         peer.peer_arguments(node, pins)
+
+
+
+def test_source_and_receiver_breakdown_preserves_both_raw_timing_faults():
+    timing = peer.Timing()
+    timing.add(50_000_000, 49_000_000,
+               dict(source_timestamp=51_000_000, received_timestamp=48_500_000))
+    timing.add(150_000_000, 411_000_000,
+               dict(source_timestamp=151_000_000, received_timestamp=157_000_000))
+    data = timing.report()
+    assert not data['time_ready'] and data['future'] == data['age_ge_180ms'] == 1
+    slow = data['stages']['slowest']
+    assert slow == dict(sample=2, age_ms=261., header_to_publish_ms=1.,
+                        publish_to_receive_ms=6., receive_to_callback_ms=254.)
+    first = data['stages']['earliest']
+    assert first['sample'] == 1 and first['publish_to_receive_ms'] == -2.5
+
+
+@pytest.mark.parametrize('missing', [None, {}, True, 0, -1, 2**63, 'invalid'])
+def test_optional_dds_metadata_cannot_mask_a_late_sensor(missing):
+    timing = peer.Timing()
+    timing.add(1, 180_000_001, dict(source_timestamp=1, received_timestamp=missing))
+    timing.add(2, 3)
+    assert 'stages' not in timing.report()
+    assert not timing.report()['time_ready']

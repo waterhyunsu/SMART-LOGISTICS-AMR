@@ -170,12 +170,35 @@ class Timing:
         self.max_gap = 0
         self.count = self.invalid = self.regressions = self.future = self.expired = 0
         self.minimum = self.maximum = None
+        self.breakdown_count = 0
+        self.slowest = self.earliest = None
 
-    def add(self, stamp, now):
+    def _stages(self, stamp, now, info):
+        # Same-host durations bracket the cross-host interval. That middle
+        # number includes clock skew, and may be negative. Never use the
+        # breakdown to adjust the header stamp or change time_ready.
+        if not isinstance(info, dict):
+            return
+        source = info.get('source_timestamp')
+        receive = info.get('received_timestamp')
+        if not all(type(t) is int and 0 < t < 2**63 for t in (source, receive)):
+            return
+        self.breakdown_count += 1
+        row = dict(sample=self.count, age_ms=(now-stamp)/1e6,
+                   header_to_publish_ms=(source-stamp)/1e6,
+                   publish_to_receive_ms=(receive-source)/1e6,
+                   receive_to_callback_ms=(now-receive)/1e6)
+        if self.slowest is None or row['age_ms'] > self.slowest['age_ms']:
+            self.slowest = row
+        if self.earliest is None or row['age_ms'] < self.earliest['age_ms']:
+            self.earliest = row
+
+    def add(self, stamp, now, info=None):
         self.count += 1
         if stamp <= 0:
             self.invalid += 1
             return
+        self._stages(stamp, now, info)
         self.regressions += stamp <= self.last
         if self.last:
             self.max_gap = max(self.max_gap, stamp - self.last)
@@ -187,13 +210,17 @@ class Timing:
         self.maximum = age if self.maximum is None else max(self.maximum, age)
 
     def report(self):
-        return dict(count=self.count, invalid=self.invalid, out_of_order=self.regressions,
+        result = dict(count=self.count, invalid=self.invalid, out_of_order=self.regressions,
                     min_ms=None if self.minimum is None else round(self.minimum/1e6, 4),
                     max_ms=None if self.maximum is None else round(self.maximum/1e6, 4),
                     future=self.future, age_ge_180ms=self.expired,
                     max_source_gap_ms=self.max_gap/1e6,
                     time_ready=self.count >= 2 and self.max_gap < 180_000_000 and not any((
                         self.invalid, self.regressions, self.future, self.expired)))
+        if self.breakdown_count:
+            result['stages'] = dict(count=self.breakdown_count, slowest=self.slowest,
+                                    earliest=self.earliest)
+        return result
 
 
 def matches_odom_tf(odom, tf, *, lookup=False):
@@ -239,13 +266,13 @@ def observe(node, children, seconds, *, model=False, capture=None):
             if transform.child_frame_id == 'base_footprint':
                 raw.append(transform)
 
-    def sample(topic, msg):
+    def sample(topic, msg, info):
         now = time.time_ns()
         if not visible or pins(node, expected, wait=True) != visible:
             return
         ts = msg.header.stamp
         stamp = ts.sec * 10**9 + ts.nanosec if 0 <= ts.nanosec < 10**9 else 0
-        timing[topic].add(stamp, now)
+        timing[topic].add(stamp, now, info)
         if capture is not None and topic == '/scan' and stamp > 0:
             capture.scan(msg, stamp)
         if topic == '/odom' and stamp > 0:
@@ -255,8 +282,8 @@ def observe(node, children, seconds, *, model=False, capture=None):
 
     node.create_subscription(TwistStamped, CMD, unexpected, 5)
     node.create_subscription(GoalStatusArray, STATUS, unexpected, qos_profile_action_status_default)
-    node.create_subscription(LaserScan, '/scan', lambda m: sample('/scan', m), qos_profile_sensor_data)
-    node.create_subscription(Odometry, '/odom', lambda m: sample('/odom', m), qos_profile_sensor_data)
+    node.create_subscription(LaserScan, '/scan', lambda m, info: sample('/scan', m, info), qos_profile_sensor_data)
+    node.create_subscription(Odometry, '/odom', lambda m, info: sample('/odom', m, info), qos_profile_sensor_data)
     node.create_subscription(TFMessage, '/tf', transforms, 100)
     tf = Buffer()
     listener = TransformListener(tf, node, spin_thread=False)

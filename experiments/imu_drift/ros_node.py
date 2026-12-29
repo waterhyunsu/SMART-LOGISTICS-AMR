@@ -132,16 +132,15 @@ def connect(node, *, fail_on_loss=False, parked_probe=False, travel_probe=False)
     started = monotonic()
     last_health = started
 
-    emitted = False
+    # A cold rclpy logger can block for several acquisition periods on the Pi.
+    # Keep that work out of the first wheel/IMU callback.
+    node.get_logger().info('Waiting for matched wheel and IMU samples')
 
     def emit(message):
-        nonlocal warned, emitted
+        nonlocal warned
         if travel_probe and pairs.state.rate is None:
             return  # No uncalibrated pose increments during startup.
         publisher.publish(message)
-        if not emitted:
-            node.get_logger().info('Matched IMU and wheels, corrected stream started')
-            emitted = True
         warned = False
 
     pairs = ExactPairs(emit, lambda: node.get_clock().now().nanoseconds)
