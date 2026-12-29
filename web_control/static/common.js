@@ -117,11 +117,14 @@ function jobRoute(snap, jobId) {
 // 배열 첫 값이 1번 칸. occupied: true 감지, false 비어 있음, null 미확인. jobs: 인계가 확정된 주문 ID (null 미배정).
 function slotTiles(a) {
   const b = a?.bag_slots;
-  if (!b || !Array.isArray(b.occupied)) return null;
+  if (!b) return null;
+  // 두 칸 모드에서 센서 배열이 누락돼도 수동 인계로 전환하지 않는다.
+  const occupied = Array.isArray(b.occupied) && b.occupied.length === 2 ? b.occupied : [null, null];
   // 표시 전용: 지금 단계가 적재면 대상 칸에 넣을 주문 (A 배정은 인계 확정 뒤에 생김 — 판단에는 쓰지 않음)
   const cur = (a.steps || []).find((s) => s.step_id === a.current_goal?.step_id);
   const pendingJob = cur?.kind === 'PICKUP' ? cur.job_id : null;
-  return b.occupied.map((occ, i) => {
+  return occupied.map((value, i) => {
+    const occ = typeof value === 'boolean' ? value : null;
     const job = (b.jobs || [])[i] ?? null;
     return {
       n: i + 1, job, occ: occ ?? null, target: b.target_slot === i + 1,
@@ -144,6 +147,8 @@ const slotSummary = (tiles) => tiles && tiles.every((t) => t.occ !== null)
 //   restart: A 재시작으로 운행 기록(주문·목표·위치)을 잃고 장부 점유만 남음 (#56 A1_MOCK 3절) — 저절로 풀리지 않음, 위치 미확인
 // since: 정지가 시작된 시각(ms). 기록이 없으면 null
 const RECOVERY_SLOW_MS = 10000;   // 이보다 오래 풀리지 않으면 '관제 담당자에게 알려 주세요'로 바꾼다
+// #62 A 가 준 정지 원인 (recovery_reason). E 는 그대로 보이기만 하고 추측하지 않는다
+const RECOVERY_REASON_KO = { restart: 'A 재시작', readiness_lost: '로봇 위치·준비 신호 끊김', result_timeout: '이동 결과 대기 시간 초과', review_required: '관제 검토 필요' };
 function recoveryKind(snap) {
   const a = snap?.a_state || {};
   if (!a.recovery_required) return null;
@@ -156,10 +161,23 @@ function recoveryKind(snap) {
   if (a.bag_resume) return { kind: 'bag', since };
   if (a.bag_slots?.alarm && tiles?.some((t) => t.differs || t.occ === null)) return { kind: 'slot', since };
   if (start?.code === 'recovery_slot') return { kind: 'slot_cleared', since };
-  if (!(a.steps || []).length && !goal.waypoint_id && !a.robot) return { kind: 'restart', since };
+  // 재시작으로 기록을 잃은 경우만 'restart'. 실제 A 는 재시작해도 주문을 보존하므로 원인이 restart 라도 기록이 있으면 일반 안내 + 원인으로 보인다
+  if (recordsLost(a)) return { kind: 'restart', since };
   const allHanded = (a.steps || []).length > 0 && a.steps.every((x) => x.status === 'completed');
   if ((goal.waypoint_id === 'HOME' && !goal.step_id) || allHanded) return { kind: 'home', since };
   return { kind: 'generic', since };
+}
+const recordsLost = (a) => !!a?.recovery_required && (!a.recovery_reason || a.recovery_reason === 'restart')
+  && !(a.steps || []).length && !a.current_goal?.waypoint_id && !a.robot;
+// 방금 A 가 수락한 인계: 'G1 전달 완료' / 'S1 적재 완료' (A 단계가 completed 인 것만, 없으면 '')
+function lastDone(snap) {
+  const a = snap?.a_state || {};
+  for (const h of snap?.handoffs || []) {   // 최근 것이 앞
+    if (h.mission_id !== a.mission_id || h.status !== 'ACCEPTED') continue;
+    const st = (a.steps || []).find((x) => x.step_id === h.step_id);
+    return st?.status === 'completed' ? `${st.waypoint_id} ${st.kind === 'DROPOFF' ? '전달' : '적재'} 완료` : '';
+  }
+  return '';
 }
 const hasBags = (a) => (a?.bag_slots?.jobs || []).some((x) => x);
 
@@ -226,9 +244,12 @@ function judgeHandoff(snap, { wsConnected, submitting = false, requireSensors = 
   const unknown = tiles.find((t) => t.occ === null);
   if (unknown) return { ...v, block: `${unknown.n}번 칸 센서 신호가 없습니다. 관제 담당자에게 알려 주세요.` };
   if (reapproval) return reapproval;
-  if (b.handoff_ready !== true) return { ...v, block: null, waitSensor: true };
+  if (notObserved(v, a) || b.handoff_ready !== true) return { ...v, waitSensor: true };
   return { ...v, canConfirm: !submitting };
 }
+
+// 적재·하역 대기인데 도착 뒤 센서 표본을 아직 못 받음 (A bag_slots.observed_after_arrival === false) — 필드가 없으면 판단하지 않음
+const notObserved = (j, a) => j?.phase === 'arrived' && a?.bag_slots?.observed_after_arrival === false;
 
 // 경과 시간과 단계는 A가 결정한다. 이전 목표나 복구 중인 화면에는 안내를 남기지 않는다.
 function currentUnloadingAlert(j) {

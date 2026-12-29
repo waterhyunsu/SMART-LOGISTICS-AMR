@@ -156,6 +156,8 @@ function view(c) {
     note: '관제 담당자에게 알려 주세요.' };
   if (c.comm === 'lost') return { ...V, where: ['bad', `${esc(wp)} 이동 기록 없음`], say: '이동 기록을<br>찾지 못했어요',
     sub: '로봇이 움직이고 있을 수 있어요. 로봇 위치를 확인하고 관제 담당자에게 알려 주세요. 자동으로 다시 보내지 않습니다.', nc: 'bad' };
+  // 다른 기기의 이동을 처음 조회하는 동안은 영수증(r)이 아직 없다 — 상태를 단정하지 않는다
+  if (!c.r) return { ...V, where: ['', '이동 상태 확인 중'], say: '이동 상태를<br>확인하고 있어요', sub: '진행 중인 이동의 상태를 불러오고 있어요. 잠시 기다려 주세요.' };
   // E 연결이 끊기면 render()가 '연결 끊김 · … (마지막 확인)'을 붙이므로 여기서는 덧붙이지 않음 (중복 방지)
   const st = c.r.state, unc = c.comm !== 'unconfirmed' || (!P.conn && !P.replay) ? '' : P.aDown ? ' · 서버 응답 없음 (마지막 확인)' : ' · 연결 확인 중 (마지막 확인)';
   const T = {
@@ -203,10 +205,19 @@ function render() {
   const uncertain = ['REVIEW', 'CLOSED_UNCONFIRMED'].includes(gate()?.r?.state) || gate()?.comm === 'unconfirmed';
   $('here').textContent = !ctx ? (aDown ? '확인 불가 (서버 응답 없음)' : '-') : !poseKnown ? '위치 미확인'
     : moving ? (uncertain ? '도착 미확인' : '이동 중') : hereWp || '지점 미확인';
+  $('here-lbl').textContent = $('here').textContent === '위치 미확인' ? '로봇' : '현재 위치';   // '현재 위치 위치 미확인'으로 겹치지 않게
   $('pose').textContent = poseKnown && P.test ? `추정 위치 x ${pose.x_m.toFixed(2)} m · y ${pose.y_m.toFixed(2)} m · ${pose.frame_id}` : '';
-  let v = view(c);
+  // 도착 영수증은 그때의 결과다. 로봇이 지금 그 지점에 있다고 볼 근거가 없으면(A 재시작·물류로 이동·위치 미확인) 큰 글씨에도 '도착'을 남기지 않는다.
+  // 좌표 흔들림으로 깜빡이지 않게, 다른 지점에 있거나 0.6 m 넘게 떨어졌을 때만 지운다. 연결이 끊긴 동안은 '(마지막 확인)'으로 그대로 둔다
+  // 지도 버전이 A와 다르면 좌표를 비교할 수 없다 (다른 지도의 S1과 거리를 재면 도착 표시가 바로 지워짐)
+  const dm = MAP.meta || P.cfg.mock_map, st = dm?.revision && dm.revision === ctx?.map_revision ? dm.stops?.[c?.waypoint] : null;
+  const away = poseKnown && ((hereWp && hereWp !== c?.waypoint)
+    || (Number.isFinite(st?.x) && Math.hypot(pose.x_m - st.x, pose.y_m - st.y) > 2 * ARR_TOL_M));
+  const past = !!ctx && P.conn && modeOk && !P.replay && c?.r?.state === 'ARRIVED' && !c.lock && !moving && (!poseKnown || away);
+  let v = view(past ? null : c);
   // 보여 줄 명령이 끝났거나 없는데 A가 막고 있으면 '이동 가능' 대신 막힌 이유를 크게 보인다
   const blk = v.say === '목적지를 고르세요' && !P.replay ? ctx?.blocked_reason : null;   // 결과(취소·도착 등) 표시는 그대로 두고 대기 화면만 바꿈
+  const logiIdle = !!P.snap?.a_connected && !!P.snap.a_state && !P.snap.a_state.run_authorized && !P.snap.a_state.recovery_required;
   const ask = blk === 'owner_busy' ? waitingHandoff(P.snap) : null;   // 물류 인계 대기면 할 일을 크게
   if (ask) v = { ...v, where: ['warn', `로봇이 물류 운행 중 · ${ask.wp} 도착`], say: `${ask.slot}${ask.kind}<br>확인해 주세요`,
     sub: '아래 버튼으로 인계 화면에서 확인을 눌러 주세요. 물류 운행이 끝나면 무적재 이동이 열립니다.', nc: 'warn' };
@@ -214,19 +225,29 @@ function render() {
     say: '관제 담당자에게<br>알려 주세요', sub: '로봇 시스템이 다시 시작돼 이전 물류 운행이 멈춘 채 남아 있어요. 기다려도 저절로 풀리지 않아요.', nc: 'bad' };
   else if (blk === 'owner_busy' && !ctx.active_command_id && P.snap?.a_state?.recovery_required) v = { ...v, where: ['bad', '물류 운행 멈춤 · 관제 확인 중'],
     say: '관제 담당자에게<br>알려 주세요', sub: '물류 운행이 멈춘 채 관제 확인을 기다리고 있어요. 로봇 위치·준비 신호가 돌아와도 저절로 풀리지 않을 수 있어요.', nc: 'bad' };
+  else if (blk === 'owner_busy' && !ctx.active_command_id && logiIdle)   // A 는 점유를 알리는데 물류는 실행 중이 아님 — '물류 운행 중'이라 단정하지 않는다
+    v = { ...v, where: ['warn', '다른 작업이 기체를 쓰는 중'], say: '지금은 새 이동을<br>요청할 수 없어요',
+      sub: '로봇 관리 서버가 다른 작업으로 기체를 쓰고 있다고 알려 왔어요. 끝나면 자동으로 풀립니다. 오래가면 관제 담당자에게 알려 주세요.', nc: 'warn' };
   else if (blk === 'owner_busy' && !ctx.active_command_id) v = { ...v, where: ['warn', '로봇이 물류 운행 중'], say: '지금은 새 이동을<br>요청할 수 없어요',
     sub: '물류 운행(배송·인계·HOME 복귀)이 끝나면 다시 요청할 수 있어요. 이 화면에서 기다리면 자동으로 풀립니다.', nc: 'warn' };
   else if (blk === 'not_ready' && P.esum?.lock === 'nav_needs_approval') v = { ...v, where: ['warn', '이전 이동 취소·실패 — 재승인 대기'], say: '지금은 새 이동을<br>요청할 수 없어요',
     sub: '이전 이동이 취소되거나 실패했어요. 관제 담당자가 로봇이 멈춘 것을 확인하면 다시 요청할 수 있어요.', nc: 'warn' };
   else if (blk === 'not_ready' || blk === 'review') v = { ...v, where: ['warn', blk === 'review' ? '관제 확인 필요' : '출발 준비 전'], say: '지금은 새 이동을<br>요청할 수 없어요',
     sub: blk === 'review' ? '관제 담당자가 이전 이동 결과를 확인해야 해요. 관제 담당자에게 알려 주세요.' : '로봇의 출발 준비가 아직이에요. 관제 담당자에게 확인해 주세요.', nc: 'warn' };
+  // A 는 적재·센서 미확인도 not_ready 로 막는다 — 적재함이 그 이유를 보여 주면 구체적으로 안내한다 (재승인 대기가 아닐 때)
+  if (why === 'not_ready' && !P.replay && P.esum?.lock !== 'nav_needs_approval' && cargo?.known && (cargo.loaded || cargo.unknown)) {
+    why = cargo.loaded ? 'cargo' : 'cargo_unknown';
+    if (v.where?.[1] === '출발 준비 전') v = { ...v, say: '목적지를 고르세요' };
+  }
   if ((why === 'cargo' || why === 'cargo_unknown') && v.say === '목적지를 고르세요') v = why === 'cargo'
     ? { ...v, where: ['warn', `적재함에 짐이 있어요${cargo.slots?.length ? ` (${cargo.slots.join('·')}번 칸)` : ''}`], say: '지금은 새 이동을<br>요청할 수 없어요',
       sub: '짐이 실린 채로는 무적재 이동을 할 수 없어요. 인계 화면에서 하역을 마치고 칸을 비우면 자동으로 풀립니다.', nc: 'warn' }
     : { ...v, where: ['bad', '적재함 상태 확인 필요'], say: '지금은 새 이동을<br>요청할 수 없어요',
       sub: '칸 센서 신호를 받지 못해 짐이 있는지 알 수 없어요. 관제 담당자에게 알려 주세요.', nc: 'bad' };
+  if (past && !poseKnown && v.say === '목적지를 고르세요') v = { ...v, where: ['bad', '로봇 위치 미확인'], say: '로봇 위치를<br>확인하고 있어요',
+    sub: '위치가 확인될 때까지 새 이동을 요청할 수 없어요. 오래가면 관제 담당자에게 알려 주세요.', nc: 'bad' };
   // 물류 운행 중이거나 짐이 있으면 인계 화면으로 가는 버튼
-  $('tohandoff').classList.toggle('hide', P.replay || !(why === 'cargo' || why === 'cargo_unknown' || (blk === 'owner_busy' && !ctx?.active_command_id)));
+  $('tohandoff').classList.toggle('hide', P.replay || !(why === 'cargo' || why === 'cargo_unknown' || (blk === 'owner_busy' && !ctx?.active_command_id && !logiIdle)));
   $('tohandoff').textContent = ask ? `${ask.slot}${ask.kind} 확인하러 가기` : '적재·하역 화면으로';
   $('tohandoff').classList.toggle('go', !!ask);
   const off = !P.conn && !P.replay;
@@ -239,7 +260,9 @@ function render() {
   // 목적지: A가 준 지점만 (HOME 은 따로)
   const wps = (ctx?.waypoints || []).filter((w) => w !== 'HOME');
   // 이미 그 지점에 있으면(도착 확인 뒤 0.3 m 안에 그대로, 또는 같은 지도에서 표시 좌표 0.3 m 안) 그 지점으로는 보내지 않는다
-  if (P.pick && (!wps.includes(P.pick) || P.pick === hereWp)) P.pick = null;
+  // 상태 조회가 잠깐 실패한 동안(ctx 없음)은 고른 목적지를 지우지 않는다 (버튼은 잠김). 그 사이 지도가 바뀌었으면 지운다
+  if (ctx && P.pick && (!wps.includes(P.pick) || P.pick === hereWp || (P.pickMap && P.pickMap !== ctx.map_revision))) P.pick = null;
+  if (ctx) P.pickMap = P.pick ? ctx.map_revision : null;
   if (!P.pick && wps.length === 1 && wps[0] !== hereWp) P.pick = wps[0];   // 목적지가 하나면 미리 고르고, 여럿이면 사용자가 고른다 (특정 지점 이름에 기대지 않음)
   const html = wps.map((w) => `<button class="stop ${w === P.pick ? 'on' : ''}${w === hereWp ? ' here' : ''}" data-wp="${esc(w)}">${esc(w)}${w === hereWp ? '<small>현재</small>' : ''}</button>`).join('') || '<span class="muted">지점 없음</span>';
   if ($('stops').dataset.html !== html) { $('stops').innerHTML = html; $('stops').dataset.html = html;
@@ -261,6 +284,7 @@ function render() {
     : !modeOk && ctx ? ['bad', `운영 모드(${ctx.mode} ≠ ${P.cfg.nav_mode})가 맞지 않아 잠금 — 관제 담당자에게 알려 주세요`]
     : why === 'not_ready' && P.esum?.lock === 'nav_needs_approval' ? ['warn', '이전 이동 취소·실패 — 재승인 대기']   // 같은 휴대폰에서 결과를 보고 있어도 잠금 이유를 같이
     : why === 'owner_busy' && P.snap?.a_state?.recovery_required ? ['bad', '물류 운행 멈춤 — 새 이동 잠금']   // 재시작·신호 끊김으로 멈춘 물류를 '운행 중'이라 하지 않음
+    : why === 'owner_busy' && logiIdle && !ctx?.active_command_id ? ['', '다른 작업이 기체 사용 중 — 새 이동 잠금']
     : LOCK[why] || ['', ''];
   $('lockline').className = `lockline ${lk[0]}`; $('lockline').textContent = P.replay ? '예제 재생 중 (조작 잠금)' : lk[1];
   $('note').className = `note ${v.nc}`; $('note').textContent = v.note || (c?.r && N.TERMINAL.has(c.r.state) ? '' : '');
@@ -319,7 +343,8 @@ function listen() {
 }
 
 // A 재시작으로 물류 기록·위치를 잃은 정지 (common.js recoveryKind 의 restart 와 같은 조건)
-const restartLost = (a) => !!a?.recovery_required && !(a.steps || []).length && !a.current_goal?.waypoint_id && !a.robot;
+const restartLost = (a) => !!a?.recovery_required && (!a.recovery_reason || a.recovery_reason === 'restart')
+  && !(a.steps || []).length && !a.current_goal?.waypoint_id && !a.robot;
 const jobNo = (id) => (id ? `주문 #${String(id).replace(/^JOB-/, '').slice(-4).toUpperCase()}` : '');
 function tripView(s) {
   const a = s.a_state || {}, steps = a.steps || [], goal = a.current_goal, b = a.bag_slots;

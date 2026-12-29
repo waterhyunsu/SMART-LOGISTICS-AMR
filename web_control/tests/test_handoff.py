@@ -266,3 +266,52 @@ def test_sync_resends_recovery_pending_after_a_recovers(make_client, mock_a):
     mock_a.recovery_required = False
     assert asyncio.run(svc.sync_with_a(mock_a._snapshot())) == 1
     assert svc.get_handoff(rec["event_id"])["status"] == "ACCEPTED"
+
+
+def test_two_bags_poll_recovers_lost_first_dropoff_ack(db_path, mock_a):
+    """두 칸 하역 중 첫 응답이 사라져도 폰 조작 없이 같은 인계 ID로 결과를 되찾는다."""
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    mock_a.bag_sensors = True
+    with TestClient(create_app(db_path, mock_a, run_mode="MOCK", auto_sync=True)) as http:
+        for intent in ("a" * 32, "b" * 32):
+            body = {"pickup": "PICKUP_1", "dropoff": "DROP_1", "intent_id": intent}
+            assert http.post("/api/job-requests", json=body).json()["status"] == "ACCEPTED"
+        assert not mock_a.run_authorized
+        run_mission(http, mock_a)
+
+        def arrive():
+            step = mock_a.claim_next_goal()["step_id"]
+            assert mock_a.arrive(step)
+            return {"mission_id": mock_a.mission_id, "step_id": step}
+
+        for slot in (1, 2):
+            pickup = arrive()
+            mock_a.set_sensor(slot, True)
+            assert http.post("/api/handoffs", json=pickup).json()["status"] == "ACCEPTED"
+
+        dropoff = arrive()
+        target = mock_a.target_slot()
+        mock_a.set_sensor(3 - target, False)
+        assert not mock_a.bag_slots()["handoff_ready"]
+        mock_a.set_sensor(3 - target, True)
+        mock_a.set_sensor(target, False)
+        mock_a.drop_next_ack = True
+        lost = http.post("/api/handoffs", json=dropoff).json()
+        assert lost["status"] == "UNCONFIRMED"
+        next_dropoff = arrive()
+        deadline = time.monotonic() + 4
+        while True:
+            records = http.get("/api/handoffs").json()
+            event, = [r for r in records if r["event_id"] == lost["event_id"]]
+            if event["status"] == "ACCEPTED" or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        assert len(records) == 3
+        assert (event["status"], event["attempts"]) == ("ACCEPTED", 2)
+        assert mock_a.handoff_accept_count[dropoff["step_id"]] == 1
+        assert mock_a.step_status(next_dropoff["step_id"]) == "waiting_confirmation"

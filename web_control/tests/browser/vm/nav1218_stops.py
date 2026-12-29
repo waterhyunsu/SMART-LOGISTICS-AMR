@@ -12,7 +12,7 @@ ap, ep = Z.port(), Z.port(); d = tempfile.mkdtemp(prefix="stops_")
 A = subprocess.Popen([sys.executable, str(TOOLS / "combined_mock_sensors.py"), "--database", f"{d}/a.sqlite", "--port", str(ap)],
                      cwd=REPO, env=Z.ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 time.sleep(1.5)
-E = subprocess.Popen([sys.executable, str(Z.OP / "combined_web.py"), "--database", f"{d}/e.sqlite", "--port", str(ep), "--a-port", str(ap)],
+E = subprocess.Popen([sys.executable, str(TOOLS / "combined_web_classroom.py"), "--database", f"{d}/e.sqlite", "--port", str(ep), "--a-port", str(ap)],
                      cwd=REPO, env=Z.ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 e = httpx.Client(base_url=f"http://127.0.0.1:{ep}", trust_env=False, timeout=10)
 Z.wait(lambda: e.get("/api/config").status_code == 200, "E")

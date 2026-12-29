@@ -476,6 +476,12 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             """MOCK 전용 적재함 센서 흉내 페이지 (가방 넣기/꺼내기). 실제 센서·실차에는 없다."""
             return FileResponse(BASE_DIR / "static" / "sensors.html")
 
+    if run_mode in ("MOCK", "SIM"):
+        @app.get("/kiosk", include_in_schema=False)
+        async def kiosk_page():
+            """직원용 운반 등록·조회 시연 화면. 정적 경로로 직접 열리지 않도록 분리한다."""
+            return FileResponse(BASE_DIR / "pages" / "kiosk.html")
+
     @app.get("/handoff", include_in_schema=False)
     async def handoff_page():
         """현장 인계 화면 (로봇에 붙인 휴대폰, 가로). 같은 서버·같은 API를 쓴다."""

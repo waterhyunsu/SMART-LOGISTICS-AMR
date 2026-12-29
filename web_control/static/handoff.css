@@ -113,6 +113,34 @@ body.navmode main { display: none; }
 /* 인계 화면(메인)에서 무적재 이동을 펼치는 버튼 */
 .btn.navgo { height: 64px; font-size: 22px; background: #eff6ff; color: #1d4ed8; border: 2px solid #93c5fd; }
 .btn.navgo.hide { display: none; }
+/* 짐 운반 주문 (대기·출발 대기 때 왼쪽) */
+.porder { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.porder.hide { display: none; }
+.prow { display: flex; align-items: center; gap: 8px; }
+.prow .pl { width: 40px; font-size: 15px; font-weight: 800; color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip2 { min-width: 64px; height: 44px; border-radius: 12px; border: 2px solid #d5dce6; background: #fff; font: inherit; font-size: 19px; font-weight: 800; color: var(--text); }
+.chip2.on { background: var(--text); color: #fff; border-color: var(--text); }
+.chip2:disabled { opacity: .45; }
+.btn.pobtn { height: 60px; font-size: 22px; }
+.pomsg { font-size: 14px; color: var(--muted); line-height: 1.35; min-height: 1em; }
+.pomsg.ok { color: var(--teal); font-weight: 700; } .pomsg.bad { color: var(--red); font-weight: 700; }
+.pohere { font-size: 17px; color: var(--muted); } .pohere b { color: var(--text); font-size: 20px; margin-left: 6px; }
+.pohere b.unk { color: var(--amber); }
+.podetail { display: flex; flex-direction: column; gap: 8px; } .podetail.hide { display: none; }
+.prow .btn.pobtn { flex: 1; }
+.poclose { height: 60px; padding: 0 16px; border-radius: 14px; border: 2px solid #d5dce6; background: #fff; font: inherit; font-size: 18px; font-weight: 700; color: var(--muted); }
+/* 좁은 화면(640~700px): 지점 버튼 4개가 한 줄에 들어가게 줄이고 칸 글자가 두 줄로 넘어가지 않게 */
+.prow .pl { flex: none; } .prow .chips { flex: 1; min-width: 0; }
+@media (max-width: 760px) and (orientation: landscape) {
+  .chip2 { flex: 1 1 48px; min-width: 48px; } .btn.pobtn { font-size: 19px; } .poclose { padding: 0 12px; }
+  .slot { padding: 10px; } .slot .v { font-size: 19px; white-space: nowrap; } header { gap: 8px; } header :is(.order, .title, .conn) { white-space: nowrap; }
+}
+/* 지점이 5곳 이상(공항 지도)이면 두 줄이 되므로 낮은 화면에서 높이를 줄여 아래 경고 문구 자리를 남긴다 */
+@media (max-height: 400px) and (orientation: landscape) {
+  .porder:has(.chip2:nth-child(5)) { gap: 6px; margin-top: 4px; } .porder:has(.chip2:nth-child(5)) .podetail { gap: 6px; }
+  .podetail:has(.chip2:nth-child(5)) .chip2 { height: 38px; } .podetail:has(.chip2:nth-child(5)) :is(.pobtn, .poclose) { height: 48px; }
+}
 
 /* 짧은 가로 화면에서 안내가 기존 보조 문구 자리를 사용한다. */
 #unloading-alert:not([hidden]) + .sub { display: none; }

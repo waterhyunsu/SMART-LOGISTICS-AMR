@@ -16,6 +16,7 @@ from playwright.sync_api import sync_playwright
 
 REPO = Path(__file__).resolve().parents[4]
 OP = REPO / "experiments/classroom_prep/operator"
+TOOLS = REPO / "web_control/tools/classroom"
 SHOTS = Path(sys.argv[1]); SHOTS.mkdir(parents=True, exist_ok=True)
 ENV = dict(os.environ, NAV_MAP_FILE=os.environ.get("NAV_MAP_FILE", str(Path.home() / "maps/classroom_20261218_r01/map.yaml")), NO_PROXY="127.0.0.1", PYTHONPATH=f"{REPO}/ros2_ws/src/mission_manager:{REPO}/web_control")
 RES, OBS = [], []
@@ -55,21 +56,22 @@ def wait(f, what, t=30):
 
 
 class Pair:
-    def __init__(self, scenario="arrive", ap=None, ep=None):
+    def __init__(self, scenario="arrive", ap=None, ep=None, room=False):
+        self.room = room   # True: E 는 강의실 지도, A 는 원래 지점(S1·HOME) — 지도 버전이 서로 다른 상황
         self.scenario, self.ap, self.ep = scenario, ap or port(), ep or port()
         self.e = httpx.Client(base_url=f"http://127.0.0.1:{self.ep}", trust_env=False, timeout=10)
         self.up()
 
     def up(self):
         self.d = tempfile.mkdtemp(prefix="z_")
-        self.a_p = subprocess.Popen([sys.executable, str(OP / "combined_mock.py"), "--database", f"{self.d}/a.sqlite",
+        self.a_p = subprocess.Popen([sys.executable, *([str(TOOLS / "combined_mock_sensors.py"), "--a-stops"] if self.room else [str(OP / "combined_mock.py")]), "--database", f"{self.d}/a.sqlite",
                                      "--scenario", self.scenario, "--port", str(self.ap)], cwd=REPO, env=ENV,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1.5)
         self.start_e()
 
     def start_e(self, db="e.sqlite"):
-        self.e_p = subprocess.Popen([sys.executable, str(OP / "combined_web.py"), "--database", f"{self.d}/{db}",
+        self.e_p = subprocess.Popen([sys.executable, str(TOOLS / "combined_web_classroom.py" if self.room else OP / "combined_web.py"), "--database", f"{self.d}/{db}",
                                      "--port", str(self.ep), "--a-port", str(self.ap)], cwd=REPO, env=ENV,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait(lambda: self.e.get("/api/config").status_code == 200, "E 기동")
@@ -152,17 +154,18 @@ def z1_full_ui(br):
         fr.locator("#go").click()
         wait(lambda: "도착" in fr.locator("#where").inner_text(), "S1 도착", 30)
         ho.wait_for_timeout(2500)
-        check("Z1-6b S1 에 있으면 S1 이동 잠김 '지금 S1에 있어요', HOME 복귀는 가능",
-              fr.locator("#go").is_disabled() and "지금 S1에 있어요" in fr.locator("#go").inner_text() and not fr.locator("#home").is_disabled(),
+        # combined_web.py 는 지도를 주지 않는다 → 좌표를 대조할 수 없으므로 지점 이름을 단정하지 않는다 (지도가 있을 때는 nav1218_here·stops)
+        check("Z1-6b 지도 없음: '지금 S1에 있어요'라고 단정하지 않음, HOME 복귀는 가능",
+              "지금 S1에 있어요" not in fr.locator("#go").inner_text() and not fr.locator("#home").is_disabled(),
               fr.locator("#go").inner_text() + " | " + fr.locator("#home").inner_text())
-        check("Z1-6 S1 도착·현재 위치 S1", fr.locator("#here").inner_text() == "S1", fr.locator("#where").inner_text() + " | " + fr.locator("#here").inner_text())
+        check("Z1-6 S1 도착 표시, 현재 위치는 '지점 미확인' (지도 없음)", "S1 도착" in fr.locator("#where").inner_text() and fr.locator("#here").inner_text() == "지점 미확인", fr.locator("#where").inner_text() + " | " + fr.locator("#here").inner_text())
         wait(lambda: not fr.locator("#home").is_disabled(), "HOME 버튼", 10)
         fr.locator("#home").click()
         wait(lambda: "HOME" in fr.locator("#where").inner_text() and "도착" in fr.locator("#where").inner_text(), "HOME 도착", 30)
         ho.wait_for_timeout(2500)
-        check("Z1-7 HOME 도착·현재 위치 HOME", fr.locator("#here").inner_text() == "HOME", fr.locator("#where").inner_text() + " | " + fr.locator("#here").inner_text())
-        check("Z1-8 HOME 에 있으면 'HOME 복귀 요청' 잠김 '지금 HOME에 있어요', S1 이동은 가능",
-              fr.locator("#home").is_disabled() and "지금 HOME에 있어요" in fr.locator("#home").inner_text() and not fr.locator("#go").is_disabled(),
+        check("Z1-7 HOME 도착 표시, 현재 위치는 '지점 미확인' (지도 없음)", "HOME 도착" in fr.locator("#where").inner_text() and fr.locator("#here").inner_text() == "지점 미확인", fr.locator("#where").inner_text() + " | " + fr.locator("#here").inner_text())
+        check("Z1-8 지도 없음: '지금 HOME에 있어요'라고 단정하지 않음, S1 이동은 가능",
+              "지금 HOME에 있어요" not in fr.locator("#home").inner_text() and not fr.locator("#go").is_disabled(),
               fr.locator("#home").inner_text() + " | " + fr.locator("#go").inner_text())
         shot(ho, "Z1_nav_home")
     finally:
@@ -171,7 +174,7 @@ def z1_full_ui(br):
 
 # ------------------------------------------------------------------ Z3 서버 재시작 뒤 휴대폰에 남은 옛 요청
 def z3_stale_phone(br):
-    """hold 로 이동 중인 휴대폰 → 서버 둘 다 새 DB 로 재시작(같은 포트) → 휴대폰이 영구히 잠기는지."""
+    """hold 로 이동 중인 휴대폰 → 서버 둘 다 새 DB 로 재시작(같은 포트) → 결과를 모르는 요청을 버리지 않고 잠그는지 (12/28 A 검토 규칙)."""
     ap, ep = port(), port()
     p = Pair("hold", ap, ep)
     ctx = br.new_context(viewport=PHONE, has_touch=True)
@@ -179,13 +182,16 @@ def z3_stale_phone(br):
         ph = ctx.new_page(); ph.goto(p.url("/navigate")); ph.wait_for_timeout(2000)
         ph.locator("#go").click()
         wait(lambda: "이동 중" in ph.locator("#where").inner_text(), "이동 중", 15)
+        old = p.e.get("/api/nav/context").json()["active_command_id"]
         p.down(); time.sleep(1)
         p.scenario = "arrive"; p.up()
         ph.reload(); ph.wait_for_timeout(6000)
         t = txt(ph, "where", "say", "lockline")
         observe("Z3-1 재시작 뒤 같은 휴대폰 화면", t)
         shot(ph, "Z3_after_restart")
-        check("Z3-2 새 서버에서 휴대폰이 옛 요청에 묶여 잠기지 않음 (새로 이동 가능)", not ph.locator("#go").is_disabled(), t)
+        check("Z3-2 결과를 모르는 옛 요청 → 새 이동 잠금 + 관제에 알리라는 안내", ph.locator("#go").is_disabled() and "이동 기록 없음" in t and "관제 담당자" in txt(ph, "sub"), t)
+        c = p.e.get("/api/nav/context").json()
+        check("Z3-3 옛 요청을 새 서버에 다시 보내지 않음 (로봇 그대로)", c["active_command_id"] is None and p.e.get(f"/api/nav/commands/{old}").status_code == 404, str(c["active_command_id"]))
     finally:
         p.down(); ctx.close()
 
