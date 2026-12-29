@@ -30,11 +30,13 @@ def _require(depfile, required):
         raise ValueError('missing candidate or pinned driver dependencies')
 
 
-def verify_dependencies(depfile, core, dxl, exercise=False):
+def verify_dependencies(depfile, core, dxl, exercise=False, buttons=False):
     motor = core.parents[1] / 'include/turtlebot3/turtlebot3_motor_driver.h'
     shared = [dxl / 'src/Dynamixel2Arduino.h', motor]
     required = [core / name for name in ('turtlebot3.cpp', *HEADERS)]
-    if exercise:
+    if buttons:
+        required.append(core / 'wheel_buttons.hpp')
+    if exercise or buttons:
         required.extend(core / name for name in TRIAL_HEADERS)
         required.append(core / 'inert_inputs.hpp')
     _require(depfile, required + shared)
@@ -42,7 +44,9 @@ def verify_dependencies(depfile, core, dxl, exercise=False):
              [core / 'turtlebot3_motor_driver.cpp', *shared])
 
 
-def build(opencr, dxl, out, cli, gcc, exercise=False):
+def build(opencr, dxl, out, cli, gcc, exercise=False, buttons=False):
+    if exercise and buttons:
+        raise ValueError('choose one trial input')
     check_source(opencr, OPENCR)
     check_source(dxl, DYNAMIXEL)
     if any(out.is_relative_to(path) for path in (opencr, dxl, HERE)):
@@ -62,18 +66,24 @@ def build(opencr, dxl, out, cli, gcc, exercise=False):
         source.write_text(source.read_text(encoding='utf-8'), encoding='utf-8')
     subprocess.run(['git', 'apply', HERE / 'opencr.patch', HERE / 'motor_feedback.patch'],
                    cwd=library, check=True)
-    for name in HEADERS + (TRIAL_HEADERS if exercise else ()):
+    if buttons:
+        shutil.copyfile(HERE / 'wheel_buttons.hpp', core / 'wheel_buttons.hpp')
+    for name in HEADERS + (TRIAL_HEADERS if exercise or buttons else ()):
         shutil.copyfile(HERE / name, core / name)
-    if exercise:
-        # Keep all branches in the cross-build. Neither volatile fixture has
-        # a writer. No pins, serial command or grant are assigned here.
-        (core / 'inert_inputs.hpp').write_text(
-            'static volatile bool monitor_fixture, edge_fixture;\n'
-            'static bool wheel_stop_ready() { return monitor_fixture; }\n'
-            'static bool wheel_approval_high() { return edge_fixture; }\n')
+    if exercise or buttons:
+        # The monitor has no writer on either offline image. A button
+        # cannot replace the independent stop or trigger torque on boot.
+        inputs = ('static volatile bool monitor_fixture;\n'
+                  'static bool wheel_stop_ready() { return monitor_fixture; }\n')
+        defines = '#define MOVEIT_BUS_TRIAL\n#define MOVEIT_WHEEL_INPUT_HEADER "inert_inputs.hpp"\n'
+        if buttons:
+            defines += '#define MOVEIT_BUTTON_TRIAL\n'
+        else:
+            inputs += ('static volatile bool edge_fixture;\n'
+                       'static bool wheel_approval_high() { return edge_fixture; }\n')
+        (core / 'inert_inputs.hpp').write_text(inputs)
         source = core / 'turtlebot3.cpp'
-        source.write_text('#define MOVEIT_BUS_TRIAL\n#define MOVEIT_WHEEL_INPUT_HEADER "inert_inputs.hpp"\n'
-                          + source.read_text())
+        source.write_text(defines + source.read_text())
     sketch = library / 'examples/turtlebot3_waffle'
     dest = out / 'build'
     subprocess.run([
@@ -82,7 +92,7 @@ def build(opencr, dxl, out, cli, gcc, exercise=False):
         '--build-path', dest, '--library', library, '--library', dxl, sketch,
     ], cwd=out, env=dict(os.environ, ARDUINO_DIRECTORIES_USER=str(user)), check=True)
     dependency, = dest.glob('libraries/**/turtlebot3.cpp.d')
-    verify_dependencies(dependency, core, dxl, exercise)
+    verify_dependencies(dependency, core, dxl, exercise, buttons)
     binary = dest / 'turtlebot3_waffle.ino.elf'
     nm = gcc / 'bin/arm-none-eabi-nm'
     if subprocess.check_output([nm, '-u', binary], text=True).strip():
@@ -95,15 +105,19 @@ def main():
     parser.add_argument('opencr', type=Path)
     parser.add_argument('dxl', type=Path)
     parser.add_argument('out', type=Path, help='new private folder outside the checkouts')
-    parser.add_argument('--exercise-input', action='store_true',
-                        help='also compile paths behind inert test inputs, never attach a board')
+    trial = parser.add_mutually_exclusive_group()
+    trial.add_argument('--button-trial', action='store_true',
+                       help='compile SW1/SW2 inputs with an inert independent stop, offline only')
+    trial.add_argument('--exercise-input', action='store_true',
+                       help='also compile paths behind inert test inputs, never attach a board')
     parser.add_argument('--cli', default='arduino-cli')
     parser.add_argument('--gcc', type=Path, default=Path('/usr'))
     args = parser.parse_args()
     cli = shutil.which(args.cli)
     try:
         build(args.opencr.resolve(), args.dxl.resolve(), args.out.resolve(),
-              str(Path(cli).resolve()) if cli else args.cli, args.gcc.resolve(), args.exercise_input)
+              str(Path(cli).resolve()) if cli else args.cli, args.gcc.resolve(),
+              args.exercise_input, args.button_trial)
     except ValueError as exc:
         parser.error(str(exc))
 

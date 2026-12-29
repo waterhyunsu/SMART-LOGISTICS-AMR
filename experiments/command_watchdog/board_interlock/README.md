@@ -4,6 +4,8 @@
 제어 루프를 모의 장치와 연결해 이전 명령이 다시 쓰이는 경로를 확인한다. 실차의 펌웨어·토크·구동 승인·기본 브링업은
 변경하지 않는다. [기존 정지 계측](../continuous/live/BOARD_STOP.md)은 실제 기체의 연결 표시를 본 기록이다.
 
+기본 잠금 동작과 별도로 [내장 버튼 시험 빌드](FIRMWARE_BUILD.md#내장-버튼-시험-범위)와 [공식 복구 파일](RECOVERY.md)을 구분한다. 아래 버튼 거부 동작은 기본 빌드 기준이다.
+
 ## 수정 후보와 관측 결과
 
 [ROBOTIS OpenCR 68ec75d](https://github.com/ROBOTIS-GIT/OpenCR/blob/68ec75d8a400949580ecf263e0105ea9743b878e/arduino/opencr_arduino/opencr/libraries/turtlebot3_ros2/src/turtlebot3/turtlebot3.cpp#L574-L639)는

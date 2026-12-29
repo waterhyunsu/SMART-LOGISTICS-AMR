@@ -16,6 +16,9 @@ class BoardGrant {
   }
   bool stop_started_=false;
   bool linked_zero_=false, ready_=false, commanded_=false, awaiting_zero_=false;
+#ifdef MOVEIT_BUTTON_TRIAL
+  bool button_held_=false, button_released_=false;
+#endif
 public:
   template<class SDK>
   static WheelStatus read(SDK & sdk) {
@@ -33,6 +36,20 @@ public:
              bool stopping, bool confirmed) {
     if (!frame.sample) throw std::invalid_argument("missing board report");
     const bool motion=frame.command && (frame.command->linear || frame.command->angular);
+#ifdef MOVEIT_BUTTON_TRIAL
+    if (status.phase==WheelStatus::reviewing) {
+      // Raw SW1/SW2 and the command registers were checked in OpenCRFrame.
+      // Only preserve an existing zero stream. Never issue a grant here.
+      if (!linked_zero_ || !heartbeat_sent || event_ || status.event || stopping || confirmed ||
+          frame.manual || frame.sample->velocity[0] || frame.sample->velocity[1] || motion ||
+          (frame.command && (frame.command->linear_y || frame.command->linear_z ||
+                             frame.command->angular_x || frame.command->angular_y)))
+        throw std::invalid_argument("unsafe button review");
+      button_held_=true;
+      button_released_=false;
+      return;
+    }
+#endif
     if (stopping) {
       // An in-flight read can still show the previous grant. Before any
       // motion, cancellation zeros do not disarm the board until local expiry.
@@ -66,6 +83,10 @@ public:
     }
     if (locked(status)) {
       if (event_ || motion) throw std::invalid_argument("board locked");
+#ifdef MOVEIT_BUTTON_TRIAL
+      if (button_held_ && heartbeat_sent) button_released_=true;
+      if (!heartbeat_sent) button_held_=button_released_=false;
+#endif
       linked_zero_=heartbeat_sent;  // The next read follows a successful zero receipt.
       return;
     }
@@ -73,6 +94,9 @@ public:
       throw std::invalid_argument("foreign board event");
     if (status.phase==WheelStatus::commanded && commanded_) return;
     if (!event_ && status.phase==WheelStatus::approved) {
+#ifdef MOVEIT_BUTTON_TRIAL
+      if (!button_released_) throw std::invalid_argument("missing button release");
+#endif
       event_=status.event;
       first_read_=frame.sample->read_at;
       first_board_ms_=frame.sample->board_ms;

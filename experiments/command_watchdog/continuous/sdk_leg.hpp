@@ -56,10 +56,10 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
       if (sdk.guard_fault.load()) throw std::runtime_error("SDK fault");
       const auto started = local_time();
       sdk.read_data_set();
-      const ros_input::OpenCRFrame frame(sdk, started.mono, started.wall);
+      const ros_input::OpenCRFrame frame(sdk, started.mono, started.wall, field);
       const auto byte=[&](int address){ return sdk.template get_data_from_device<uint8_t>(address,1); };
       lease.check(byte, sent, field && stopping && wheels_still && locked, frame.board().velocity);
-      const auto status = field ? BoardGrant::read(sdk) : WheelStatus{};
+      const auto status = frame.status();
       locked=field && BoardGrant::locked(status);
       if (field && lease.expired() && !locked)
         throw std::invalid_argument("board still armed at lease expiry");
@@ -70,8 +70,8 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
       if (!input.sample || input.sample->read_at != started.mono ||
           input.sample->board_ms != frame.board().board_ms)
         throw std::invalid_argument("unexpected feedback transaction");
-      approval.check(input,local_time().mono,stopping);
       if (field) grant.check(status, sent.has_value(), input, local_time().mono, stopping, wheels_still);
+      approval.check(input,local_time().mono,stopping);
       if (!sent && (input.sample->velocity[0] || input.sample->velocity[1] ||
                     (input.command && (input.command->linear || input.command->angular))))
         throw std::invalid_argument("board must start stationary");

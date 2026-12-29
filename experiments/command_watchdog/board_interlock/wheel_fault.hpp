@@ -11,7 +11,7 @@ static fault_bus::Silence bus_closed;
 struct TrialReader {
   const bool active;
   bool eligible() const {
-    return !bus_fault.latched() && wheel_stop_ready() && !getPushButton() &&
+    return !bus_fault.latched() && wheel_stop_ready() && !wheel_button_veto() &&
         (!active || enforce_wheel_guard(millis()));
   }
   bool syncRead(ParamForSyncReadInst_t &query, RecvInfoFromStatusInst_t &reply, uint32_t timeout) {

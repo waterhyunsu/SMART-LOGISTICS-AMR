@@ -29,7 +29,9 @@ def compile_probe(folder, variant):
         flags.append('-DPINNED_MOTOR')
     if variant == 'TRIAL69':
         flags = ['-std=c++17', '-DCANDIDATE', '-DHOST69', '-DMOVEIT_BUS_TRIAL']
-    if variant == 'BUS_TRIAL':
+    if variant == 'BUTTON_TRIAL':
+        flags.append('-DMOVEIT_BUTTON_TRIAL')
+    if variant in ('BUS_TRIAL', 'BUTTON_TRIAL'):
         flags.extend(['-DCANDIDATE', '-DMOVEIT_BUS_TRIAL'])
     if variant == 'UNWIRED':
         flags.append('-DCANDIDATE')
@@ -271,3 +273,18 @@ def trial69(probes):
 ])
 def test_host69_with_terminal_inhibit(trial69, case):
     subprocess.run([trial69, case], timeout=3, check=True)
+
+
+@pytest.fixture(scope='module')
+def button_trial(probes):
+    return compile_probe(probes[1].parent, 'BUTTON_TRIAL')
+
+
+@pytest.mark.parametrize('case', [
+    'release', 'sw2_motion', 'sw1_motion', 'sw2_idle', 'both', 'no_cut', 'boot_held',
+    'too_short', 'too_long', 'bounce', 'gap', 'tx_fault', 'no_zero', 'cancel',
+    'sw2_release', 'wrap', 'expiry', 'held_early', 'lost_stop', 'missed_feedback',
+    'short_observed', 'mid_packet', 'mid_release',
+])
+def test_onboard_buttons(button_trial, case):
+    subprocess.run([button_trial, case], timeout=3, check=True)

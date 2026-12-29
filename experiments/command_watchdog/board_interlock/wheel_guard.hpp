@@ -9,7 +9,9 @@
 #include MOVEIT_WHEEL_INPUT_HEADER
 #else
 static bool wheel_stop_ready() { return false; }
+#ifndef MOVEIT_BUTTON_TRIAL
 static bool wheel_approval_high() { return false; }
+#endif
 #endif
 
 #ifdef MOVEIT_BUS_TRIAL
@@ -47,6 +49,36 @@ struct WheelStop {
 };
 static WheelStop stopped;
 
+#ifdef MOVEIT_BUTTON_TRIAL
+#ifndef MOVEIT_BUS_TRIAL
+#error "Button trial requires the bus fault guard"
+#endif
+#include "wheel_buttons.hpp"
+static WheelButtons wheel_buttons;
+
+static bool can_review_button() {
+  return !wheels_armed && !unconfirmed_stop && stopped.linked && stopped.sent &&
+         stopped.samples >= 4 && !control_items.cmd_vel_linear[0] &&
+         !control_items.cmd_vel_angular[2];
+}
+#endif
+
+static uint8_t read_wheel_buttons() {
+  const uint8_t bits = getPushButton();
+#ifdef MOVEIT_BUTTON_TRIAL
+  wheel_buttons.observe(bits);
+#endif
+  return bits;
+}
+
+static bool wheel_button_veto() {
+  const auto bits = read_wheel_buttons();
+#ifdef MOVEIT_BUTTON_TRIAL
+  if (bits == 1 && can_review_button()) return false;
+#endif
+  return bits != 0;
+}
+
 // Only commit a new pair after the packet has returned and old deadlines
 // have been checked. Never renew one axis while waiting for its peer.
 struct WheelPacket {
@@ -63,6 +95,9 @@ static void clear_wheel_goals()
 
 static void lock_wheels()
 {
+#ifdef MOVEIT_BUTTON_TRIAL
+  wheel_buttons.reset();
+#endif
 #ifdef MOVEIT_BUS_TRIAL
   ordinary_stop = false;
 #endif
@@ -80,7 +115,7 @@ static bool enforce_wheel_guard(uint32_t now)
   // arriving at expiry cannot renew an expired session. millis() wraps.
   const bool changed = control_items.heart_beat != observed_heartbeat;
   observed_heartbeat = control_items.heart_beat;
-  if (!wheel_torque_authorized || !wheel_stop_ready() || getPushButton() ||
+  if (!wheel_torque_authorized || !wheel_stop_ready() || wheel_button_veto() ||
       (wheels_armed && (now - last_feedback_at >= WHEEL_COMMAND_TIMEOUT_MS ||
                         now - last_output_at >= WHEEL_COMMAND_TIMEOUT_MS)) ||
       !get_connection_state_with_ros2_node() || !get_connection_state_with_motors() ||
@@ -268,7 +303,7 @@ static bool approve_wheels_locally(uint64_t review, bool independent_stop_ready)
 {
   const uint32_t now = millis();
   if (enforce_wheel_guard(now) || unconfirmed_stop || !review || review != stopped.review) return false;
-  if (!independent_stop_ready ||
+  if (!independent_stop_ready || read_wheel_buttons() ||
       control_items.cmd_vel_linear[0] != 0 || control_items.cmd_vel_angular[2] != 0) {
     lock_wheels();
     return false;
@@ -286,6 +321,17 @@ static bool approve_wheels_locally(uint64_t review, bool independent_stop_ready)
 // A held switch, an expired review and a boot-time high cannot authorize.
 static void poll_wheel_review()
 {
+#ifdef MOVEIT_BUTTON_TRIAL
+  const uint64_t review = request_wheel_review();
+  if (!review || !can_review_button()) {
+    wheel_buttons.reset();
+    return;
+  }
+  const uint8_t bits = read_wheel_buttons();
+  if (bits > 1) { lock_wheels(); return; }
+  if (wheel_buttons.sample(millis(), bits, stopped.sample_started, stopped.requested_at))
+    approve_wheels_locally(review, wheel_stop_ready());
+#else
   static uint64_t released_review;
   const uint64_t review = request_wheel_review();
   if (!review || !wheel_approval_high()) {
@@ -296,6 +342,7 @@ static void poll_wheel_review()
   released_review = 0;
   if (new_edge && millis() != stopped.requested_at)
     approve_wheels_locally(review, wheel_stop_ready());
+#endif
 }
 
 // Publish a copy, never the grant itself. A write to these two table items
@@ -317,12 +364,25 @@ static void wheel_status_read(uint16_t item, uint8_t &error, void *)
 static void publish_wheel_status()
 {
   phase_read = false;
+#ifdef MOVEIT_BUTTON_TRIAL
+  // Snapshot 26/27 together with the status, instead of using cached GPIO.
+  const uint8_t bits = read_wheel_buttons();
+  control_items.push_button[0] = bits & 1;
+  control_items.push_button[1] = bits & 2;
+  if (bits && (bits != 1 || !can_review_button())) lock_wheels();
+#endif
   if (!wheel_stop_ready() || !wheel_torque_authorized) {
     lock_wheels();
     wheel_status = {WheelStatus::inhibited, 0};
     return;
   }
   if (!enforce_wheel_guard(millis())) {
+#ifdef MOVEIT_BUTTON_TRIAL
+    if (bits == 1 && can_review_button()) {
+      wheel_status = {WheelStatus::reviewing, 0};
+      return;
+    }
+#endif
     wheel_status = {unconfirmed_stop ? WheelStatus::stopping : WheelStatus::locked, 0};
     return;
   }

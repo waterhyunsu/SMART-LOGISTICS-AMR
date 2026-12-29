@@ -11,7 +11,7 @@ float goal_velocity[2]{}, goal_velocity_from_cmd[2]{};
 float goal_velocity_from_button[2]{}, goal_velocity_from_rc100[2]{};
 struct ControlItemVariables {
   uint8_t heart_beat;
-  bool debug_mode, is_connect_ros2_node;
+  bool debug_mode, is_connect_ros2_node, push_button[2];
   int32_t cmd_vel_linear[3], cmd_vel_angular[3];
   int32_t present_position[2], present_velocity[2], present_current[2];
   bool motor_torque_enable_state, is_connect_motors;
@@ -393,6 +393,9 @@ void assert_locked() {
   for (const auto value : goal_velocity) assert(value == 0);
 }
 #include "loop_cases.inc"
+#ifdef BUTTON_TRIAL
+#include "button_cases.inc"
+#endif
 #ifdef BUS_TRIAL
 #include "fault_cases.inc"
 #endif
@@ -410,6 +413,10 @@ int main(int argc, char **argv) {
   assert(phase < INTERVAL_MS_TO_CONTROL_MOTOR);
   const uint32_t start = test == "wrap" ? UINT32_MAX - 60 : 3;
 #ifdef CANDIDATE
+#ifdef BUTTON_TRIAL
+  check_button_trial(test);
+  return 0;
+#endif
 #ifdef BUS_TRIAL
   check_fault_trial(test);
   return 0;

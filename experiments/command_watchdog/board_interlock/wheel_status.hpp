@@ -13,7 +13,8 @@ struct WheelStatus {
     ready,                // Both axes of a post-grant zero received together
     commanded,            // Nonzero accepted, not proof of physical motion
     inhibited,            // Missing independent stop input. Cannot arm.
-    stopping              // Disarmed, pending fresh zero goal readback from both motors.
+    stopping,             // Disarmed, pending fresh zero goal readback from both motors.
+    reviewing             // SW1 held while locked, no approval or motion.
   };
   uint32_t phase, event;
 };

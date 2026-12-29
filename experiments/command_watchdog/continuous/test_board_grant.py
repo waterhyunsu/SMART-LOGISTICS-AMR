@@ -64,3 +64,76 @@ int main() {
 }
 ''')
     subprocess.run([binary], cwd=tmp_path, check=True)
+
+
+def test_reviewing_only_holds_zero_in_button_trial(tmp_path):
+    for trial in (False, True):
+        binary = tmp_path / ('trial' if trial else 'default')
+        subprocess.run([
+            'g++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+            *(['-DMOVEIT_BUTTON_TRIAL'] if trial else []), '-I',
+            str(Path(__file__).resolve().parent), '-x', 'c++', '-', '-o', str(binary),
+        ], text=True, check=True, input=r'''
+#include "board_grant.hpp"
+#include <cassert>
+using namespace moveit_guard::continuous;
+int main() {
+  BoardGrant grant;
+  Input in{};
+  in.sample=Sample{};
+  in.sample->read_at=1000000;
+  WheelStatus locked{WheelStatus::locked,0}, review{WheelStatus::reviewing,0};
+  auto accepts=[&](BoardGrant & g, WheelStatus status, bool beat=true, bool stop=false) {
+    try {
+      g.check(status,beat,in,in.sample->read_at,stop,false);
+      return true;
+    } catch (const std::invalid_argument &) {return false;}
+  };
+  assert(!BoardGrant::locked(review));
+  assert(!accepts(grant,review));
+  assert(accepts(grant,locked));
+#ifndef MOVEIT_BUTTON_TRIAL
+  assert(!accepts(grant,review));
+#else
+  assert(!accepts(grant,{WheelStatus::approved,8}));
+  assert(!accepts(grant,review,false));
+  assert(!accepts(grant,review,true,true));
+  assert(!accepts(grant,{WheelStatus::reviewing,1}));
+  assert(!accepts(grant,{0x4d5702ff,0}));
+  in.manual=Approval{};
+  assert(!accepts(grant,review));
+  in.manual.reset();
+  for (auto & wheel : in.sample->velocity) {
+    wheel=-1;
+    assert(!accepts(grant,review));
+    wheel=0;
+  }
+  assert(accepts(grant,review));
+  in.command=Twist{};
+  for (auto axis : {&Twist::linear,&Twist::angular,&Twist::linear_y,
+                    &Twist::linear_z,&Twist::angular_x,&Twist::angular_y}) {
+    (*in.command).*axis=.01;
+    assert(!accepts(grant,review));
+    (*in.command).*axis=0;
+  }
+  assert(accepts(grant,review));
+  assert(!accepts(grant,{WheelStatus::approved,8}));
+  assert(accepts(grant,locked));
+  auto interrupted=grant;
+  assert(accepts(interrupted,locked,false));
+  assert(accepts(interrupted,locked));
+  assert(!accepts(interrupted,{WheelStatus::approved,8}));
+  assert(accepts(grant,{WheelStatus::approved,8}));
+  assert(!accepts(grant,review));
+  assert(!accepts(grant,{WheelStatus::ready,8}));
+  grant.acknowledged(10);
+  assert(accepts(grant,{WheelStatus::ready,8}));
+  in.command->stamp=11;
+  in.command->linear=.01;
+  assert(accepts(grant,{WheelStatus::ready,8}));
+  in.command.reset();
+  assert(!accepts(grant,review));
+#endif
+}
+''')
+        subprocess.run([binary], cwd=tmp_path, check=True)

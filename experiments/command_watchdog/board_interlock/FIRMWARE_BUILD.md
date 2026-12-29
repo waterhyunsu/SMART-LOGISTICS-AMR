@@ -9,7 +9,7 @@ UTM Ubuntu 24.04 ARM64에서 Arduino CLI 1.3.1, GNU Arm Embedded 13.2.1, newlib,
 - [OpenCR 68ec75d](https://github.com/ROBOTIS-GIT/OpenCR/tree/68ec75d8a400949580ecf263e0105ea9743b878e)
 - [Dynamixel2Arduino 0.8.2](https://github.com/ROBOTIS-GIT/Dynamixel2Arduino/tree/89f1387f6973a4acf4911785d741db2b99afa2bb)
 
-저장소 루트에서 `OPENCR_SRC`와 `OPENCR_DXL_SRC`를 각각 해당 원본의 루트로 설정한다. `ARM_PREFIX`는 `bin/arm-none-eabi-g++`가 있는 설치 경로다. 두 빌드는 서로 다른 새 디렉터리를 사용한다.
+저장소 루트에서 `OPENCR_SRC`와 `OPENCR_DXL_SRC`를 각각 해당 원본의 루트로 설정한다. `ARM_PREFIX`는 `bin/arm-none-eabi-g++`가 있는 설치 경로다. 각 빌드는 서로 다른 새 디렉터리를 사용한다.
 
 ```bash
 (
@@ -21,19 +21,29 @@ UTM Ubuntu 24.04 ARM64에서 Arduino CLI 1.3.1, GNU Arm Embedded 13.2.1, newlib,
   export OPENCR_WAFFLE_SRC="$OPENCR_SRC/arduino/opencr_arduino/opencr/libraries/turtlebot3_ros2"
   python3 "$b/firmware_build.py" "$OPENCR_SRC" "$OPENCR_DXL_SRC" "$t/default" --gcc "$ARM_PREFIX"
   python3 "$b/firmware_build.py" "$OPENCR_SRC" "$OPENCR_DXL_SRC" "$t/inert" --gcc "$ARM_PREFIX" --exercise-input
+  python3 "$b/firmware_build.py" "$OPENCR_SRC" "$OPENCR_DXL_SRC" "$t/buttons" --gcc "$ARM_PREFIX" --button-trial
   PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q "$b" "$b/../continuous/test_board_grant.py"
 )
 ```
 
-[빌드 도구](firmware_build.py)는 임시 사본에 두 패치와 네 헤더를 적용한다. 컴파일러 의존성 파일로 Waffle 코어와 모터 드라이버 모두 해당 사본을 사용했는지 검사하고 ELF의 미해결 심벌을 확인한다. 출력물은 로컬에만 보관한다. 두 빌드 모두 실물 설치 대상에서 제외한다.
+[빌드 도구](firmware_build.py)는 임시 사본에 두 패치와 빌드별 헤더를 적용한다. 컴파일러 의존성 파일로 Waffle 코어와 모터 드라이버 모두 해당 사본을 사용했는지 검사하고 ELF의 미해결 심벌을 확인한다. 출력물은 로컬에만 보관한다. 세 후보 모두 실물 설치 대상에서 제외한다.
 
 | 12월 29일 ARM 링크 결과 | 플래시 사용량 | 전역 변수 메모리 |
 |---|---:|---:|
 | 공개 원본 | 115,856 B | 80,372 B |
-| 기본 잠금 | 114,344 B | 80,452 B |
-| 입력 이후 분기 포함 | 116,072 B | 80,500 B |
+| 기본 잠금 | 114,368 B | 80,452 B |
+| 입력 이후 분기 포함 | 119,960 B | 80,540 B |
+| 내장 버튼 시험 | 120,552 B | 80,548 B |
 
 기본 빌드는 차단 장치의 입력을 확인할 수 없어 토크 켜기를 거부한다. `--exercise-input`은 컴파일러가 승인 뒤의 분기를 제거하지 않도록 쓰기 경로가 없는 두 시험 변수를 사용한다. 핀을 배정하거나 승인을 만들지 않는다. 입력에 따른 상태 전환은 모의시험에서만 발생한다.
+
+## 내장 버튼 시험 범위
+
+조립 뒤에는 보드 버튼에 접근할 수 없다. 주행 중 사람이 버튼을 눌러야 멈추는 운용을 가정하지 않는다. 통신 지연·단절 시 펌웨어 자체의 명령 만료와 정지, 모터 버스 고장 시 차단을 별도로 검증한다. 독립 정지 준비 입력은 모든 실물 빌드에서 비활성이다. 실제 모터의 감시 설정을 쓰거나 실물 주행을 허용하지 않는다.
+
+- `--button-trial`은 분해 상태의 시험 후보이다. 양륜 정지 근거와 연속 0 명령이 있을 때 SW1 해제 40ms → 누름 관측 200ms 이상 → 해제 250ms 이상을 검사한다. SW2와 동시 입력, 부팅부터 누른 버튼, 40ms 초과 표본 공백, 재누름, 1.5초 초과 누름은 승인하지 않는다. 승인이 난 뒤에는 어느 버튼이든 잠근다. 시험값은 [초안-팀합의필요]다.
+- 누르는 동안 26·27번과 112·116번을 함께 갱신한다. `reviewing`은 구동 권한이 없고, #69의 별도 `MOVEIT_BUTTON_TRIAL` 빌드만 이 상태에서 기존 0 명령을 유지한다. 이전 활성 승인이나 재연결 승인을 이어받지 않는다. 제스처가 여러 100ms 심사에 걸쳐도 잠금 근거가 끊기면 폐기한다. 해제 이후 새 심사를 한 번 소비하고 별도 호스트 조회와 새 양축 0을 요구한다. 기존 호스트 750ms 출발 한도와 사람의 조작 여유는 실증하지 않았다. 보드는 작업 번호를 알지 못한다. 호스트는 작업별로 연결 해제와 새 예약을 확인해야 한다.
+- [USB 관측 스케치](button_probe/README.md)는 버튼 확인만 담당하며 Waffle 제어를 대체할 수 없다. [복구 파일](RECOVERY.md)은 제조사 배포본이다. Raspberry Pi에 SSH로 연결한 뒤 해당 Pi의 USB 포트와 대상 보드를 구분한다. USB 재인식과 보드 응답을 확인하기 전에는 성공으로 판정하지 않는다.
 
 ## 무엇을 확인했나
 

@@ -39,6 +39,11 @@ def test_stock_or_wrong_deps_cannot_pass(tmp_path):
             verify_dependencies(dest, core, dxl, exercise=True)
     dest.write_text('test.o: ' + ' '.join(map(str, deps + extras)))
     verify_dependencies(dest, core, dxl, exercise=True)
+    with pytest.raises(ValueError):
+        verify_dependencies(dest, core, dxl, buttons=True)
+    with dest.open('a') as stream:
+        stream.write(f' {core / "wheel_buttons.hpp"}')
+    verify_dependencies(dest, core, dxl, buttons=True)
     other.write_text(f'motor.o: /wrong/turtlebot3_motor_driver.cpp {header} {deps[-2]}')
     with pytest.raises(ValueError):
         verify_dependencies(dest, core, dxl)

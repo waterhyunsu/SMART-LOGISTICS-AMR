@@ -239,7 +239,7 @@ void feedback() {
 }
 
 struct RegisterImage {
-  std::array<int32_t, 150> data{};
+  std::array<int32_t, 174> data{};
   std::atomic<bool> guard_fault{false};
   bool mixed = false;
   RegisterImage() {
@@ -273,6 +273,34 @@ void opencr() {
     bad.data[address] = address == 42 ? 1119 : address == 149 ? 0 : 1;
     invalid([&]{input::OpenCRFrame(bad, 9300, stamp);});
   }
+  RegisterImage held;
+  held.data[26]=1;
+  held.data[WheelStatus::phase_addr]=WheelStatus::reviewing;
+  // A three-argument read (including preflight) never accepts a button.
+  invalid([&]{input::OpenCRFrame(held,9300,stamp);});
+  auto capture=[&]{return input::OpenCRFrame(held,9300,stamp,true);};
+#ifdef MOVEIT_BUTTON_TRIAL
+  CHECK(capture().status().phase==WheelStatus::reviewing);
+#else
+  invalid(capture);
+#endif
+  auto corrupt=[&](int address, int value) {
+    const auto saved=held.data.at(address);
+    held.data.at(address)=value;
+    invalid(capture);
+    held.data.at(address)=saved;
+  };
+  corrupt(26,0);
+  corrupt(26,2);
+  corrupt(27,1);
+  corrupt(27,2);
+  corrupt(128,1);
+  corrupt(132,-1);
+  corrupt(WheelStatus::event_addr,1);
+  for (int address=150; address<174; ++address) corrupt(address,1);
+  for (auto phase : {WheelStatus::locked,WheelStatus::approved,WheelStatus::ready,
+                     WheelStatus::commanded,WheelStatus::inhibited,WheelStatus::stopping})
+    corrupt(WheelStatus::phase_addr,phase);
   image.mixed = true;
   invalid([&]{input::OpenCRFrame(image, 9300, stamp);});
   image.mixed = false;
