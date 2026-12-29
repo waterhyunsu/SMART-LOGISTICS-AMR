@@ -8,7 +8,8 @@ namespace moveit_guard::continuous {
 // No mode switch, port opening, automatic approval or recovery here.
 template<class SDK, class Owner>
 bool serve_live_leg(int fd, SDK & sdk, const Binding & binding,
-                    const LegPlan & plan, Intake & intake, Owner & owner, const std::string & mode="REAL", FieldCheck verify = {}) {
+                    const LegPlan & plan, Intake & intake, Owner & owner, const std::string & mode="REAL", FieldCheck verify = {},
+                   std::function<void(const Goal &)> on_ready = {}) {
   if (mode == "REAL" && !verify) return false;
   return serve_sdk_leg(fd,mode,sdk,binding,plan,
     [&](ros_input::NavFrame & receiver, const ros_input::BoardRead & read,
@@ -18,12 +19,13 @@ bool serve_live_leg(int fd, SDK & sdk, const Binding & binding,
       const auto proof=owner.clearance();
       const auto now=local_time();
       if (proof.goal!=binding.goal || proof.plan_id!=plan.plan_id ||
-          proof.observed_ns<=0 || now.mono<proof.observed_ns ||
-          now.mono-proof.observed_ns>=100000000 || !proof.covered)
+          !proof.current(now.mono) || !proof.covered)
         throw std::invalid_argument("missing independent visibility");
+      if (proof.decision_ns)
+        meta.field=FieldTimes{proof.observed_ns,*proof.decision_ns};
       auto input=intake.join(receiver,read,std::move(meta),proof.covered,stopping);
       if (!stopping) input.manual=owner.take_local_approval();
       return input;
-    }, std::move(verify));
+    }, std::move(verify),std::move(on_ready));
 }
 }  // namespace moveit_guard::continuous

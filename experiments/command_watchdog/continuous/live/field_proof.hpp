@@ -51,28 +51,45 @@ inline LegPlan reservation(int fd) {
 class FieldProof {
   int fd_;
   const LegPlan leg_;
-  int64_t last_=0;
+  const bool f75_;
+  FieldTimes last_{};
+  std::string last_phase_;
+  uint64_t last_seq_=0;
   bool approved_=false;
 public:
-  FieldProof(int fd,const LegPlan & leg):fd_(fd),leg_(leg) {}
+  FieldProof(int fd,const LegPlan & leg,bool f75=false):fd_(fd),leg_(leg),f75_(f75) {}
   FieldEvidence take(const std::string & phase,uint64_t seq) {
     std::istringstream input(packet(fd_));
     std::string op,goal,plan,event;
     uint64_t number{};
-    int64_t stamp{},grant{};
+    int64_t stamp{},grant{},decision{};
     const auto now=local_time().mono;
-    if (!(input>>op>>goal>>plan>>event>>number>>stamp>>grant) || !input.eof() ||
+    if (!(input>>op>>goal>>plan>>event>>number>>stamp>>grant) ||
+        (f75_ && (input.peek()!=' ' || !(input>>decision))) || !input.eof() ||
         op!="proof" || event!=phase || number!=seq ||
         field_uuid(goal)!=leg_.goal_id || field_uuid(plan)!=leg_.plan_id ||
-        stamp<=0 || stamp>now || now-stamp>=100000000 || stamp<last_ ||
+        stamp<last_.source_ns ||
         (grant && (approved_ || phase!="tick" || seq<=1 || grant<1 ||
                     grant>now || now-grant>=100000000)))
       throw std::invalid_argument("expired or mismatched field evidence");
-    last_=stamp;
     FieldEvidence value;
     // The sender only emits an all-of attestation after restrictive sensor,
     // clock, localization, brake, visibility, supervision and map checks.
     value.view={leg_.goal_id,leg_.plan_id,stamp,true};
+    if (f75_) {
+      value.view.decision_ns=decision;
+      const FieldTimes times{stamp,decision};
+      // These two control packets may share an existing observation. Neither
+      // may change its oldest source while reusing the wheel decision.
+      const bool shared=(phase=="preflight" && seq==1 && last_phase_=="bind" && !last_seq_) ||
+                        (phase=="release" && last_phase_=="stop" && last_seq_==seq);
+      if (!times.follows(last_) && !(shared && times.same(last_)))
+        throw std::invalid_argument("repeated or reversed field decision");
+    }
+    if (!value.view.current(now)) throw std::invalid_argument("expired field evidence");
+    last_={stamp,decision};
+    last_phase_=phase;
+    last_seq_=seq;
     value.localized=value.interlocks=value.watchdog=true;
     value.active=phase=="tick";
     if (grant) {

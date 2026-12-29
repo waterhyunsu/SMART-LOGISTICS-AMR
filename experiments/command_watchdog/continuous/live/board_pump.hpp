@@ -64,7 +64,8 @@ bool run_with_intake(int fd, SDK & sdk, rclcpp::Node & node,
                   rclcpp::executors::SingleThreadedExecutor & exec,
                   BoardPublishers & pubs, const Binding & binding,
                   const LegPlan & plan, Supervisor & supervisor, const std::string & mode,
-                  Intake & intake,FieldCheck verify = {}) {
+                  Intake & intake,FieldCheck verify = {},
+                   std::function<void(const Goal &)> on_ready = {}) {
   if (binding.sensors[0]!=pubs.imu_id() || binding.sensors[1]!=pubs.joints_id())
     throw std::invalid_argument("unbound sensor owner");
 
@@ -85,7 +86,7 @@ bool run_with_intake(int fd, SDK & sdk, rclcpp::Node & node,
     return supervisor.evidence(read,seq,stopping);
   });
   supervisor.prepare(exec);
-  return serve_live_leg(fd,sdk,binding,plan,intake,owner,mode,std::move(verify));
+  return serve_live_leg(fd,sdk,binding,plan,intake,owner,mode,std::move(verify),std::move(on_ready));
 }
 
 template<class SDK, class Supervisor>

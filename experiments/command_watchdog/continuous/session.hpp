@@ -44,6 +44,21 @@ struct Scan {
   unsigned post_candidates = 0;  // subset only, never subtract from the stop count
   unsigned post_boundary_hits = 0;  // outside the band, diagnostic only; still an obstacle
 };
+// F75 only, both in the co-located supervisor's monotonic time domain.
+// A new wheel group cannot renew the oldest contributing observation.
+struct FieldTimes {
+  int64_t source_ns{}, decision_ns{};
+  bool current(int64_t now) const {
+    return source_ns>0 && source_ns<=decision_ns && decision_ns<=now &&
+           now-source_ns<180000000 && now-decision_ns<100000000;
+  }
+  bool follows(const FieldTimes &old) const {
+    return source_ns>=old.source_ns && decision_ns>old.decision_ns;
+  }
+  bool same(const FieldTimes &old) const {
+    return source_ns==old.source_ns && decision_ns==old.decision_ns;
+  }
+};
 struct Input {
   Binding sources;  // verified identities, not the configured expectations
   unsigned publishers = 0;
@@ -58,6 +73,7 @@ struct Input {
   std::optional<Twist> command;
   std::optional<Approval> manual;
   std::optional<PlanSample> plan;
+  std::optional<FieldTimes> field{};
 };
 
 enum class State { locked, approved, ready, driving, ended };
@@ -80,6 +96,7 @@ class Session {
   friend class DriverCycle;
   static constexpr int64_t ms = 1000000;
   static constexpr int64_t period = 100*ms;
+  static constexpr int64_t approval_window = 5000*ms;
   // Trial budgets per leg. Reserve one watchdog period before each return.
   static constexpr double turn_rad = 6.65, pi = 3.141592653589793;
   const std::optional<LegPlan> plan_;
@@ -91,6 +108,7 @@ class Session {
   StopEvidence stop_;
   StreamWindow wheel_ = StreamWindow::wheels(), scan_ = StreamWindow::scan();
   Sample last_{};
+  std::optional<FieldTimes> field_;
   struct CommandLease {
     Time received{};
     int64_t stamp = 0;
@@ -249,8 +267,16 @@ private:
 
   bool observations_current(Time t) const {
     return consistent(t, previous_) && consistent(t, origin_) && t.mono-previous_.mono < period &&
+        (!field_ || field_->current(t.mono)) &&
         fresh(t.mono, last_.read_at, 180*ms) && wheel_.current(t.mono, t.wall) &&
         scan_.current(t.mono, t.wall);
+  }
+
+  // Only consume() records zero_ready_, after three validated Nav2 zeros.
+  // Idle SDK writes and the first baseline read cannot create a grant.
+  bool accepts_input(int64_t requested) const {
+    return state_ == State::locked && zero_ready_ && requested >= zero_ready_ &&
+        stop_.ready(requested);
   }
 
   Command stopped_tick(Time t) {
@@ -274,6 +300,18 @@ private:
         !consistent(t, origin_) || !consistent(t, previous_))) return end(Reason::clock);
     if (!in.watchdog_ok || (sequence_ && t.mono-previous_.mono >= period))
       return end(Reason::watchdog);
+    // Never switch the proof contract or replace an expired observation.
+    // The writer's asynchronous revoke retains the last timestamps exactly.
+    if ((sequence_ && bool(in.field)!=bool(field_)) || (field_ && !field_->current(t.mono)))
+      return end(Reason::timeout);
+    if (in.field) {
+      if (!in.field->current(t.mono) ||
+          (in.sample ? in.field->decision_ns>in.sample->read_at ||
+                       (field_ && !in.field->follows(*field_))
+                     : !revoked || !field_ || !in.field->same(*field_)))
+        return end(Reason::timeout);
+      field_=in.field;
+    }
     if ((!revoked && !in.active) || !identity(in)) return end(Reason::identity);
     if (!in.interlocks_ok || !in.localized || !in.torque_on || !in.buttons_clear ||
         !in.board_ok || in.voltage_cv < 1120 || in.voltage_cv > 1300)
@@ -306,7 +344,7 @@ private:
     if (state_ == State::ended) return stopped_tick(t);
     // Do not let a replacement sample or a clock adjustment renew an expired lease.
     if (command_.stamp && !command_.current(t)) return end(Reason::timeout);
-    if ((!approved_.mono && t.mono-origin_.mono >= 5000*ms) ||
+    if ((!approved_.mono && t.mono-origin_.mono >= approval_window) ||
         (approved_.mono && (t.mono-approved_.mono >= budget_.duration_s*1000*ms-period ||
          (state_ != State::driving && t.mono-approved_.mono >= 750*ms))))
       return end(Reason::timeout);
@@ -317,10 +355,10 @@ private:
 
     if (in.manual) {
       const auto & p = *in.manual;
-      if (state_ != State::locked || p.goal != expected_.goal ||
+      if (p.goal != expected_.goal ||
           p.plan_id != (plan_ ? plan_->plan_id : Goal{}) ||
-          !fresh(t.mono, p.requested, period) || !zero_ready_ ||
-          p.requested < zero_ready_ || !stop_.ready(p.requested)) return end(Reason::approval);
+          !fresh(t.mono, p.requested, period) || !accepts_input(p.requested))
+        return end(Reason::approval);
       approved_ = {p.requested, t.wall};
       state_ = State::approved;
     }

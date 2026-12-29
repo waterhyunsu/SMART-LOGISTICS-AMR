@@ -42,7 +42,8 @@ public:
 // and return the current independently verified graph and interlocks.
 template<class SDK, class Collect>
 bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
-                   const Binding & binding, const LegPlan & plan, Collect collect, FieldCheck verify = {}) {
+                   const Binding & binding, const LegPlan & plan, Collect collect, FieldCheck verify = {},
+                   std::function<void(const Goal &)> on_ready = {}) {
   try {
     ros_input::NavFrame receiver(binding);
     LegApproval approval(plan);
@@ -50,6 +51,7 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
     uint8_t next=0;
     BoardLease lease;
     BoardGrant grant;
+    (void)on_ready;  // Non-timer builds never emit a readiness notification.
     const bool field = mode=="REAL";
     bool locked=false;
     return serve_leg(fd, mode, sdk, binding, plan, [&](uint64_t seq, bool stopping, bool wheels_still) {
@@ -105,6 +107,17 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
           return ack && ack->stop.last_read_at>=started && ack->written_at>=ack->stop.last_read_at &&
                  !ack->written.linear && !ack->written.angular && healthy();
         }) || sdk.guard_fault.load()) return false;
+        if (on_ready && grant.controller_startable()) {
+          const auto ack=worker.receipt();
+          if (ack && ack->motion_ready && ack->stop.last_read_at>=started &&
+              ack->written_at>=ack->stop.last_read_at && !ack->written.linear &&
+              !ack->written.angular && healthy()) {
+            // The exact goal may now compute. The next board sample is
+            // mandatory before the writer can consume any nonzero command.
+            std::exchange(on_ready,{})(plan.goal_id);
+            if (!healthy()) return false;
+          }
+        }
 #endif
       }
       sent=next;

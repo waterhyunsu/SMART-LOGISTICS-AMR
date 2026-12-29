@@ -6,30 +6,51 @@
 
 ## 모터 감시 버전 재개
 
-12월 29일 [설치된 보드 버전과 다음 시험](../../../docs/FIELD_STATUS.md)을 먼저 확인한다. 아래는 **별도 빌드까지만** 수행한다. 시스템에 설치하거나 보드 포트를 열지 않는다. 기존의 버튼 시험 빌드와 구분한다. 실제 기체의 Jazzy SDK 헤더 상위 경로와 공유 라이브러리, 검토한 TurtleBot3 원본을 사용한다. UTM에서 만든 실행 파일을 기체에 그대로 복사하지 않는다.
+12월 29일 [설치된 보드 버전과 다음 시험](../../../docs/FIELD_STATUS.md)을 확인한다. OpenCR은 다시 설치하지 않는다. 기체에서 [별도 빌드](live/build_motor_timer.sh)하면 새 비공개 폴더에 `field_owner`와 컴파일 확인용 `live_sdk_bridge`만 만든다. 두 대상에만 `MOVEIT_MOTOR_TIMER`를 정의한다. 기본 v5와 시스템 설정은 유지한다. 빌드 확인은 보드와 ROS 그래프를 열지 않는다.
 
-저장소 루트에서 다음 명령으로 빌드한다.
+저장소 루트에서 `TB3_SOURCE`에 [검토한 원본](../stage_driver.py)의 `turtlebot3_node` 디렉터리를 지정한다. 기본은 기체의 Jazzy 설치 SDK다. 별도 SDK를 쓸 때만 `DXL_INCLUDE`에 `dynamixel_sdk/`의 상위 경로, `DXL_LIBRARY`에 같은 빌드의 공유 라이브러리 경로를 둘 다 내보낸다. 기체에 UTM 실행 파일을 복사하지 않는다.
 
 ```bash
-(
-  set -e
-  umask 077
-  : "${TB3_SOURCE:?}" "${DXL_INCLUDE:?}" "${DXL_LIBRARY:?}"
-  source /opt/ros/jazzy/setup.bash
-  set -u
-  work=$(mktemp -d)
-  live=experiments/command_watchdog/continuous/live
-  python3 -m experiments.command_watchdog.stage_driver "$TB3_SOURCE" "$work/node" --hardware-build
-  cmake -S "$live" -B "$work/build" -DPython3_EXECUTABLE=/usr/bin/python3 \
-    -DMOVEIT_DRIVER_INCLUDE="$work/node/include" -DMOVEIT_DXL_INCLUDE="$DXL_INCLUDE" \
-    -DMOVEIT_DXL_LIBRARY="$DXL_LIBRARY" -DCMAKE_CXX_FLAGS=-DMOVEIT_MOTOR_TIMER
-  cmake --build "$work/build" --target field_owner live_sdk_bridge
-  printf '%s\n' "$work/build/field_owner"
-)
+source /opt/ros/jazzy/setup.bash
+export TB3_SOURCE="${TB3_SOURCE:?검토한 turtlebot3_node 원본 경로 필요}"
+FIELD_OWNER=$(bash experiments/command_watchdog/continuous/live/build_motor_timer.sh) &&
+  "$FIELD_OWNER" --build-info
 ```
 
-- `field_owner`의 정지 확인과 감독 운용은 별개다. 감독 모드는 [전용 부모 프로세스](../../classroom_prep/real_field/field_runtime.py)에서만 연다. 최신 지도와 발행자, 목표·계획별 승인과 새 양륜 표본을 대조한다. 실제 운영자 입력 연결은 남은 작업이다.
+출력 `field_owner MOVEIT_MOTOR_TIMER`는 호스트 빌드만 확인한다. 기체의 현재 보드 응답이나 실물 제동은 별도로 확인한다.
+
+### 기체의 #69 기본 센서와 정지 점검
+
+**아래 명령은 현장 A·C 확인 후 기체에서만 실행한다.** 라이다가 회전하고 OpenCR을 읽는다. [기체 설정 기록](../../../docs/TURTLEBOT3_BRINGUP.md)에서 확인한 Waffle Pi·LDS-02 조합을 사용한다. 기체의 `ld08_driver` 작업공간을 불러오고 이번 배선과 포트 소유자를 확인한다. `robot.launch.py`, v5, #68, 별도 보드 점검기 및 기존 센서 프로세스는 모두 꺼 둔다. 다른 계정·서비스의 점유는 `fuser`가 놓칠 수 있다. 포트가 다르거나 소유를 확인할 수 없으면 시작하지 않는다.
+
+로컬 정지 확인은 비어 있는 비기본 전용 도메인에서만 수행한다. `ROS_STATIC_PEERS`와 별도 DDS 프로필은 설정하지 않는다.
+
+```bash
+export TURTLEBOT3_MODEL=waffle_pi LDS_MODEL=LDS-02
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:?이번 시험용 전용 도메인 필요}"
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST SKIP_DEFAULT_XML=1
+python3 -m experiments.command_watchdog.continuous.live.field_sensors --inspect "${FIELD_OWNER:?}"
+```
+
+[센서 세션](live/field_sensors.py)은 중복 세션·보드 발행자·점유 중인 포트를 검사하고 `ld08_driver`(`/dev/ttyUSB0`, `base_scan`)와 [기본 보정기](../../imu_drift/ros_node.py)를 한 번씩 시작한다. 두 구독이 준비되면 [정지 점검기](live/inspect_feed.py)가 `field_owner`만 실행한다. 이 프로세스가 `/dev/ttyACM0`을 단독으로 열고 원본 IMU·양륜·배터리와 보정 오도메트리를 발행한다. 모터 명령·승인 채널은 열지 않는다. 종료 시 이 세션의 두 센서만 함께 종료하고 자동 재시작하지 않는다.
+
+- [PC 정지 대조](#강의실-pc와-기체의-정지-연결)는 상대 한 대만 설정한 환경에서 같은 명령 뒤에 `--peer "$CMD_GID" "$STATUS_GID"`를 붙인다. 이번 PC의 `PEER_PINS`를 사용한다. 고정 변환 발행자는 PC 쪽 한 곳만 둔다.
+- 정지 기록에서 `streams=6`, `groups`·`scans` 양수, `lock_reports` 전체 일치, `inhibited_reports=0`, 배터리와 차단 사유를 확인한다. `authorized=false`를 유지한다. `blocked=1` 또는 근거 부족이면 주행 보류다.
+- 감독 운용은 [전용 부모 프로세스](../../classroom_prep/real_field/field_runtime.py)에서만 연다. `checked_owner(executable)`로 빌드를 확인하고 `with sensor_session(node) as pins:` 안에서 해당 회차의 신뢰한 라이다·보정기 발행자 ID와 대조한다. 보정기는 5초 안에 새 원본 표본을 받아야 하므로 사전 준비를 먼저 끝내고 즉시 단일 장치 세션을 연다. 자동 탐색 결과만으로 승인할 수 없다.
+- 전용 빌드의 감독 모드에서는 `tick` 응답 끝에 `armed_input`이 있으면 **이번 구간의 승인 입력을 받을 수 있다**. 잠긴 보드와 호스트가 Nav2의 유효한 0 명령 3개, 최초 기준점 이후 새 양륜 정지 표본 4개, 0 쓰기 응답과 최신 계획·명령을 확인한 경우에만 표시한다. 쓰기 횟수로 명령 수신을 대신하지 않는다. 이 표시는 승인 자체가 아니며 `preflight`·`stop`·`BENCH`에는 붙지 않는다.
+- 승인 뒤 실제 0 쓰기와 하트비트의 성공 응답을 확인하면 `/moveit/zero_ack_goal`로 해당 UUID의 경로 추종 계산을 한 번 요청한다. 이 통지에 모터 제어 권한은 없다. 이후 같은 승인 번호의 보드 `ready`가 새로 확인되고 0 쓰기 응답보다 나중에 생성된 명령만 구동기에 전달한다. 기한 연장이나 지난 속도 재생은 없다.
+- 보드의 20ms 갱신 주기에 맞춰 직전 읽기가 끝난 뒤 다음 읽기를 시작한다. 대기 중에도 센서와 취소를 확인한다. 기존 시간 제한을 유지하며 보드 시각이 반복되거나 역행하면 중단한다.
+- 주행 중 Nav2가 먼저 0을 보냈을 때 `stopping`은 최초 0 쓰기 응답과 시각을 기록한다. 다음에는 철회와 정지 확인만 허용한다. 정지 확인에는 별도로 새 양륜 표본과 보드 잠금이 필요하다. 일시 정지였어도 자동으로 재출발하지 않는다.
 - [모터 감시 빌드](../board_interlock/FIRMWARE_BUILD.md#버튼-없는-모터-감시-빌드)는 보드 버튼 대신 같은 회차의 요청 번호를 한 번만 돌려준다. 초기에 속도가 먼저 나오거나 승인이 만료되면 중단한다. 재연결과 복귀에는 새 예약·승인이 필요하다.
+
+### F75의 두 시각
+
+전용 `--supervised-f75`에서는 같은 센서 묶음의 가장 오래된 원본 시각과 새 양륜·감독
+판단 시각을 함께 전달한다. 격자와 AMCL 보정 기준 표본을 포함한 원본은 180ms 미만,
+판단·명령·승인·쓰기 응답은 각각 100ms 미만이다. 약 10Hz 라이다가 한 장을 갱신하는
+동안 새 양륜 관측은 여러 번 들어온다. 이전 스캔의 시각을 갱신하거나 다음 바퀴 표본을
+대신 만들지 않는다. 쓰기 중 어느 쪽이든 기한을 넘기면 차단한다. 이전 단일 시각
+통신은 종전대로 100ms 미만이다. [현장 연결 순서](../../classroom_prep/real_field/README.md#direct-f75)
 
 ## 구동부 연결 시험 [초안-팀합의필요]
 

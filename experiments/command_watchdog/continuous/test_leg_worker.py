@@ -61,15 +61,16 @@ def test_virtual_leg(leg, end):
 def worker(tmp_path_factory):
     if os.getenv('MOVEIT_TEST_GUARD_PTY') != '1':
         pytest.skip('opt-in Jazzy PTY timing test')
-    return compile_test(tmp_path_factory.mktemp('worker'), 'leg_worker_test.cpp', *jazzy())
+    return compile_test(tmp_path_factory.mktemp('worker'), 'leg_worker_test.cpp',
+                        '-DMOVEIT_FIELD_INPUT_ACK', *jazzy())
 
 
 @pytest.mark.parametrize('case,last', [
     ('expiry', 28), ('stuck', 105), ('early', 5), ('reconnect', 28),
-    ('premature', 6), ('bench', 6), ('unapproved', 28),
+    ('premature', 6), ('bench', 6), ('unapproved', 28), ('zero', 28),
 ])
 def test_lease_release(worker, case, last):
-    """Exercise the real socket handoff with a memory-only board and zero output."""
+    """Exercise the socket handoff with a memory-only board and no physical output."""
     from experiments.classroom_prep.real_field.budget_bench import estimate
 
     mode = 'BENCH' if case == 'bench' else 'REAL'
@@ -90,26 +91,37 @@ def test_lease_release(worker, case, last):
             assert request('preflight 1') == 'ready'
         # Normally five unapproved zeros, then the grant and a post-grant zero.
         # Cancel before the grant to check that no lease expiry can be inferred.
-        active = 2 if case == 'unapproved' else 7
+        active = 2 if case == 'unapproved' else 10 if case == 'zero' else 7
         last += active - 2
         for seq in range(1, active+1):
             time.sleep(.02)
-            assert request(f'tick {seq} {time.monotonic_ns()} 1.2').startswith(f'pending {seq} ')
+            reply = request(f'tick {seq} {time.monotonic_ns()} 1.2')
+            if case == 'zero' and seq == 10:
+                state, index, zero, read, checked, written, x, w = reply.split()
+                assert (state, index, x, w) == ('stopping', '10', '0', '0')
+                assert int(read) <= int(zero) and zero == checked == written
+                continue
+            assert reply.startswith(f'pending {seq} ')
+            # Baseline plus four still reads. Approval is consumed on tick 6.
+            assert reply.endswith(' armed_input') == (mode == 'REAL' and seq == 5)
         host.sendall(b'revoke')
         # Four fresh wheel samples confirm the stop after revocation. The stuck
         # case keeps delivering valid wheel evidence for over two seconds.
         for seq in range(active+1, last+1):
             time.sleep(.02)
             reply = request(f'stop {seq}')
+            if case == 'zero':
+                assert reply.split()[2] == zero
+            assert 'armed_input' not in reply
             if seq == last and case in ('early', 'reconnect'):
                 assert reply == ''
                 break
             state = 'confirmed' if seq >= active+4 else 'pending'
             assert reply.startswith(f'{state} {seq} ')
         else:
-            expected = 'released' if case in ('expiry', 'bench') else ''
+            expected = 'released' if case in ('expiry', 'bench', 'zero') else ''
             assert request(f'release {last}') == expected
-        assert proc.wait(timeout=2) == (0 if case in ('expiry', 'bench') else 3)
+        assert proc.wait(timeout=2) == (0 if case in ('expiry', 'bench', 'zero') else 3)
 
 
 def jazzy():
