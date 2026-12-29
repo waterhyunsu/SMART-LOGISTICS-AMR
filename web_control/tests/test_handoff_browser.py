@@ -461,3 +461,63 @@ def test_sim_dashboard_does_not_assume_airport(db_path, mock_a, tmp_path):
         pw.expect(page.locator("#wp-count")).to_have_text("3개 지점")
         assert page.locator("#mode-badge").inner_text() == "SIM"
         assert page.locator(".area-map h2").inner_text().startswith("운행 지도")
+
+
+@pytest.mark.parametrize("path,screen", [("/", "S"), ("/handoff", "H")])
+def test_arrival_waits_for_new_sensor_sample(make_client, mock_a, path, screen):
+    mock_a.bag_sensors = True
+    http = make_client(mock_a)
+    waiting_step(http, mock_a)
+    snap = http.get("/api/state").json()
+    slots = snap["a_state"]["bag_slots"]
+    with dashboard(http, path, None) as (page, streams, button):
+        page.wait_for_function(f"{screen}.sock?.readyState === 1")
+
+        def send(**fields):
+            slots.update(fields)
+            snap["read_id"] += 1
+            streams[-1].send(json.dumps(snap))
+            page.wait_for_function(f"{screen}.snap?.read_id === {snap['read_id']}")
+
+        send(observed_after_arrival=False, handoff_ready=False)
+        pw.expect(button).to_be_disabled()
+        hint = page.locator("#now-action" if path == "/" else "#note")
+        pw.expect(hint).to_contain_text("가방은 그대로 두세요")
+        # 이전 칸 정보가 준비 완료로 남아 있어도 도착 후 표본이 우선이다.
+        send(occupied=[True, False], handoff_ready=True)
+        pw.expect(button).to_be_disabled()
+        send(observed_after_arrival=True, occupied=None)
+        pw.expect(button).to_be_disabled()
+        send(occupied=[True, False])
+        pw.expect(button).to_be_enabled()
+
+
+def test_phone_order_survives_lost_response_and_reload_without_starting(make_client, mock_a):
+    mock_a.bag_sensors = True
+    http = make_client(mock_a)
+    sent = []
+    with dashboard(http, "/handoff", http.get("/api/state").json()) as (page, _, _):
+        def register(route):
+            sent.append(route.request.post_data_json)
+            response = http.post("/api/job-requests", json=sent[-1])
+            assert response.json()["status"] == "ACCEPTED"
+            if len(sent) == 1:
+                route.abort()  # A는 이미 접수했지만 휴대폰은 응답을 받지 못했다.
+            else:
+                route.fulfill(status=response.status_code, json=response.json())
+
+        page.route("**/api/job-requests", register)
+        page.locator("#po-open").click(timeout=5000)
+        submit = page.locator("#po-btn")
+        pw.expect(submit).to_be_in_viewport(ratio=1)
+        submit.click(timeout=5000)
+        pw.expect(submit).to_have_text("같은 요청 확인")
+        page.reload()
+        pw.expect(submit).to_have_text("같은 요청 확인")
+        pw.expect(page.locator("#po-pick button").first).to_be_disabled()
+        submit.click(timeout=5000)
+        pw.expect(page.locator("#po-msg")).to_contain_text("등록됨")
+        assert len(sent) == 2 and sent[0] == sent[1] and sent[0]["intent_id"]
+        state = http.get("/api/state").json()["a_state"]
+        assert len({s["job_id"] for s in state["steps"]}) == 1
+        assert not state["run_authorized"] and not state["current_goal"]

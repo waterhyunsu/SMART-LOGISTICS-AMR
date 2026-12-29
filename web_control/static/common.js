@@ -117,11 +117,14 @@ function jobRoute(snap, jobId) {
 // 배열 첫 값이 1번 칸. occupied: true 감지, false 비어 있음, null 미확인. jobs: 인계가 확정된 주문 ID (null 미배정).
 function slotTiles(a) {
   const b = a?.bag_slots;
-  if (!b || !Array.isArray(b.occupied)) return null;
+  if (!b) return null;
+  // 두 칸 모드에서 센서 배열이 누락돼도 수동 인계로 전환하지 않는다.
+  const occupied = Array.isArray(b.occupied) && b.occupied.length === 2 ? b.occupied : [null, null];
   // 표시 전용: 지금 단계가 적재면 대상 칸에 넣을 주문 (A 배정은 인계 확정 뒤에 생김 — 판단에는 쓰지 않음)
   const cur = (a.steps || []).find((s) => s.step_id === a.current_goal?.step_id);
   const pendingJob = cur?.kind === 'PICKUP' ? cur.job_id : null;
-  return b.occupied.map((occ, i) => {
+  return occupied.map((value, i) => {
+    const occ = typeof value === 'boolean' ? value : null;
     const job = (b.jobs || [])[i] ?? null;
     return {
       n: i + 1, job, occ: occ ?? null, target: b.target_slot === i + 1,
@@ -241,11 +244,11 @@ function judgeHandoff(snap, { wsConnected, submitting = false, requireSensors = 
   const unknown = tiles.find((t) => t.occ === null);
   if (unknown) return { ...v, block: `${unknown.n}번 칸 센서 신호가 없습니다. 관제 담당자에게 알려 주세요.` };
   if (reapproval) return reapproval;
-  if (b.handoff_ready !== true) return { ...v, block: null, waitSensor: true };
+  if (notObserved(v, a) || b.handoff_ready !== true) return { ...v, waitSensor: true };
   return { ...v, canConfirm: !submitting };
 }
 
-// 하역 대기인데 도착 뒤 센서 표본을 아직 못 받음 (A bag_slots.observed_after_arrival === false) — 필드가 없으면 판단하지 않음
+// 적재·하역 대기인데 도착 뒤 센서 표본을 아직 못 받음 (A bag_slots.observed_after_arrival === false) — 필드가 없으면 판단하지 않음
 const notObserved = (j, a) => j?.phase === 'arrived' && a?.bag_slots?.observed_after_arrival === false;
 
 // 경과 시간과 단계는 A가 결정한다. 이전 목표나 복구 중인 화면에는 안내를 남기지 않는다.
