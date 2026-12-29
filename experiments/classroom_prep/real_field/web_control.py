@@ -1,7 +1,7 @@
 """Private operator session. Only a local, explicit A call can grant a prepared request."""
 import asyncio
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 import fcntl
 from importlib import import_module
 import json
@@ -22,19 +22,13 @@ import uvicorn
 
 from .control_transport import FieldTransport
 from .server import _unique
+from .destinations import Proposal
 
 
 _STATES = {'ACCEPTED', 'NAVIGATING', 'WAITING_OBSTACLE', 'CANCELING', 'ARRIVED',
            'FAILED', 'CANCELED', 'REVIEW', 'CLOSED_UNCONFIRMED'}
 _STOPS = {'S1', 'S2', 'G1', 'G2', 'HOME'}
 _ID = r'[A-Za-z0-9_-]{1,64}'
-
-
-@dataclass(frozen=True)
-class Proposal:
-    command_id: str
-    waypoint_id: str
-    map_revision: str
 
 
 @asynccontextmanager

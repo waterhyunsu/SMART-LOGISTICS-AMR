@@ -20,6 +20,7 @@ class LocalWatchdog:
         self._binding = None
         self._revoked = self._confirmed = False
         self._seq = self._last_read = self._last_checked = 0
+        self._early_zero_ns = 0  # Set only by the verified extended REAL receipt.
 
     @property
     def mode(self):
@@ -67,10 +68,13 @@ class LocalWatchdog:
             state, number, zero, read, checked = self._request(msg).split()
             number, zero, read, checked = map(int, (number, zero, read, checked))
             now = time.monotonic_ns()
-            if (number != seq or state not in ('pending', 'confirmed')
+            early = (state == 'stopping' and self.mode == 'REAL' and not self._revoked
+                     and msg.startswith('tick ') and 0 < zero == checked == self._early_zero_ns)
+            if (number != seq or (not early and state not in ('pending', 'confirmed'))
                     or not self._last_read < read <= checked <= now < read + 180_000_000
                     or checked <= self._last_checked or not 0 <= zero <= checked
-                    or (not self._revoked and zero)
+                    or (not self._revoked and zero and not early)
+                    or (self._early_zero_ns and zero != self._early_zero_ns)
                     or (state == 'confirmed' and not 0 < zero < read)
                     or (self._confirmed and state != 'confirmed')):
                 raise ValueError

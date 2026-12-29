@@ -171,6 +171,16 @@ public:
   }
 
 #ifdef MOVEIT_MOTOR_TIMER
+  // The controller can compute while the board confirms the post-approval
+  // zero. check() still rejects any movement without that next ready sample.
+  bool controller_startable() const {
+    return echo_==Echo::approved && request_ && request_==event_ &&
+           !commanded_ && zero_ack_wall_>0;
+  }
+  bool motion_ready() const {
+    return controller_startable() && ready_;
+  }
+
   template<class SDK, class Healthy>
   bool echo_if(SDK & sdk, Healthy healthy) {
     if (echo_!=Echo::acknowledged)

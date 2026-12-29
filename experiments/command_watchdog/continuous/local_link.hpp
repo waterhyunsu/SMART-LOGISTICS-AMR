@@ -38,6 +38,24 @@ std::optional<Receipt> release_snapshot(Worker & worker, int64_t last_read,
   }
 }
 
+// The installed OpenCR updates its time register every 20 ms. Wait before
+// reading, outside the SDK lock, without retrying or re-dating a stale read.
+// Charge the wait to the current request and keep servicing ROS and cancel.
+inline constexpr int64_t board_update_ns=20000000;
+
+template<class Now, class Pump>
+bool board_interval(int64_t completed, int64_t entered, Now now, Pump pump) {
+  if (completed<=0 || completed>entered) return false;
+  auto previous=entered;
+  for (;;) {
+    const auto t=now();
+    if (t<previous || t-entered>=50000000) return false;
+    if (t-completed>=board_update_ns) return true;
+    previous=t;
+    if (!pump()) return false;
+  }
+}
+
 // A separate local supervisor verifies each REAL transaction. A preflight
 // is a fresh stationary board read, never a worker poll or a motion sample.
 using FieldCheck = std::function<std::string(const std::string &,uint64_t)>;
@@ -66,6 +84,7 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
       !limit || sources.goal != leg.goal_id)
     return fail();
   bool bound = false, revoked = false, confirmed = false, wheels_still = false;
+  bool moving = false, awaiting_revoke = false;
   uint64_t sequence = 0, parked = 0;
   int64_t last_read = 0;
   try {
@@ -94,8 +113,10 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
       if (op == "revoke" && in.eof() && worker && !revoked) {
         worker->revoke();
         revoked = true;
+        awaiting_revoke = false;
         continue;
       }
+      if (awaiting_revoke) return fail();
       uint64_t seq;
       if (!(in >> seq)) return fail();
       if (verify && op == "preflight") {
@@ -127,6 +148,7 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
       const auto started = local_time().mono;
       if (verify && (!parked || !verify(op,seq).empty())) return fail();
       auto frame = observe(seq, revoked, wheels_still);
+      const auto field=frame.field;
       const auto now = local_time().mono;
       pollfd pending{fd, POLLIN, 0};
       if (poll(&pending, 1, 0) != 0 || now-started >= 65000000 ||
@@ -146,22 +168,38 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
       if (receipt->sequence != seq || stop.goal != leg.goal_id ||
           stop.navigator != sources.navigator || stop.state == StopState::fault ||
           stop.last_read_at <= last_read || local_time().mono-started >= 65000000) return fail();
-      // Never extend a board lease after revocation or an unacknowledged write.
-      if (!revoked && (!refresh(*worker, started) || local_time().mono-started >= 65000000))
+      // A Nav2 zero can end the writer before the supervisor sees the result.
+      // Preserve its actual ACK, stop refreshing immediately and accept only
+      // revoke next. Neither this receipt nor a later zero proves wheel rest.
+      const bool motion = receipt->written.linear || receipt->written.angular;
+      if (mode == "REAL" && !revoked && (stop.zero_ack_at || (moving && !motion))) {
+        if (!moving || motion || receipt->reason != Reason::stop ||
+            stop.state != StopState::pending || stop.zero_ack_at != receipt->written_at ||
+            stop.zero_ack_at != stop.checked_at || receipt->armed_input) return fail();
+        awaiting_revoke = true;
+      }
+      moving = motion;
+      if (!revoked && !awaiting_revoke &&
+          (!refresh(*worker, started) || local_time().mono-started >= 65000000))
         return fail();
       wheels_still = stop.state == StopState::confirmed;
       confirmed = wheels_still && (mode != "REAL" || board_locked());
       last_read = stop.last_read_at;
       std::ostringstream out;
-      out << (confirmed ? "confirmed " : "pending ") << seq << ' ' << stop.zero_ack_at
+      out << (awaiting_revoke ? "stopping " : confirmed ? "confirmed " : "pending ")
+          << seq << ' ' << stop.zero_ack_at
           << ' ' << last_read << ' ' << stop.checked_at;
       if (verify) {
         if (receipt->written_at < last_read || receipt->written_at > stop.checked_at)
           return fail();
         out << ' ' << receipt->written_at << ' ' << receipt->written.linear
             << ' ' << receipt->written.angular;
+#ifdef MOVEIT_FIELD_INPUT_ACK
+        if (mode == "REAL" && op == "tick" && receipt->armed_input && board_locked())
+          out << " armed_input";
+#endif
       }
-      if (!reply(out.str())) return fail();
+      if ((field && !field->current(local_time().mono)) || !reply(out.str())) return fail();
     }
   } catch (...) { return fail(); }
 }

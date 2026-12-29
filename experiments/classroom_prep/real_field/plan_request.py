@@ -7,11 +7,10 @@ from uuid import uuid4
 from mission_manager.navigation_commands import validate_command
 
 from .budget_bench import _ns
-from .destinations import FIELD_IDS
+from .destinations import FIELD_IDS, Proposal
 from .field_inputs import read_action_path
 from .nav2_transport import _done
 from .navigation import _valid_gid, _valid_pose
-from .web_control import Proposal
 
 
 ACTION = '/compute_path_to_pose'
@@ -71,7 +70,7 @@ class PlanRequest:
 
         if self._proposal is not None or self._aborted:
             raise RuntimeError('planning session busy or retired')
-        if (type(proposal) is not Proposal or proposal.waypoint_id not in FIELD_IDS
+        if (type(proposal) is not Proposal or proposal.waypoint_id not in (*FIELD_IDS, 'F75')
                 or not _valid_pose(target)):
             raise ValueError('invalid planning inputs')
         validate_command(proposal.command_id, proposal.waypoint_id, proposal.map_revision)

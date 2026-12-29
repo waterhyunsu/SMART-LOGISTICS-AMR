@@ -51,6 +51,7 @@ struct Trial {
   const std::optional<LegPlan> leg;
   TestPort port;
   DriverCycle driver;
+  bool f75=false;
   Input input(double v = 0) {
     Input in;
     in.sources = bound;
@@ -60,6 +61,7 @@ struct Trial {
     in.telemetry_ok = in.torque_on = in.buttons_clear = in.board_ok = true;
     in.voltage_cv = 1200;
     auto now = port.now;
+    if (f75) in.field=FieldTimes{now.mono-110*ms,now.mono-2*ms};
     const auto stamp = now.wall-ms;
     if (leg) in.plan=PlanSample{bound.goal,leg->plan_id,leg->revision,now.mono-ms,
                                leg->planned_m};
@@ -126,6 +128,50 @@ StopReport clean_stop(Trial & t) {
   CHECK(report.zero_ack_at == 5401*ms && report.last_read_at == 5599*ms);
   CHECK(report.checked_at == 5601*ms);
   return report;
+}
+
+void field_lifetimes() {
+  // No fresh group can replace an expired one, including during an ACK.
+  for (bool before_selection : {false,true}) {
+    Trial t(planned); t.f75=true; t.start();
+    CHECK(t.driver.can_heartbeat(t.port.now));
+    if (before_selection) {
+      t.port.advance(20*ms);
+      CHECK(!t.driver.can_heartbeat(t.port.now));
+    } else t.port.send_time=20*ms;
+    CHECK(!t.step(t.input(.02)));
+    CHECK(t.driver.reason()==Reason::timeout);
+    CHECK(!t.port.sent.back().linear);
+  }
+  for (bool source : {false,true}) {
+    Trial t; t.f75=true;
+    auto in=t.input();
+    if (source) in.field->source_ns=t.port.now.mono-179*ms;
+    else in.field->decision_ns=t.port.now.mono-99*ms;
+    CHECK(!t.step(in)); // valid at selection, expired at the 1 ms ACK
+    CHECK(t.port.guard_fault && !t.driver.can_heartbeat(t.port.now));
+  }
+  for (int bad=0;bad<4;++bad) {
+    Trial t; t.f75=true;
+    auto previous=t.input();
+    CHECK(t.step(previous));
+    auto next=t.input();
+    if (bad==0) next.field.reset();
+    if (bad==1) next.field=previous.field;
+    if (bad==2) next.field->source_ns=previous.field->source_ns-1;
+    if (bad==3) next.field->decision_ns=next.sample->read_at+1;
+    CHECK(!t.step(next));
+    CHECK(t.driver.reason()==Reason::timeout);
+  }
+  Trial t; t.f75=true;
+  auto frame=t.input();
+  CHECK(t.step(frame));
+  t.driver.revoke();
+  frame.sample.reset(); frame.scan.reset(); frame.command.reset(); frame.active=false;
+  CHECK(!t.driver.poll(t.port,[&]{return frame;},[&]{return t.port.now;}));
+  CHECK(t.driver.reason()==Reason::stop && t.report().zero_ack_at>0);
+  t.port.advance(19*ms);
+  CHECK(t.report().state==StopState::fault); // revoke never renewed the proof
 }
 
 void expired_before_next_poll() {
@@ -375,6 +421,32 @@ int main(int argc, char **argv) {
     return 0;
   }
   stop_tests();
+  field_lifetimes();
+  for (bool sparse : {false, true}) {
+    Trial t(planned);
+    for (int i=1; i<=6; ++i) {
+      auto in=t.input();
+      if (sparse && i<4) in.command.reset();
+      CHECK(t.step(in));
+      // Five writes suffice only if three actual commands arrived.
+      CHECK(t.driver.armed_input(t.port.now)==(i>=(sparse ? 6 : 5)));
+      CHECK(!t.driver.motion_ready(t.port.now));
+    }
+    if (sparse) t.driver.revoke();
+    else {
+      auto in=t.input();
+      in.manual=Approval{binding.goal,t.port.now.mono-ms,planned.plan_id};
+      CHECK(t.step(in));
+    }
+    CHECK(!t.driver.armed_input(t.port.now));
+    CHECK(!t.driver.motion_ready(t.port.now));
+    if (!sparse) {
+      CHECK(t.step(t.input()));
+      CHECK(t.driver.motion_ready(t.port.now));
+      t.driver.revoke();
+      CHECK(!t.driver.motion_ready(t.port.now));
+    }
+  }
   expired_before_next_poll();
   planned_leg_writes();
   { Trial t; t.start(); t.port.send_time=50*ms;

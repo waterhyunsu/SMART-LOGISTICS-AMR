@@ -1,6 +1,7 @@
 // One Linux process owns board reads, the staged SDK writer and odometry.
 // With no inherited supervisor channels the only permitted path is inspection.
 #include "peer_route.hpp"
+#include <unique_identifier_msgs/msg/uuid.hpp>
 #include "board_pump.hpp"
 #include "turtlebot3_node/dynamixel_sdk_wrapper.hpp"
 #include "turtlebot3_node/odometry.hpp"
@@ -46,13 +47,19 @@ struct Parked {
   BoardPublishers &pubs;
   Intake &intake;
   PeerRoute *peer;
-  int64_t stamp=0,start=0;
+  bool f75;
+  int64_t stamp=0,start=0,read_completed=0;
   uint32_t last=0,peak=0;
   std::array<int32_t,2> lo{},hi{};
   int min_cv=1300;
+  void check_interval(const ros_input::BoardRead &b) const {
+    check(b.board_ms>last && b.board_ms-last<100 && b.read_at>start &&
+          b.read_at-start<100000000 && b.stamp>stamp,"board interval");
+  }
   void sample() {
     const auto t=local_time();
     sdk.read_data_set();
+    read_completed=local_time().mono;
     if (!sdk.guard_fault.load() && !sdk.get_data_from_device<uint8_t>(149,1)) {
       const auto status=BoardGrant::read(sdk);
       check(status.phase!=WheelStatus::inhibited || status.event,
@@ -72,8 +79,7 @@ struct Parked {
     for (int a=150;a<174;++a) check(!byte(a),"residual command");
     if (!stamp) lo=hi=b.ticks;
     else {
-      check(b.board_ms>last && b.board_ms-last<100 && t.mono>start &&
-            t.mono-start<100000000 && t.wall>stamp,"board interval");
+      check_interval(b);
       peak=std::max(peak,b.board_ms-last);
     }
     last=b.board_ms;
@@ -115,7 +121,7 @@ struct Parked {
             check(req.revents==POLLIN && !intake.blocked(),"lost supervisor or obstructed");
             if (!intake.feed.attached()) {
               check(packet(0)=="sensors","expected sensor receiver");
-              intake.feed.attach(proof_fd);
+              intake.feed.attach(proof_fd,f75 ? &node : nullptr);
             } else if (intake.parked(stamp)) {
               if (initial_report) return;
               check(packet(0)=="idle","expected stationary output request");
@@ -127,7 +133,8 @@ struct Parked {
             }
           }
         } else if (!peer) check(!node.count_publishers("/cmd_vel"),"unexpected command publisher");
-      } while (local_time().mono-start<33000000);
+      } while (local_time().mono-start<33000000 ||
+               local_time().mono-read_completed<board_update_ns);
     }
     check(inspect,"no reservation");
     if (peer) {
@@ -152,21 +159,37 @@ struct Supervisor {
   FieldProof &proof;
   FieldEvidence current{};
   void prepare(Executor &) {}
-  void observe(const ros_input::BoardRead &,uint64_t,bool) {}
+  void observe(const ros_input::BoardRead &read,uint64_t seq,bool) {
+    // Called immediately after publishing this read, before joining callbacks.
+    p.read_completed=local_time().mono;
+    // FeedbackJoin's initial read has no baseline. Preserve the preflight one.
+    if (seq==1) p.check_interval(read);
+  }
   FieldEvidence evidence(const ros_input::BoardRead &,uint64_t,bool) {
     return std::exchange(current,FieldEvidence{});
   }
   std::string verify(const std::string &op,uint64_t seq) {
+    const auto entered=local_time().mono;
     auto value=proof.take(op,seq);
+    if (op=="preflight" || op=="tick" || op=="stop") {
+      pollfd pending{0,POLLIN,0};
+      check(board_interval(p.read_completed,entered,[]{return local_time().mono;},[&] {
+        if (poll(&pending,1,0)!=0) return false;
+        p.exec.spin_once(std::chrono::milliseconds(1));
+        return rclcpp::ok() && !p.intake.failed() && !p.intake.blocked() &&
+               !p.sdk.guard_fault.load() && !p.node.count_publishers("/clock");
+      }) && poll(&pending,1,0)==0,"interrupted board interval");
+      check(value.view.current(local_time().mono),"expired field evidence");
+    }
     if (op=="preflight") {
       p.sample();
       check(BoardGrant::locked(BoardGrant::read(p.sdk)),"board not locked in preflight");
       do {
         p.spin();
-        check(!p.intake.blocked() && local_time().mono-p.start<50000000,"preflight timeout");
+        check(!p.intake.blocked() && local_time().mono-entered<50000000,"preflight timeout");
       } while (!p.intake.parked(p.stamp));
       const auto now=local_time().mono;
-      check(now-value.view.observed_ns<100000000,"expired preflight");
+      check(value.view.current(now),"expired preflight");
       return "pending "+std::to_string(seq)+" 0 "+std::to_string(p.start)+" "+std::to_string(now);
     }
     if (op=="tick" || op=="stop") {
@@ -182,8 +205,19 @@ struct Supervisor {
 }
 
 int main(int argc,char **argv) try {
+#if defined(MOVEIT_MOTOR_TIMER) && defined(MOVEIT_FIELD_INPUT_ACK) && !defined(MOVEIT_FIELD_TEST_PTY)
+  if (argc==2 && std::string(argv[1])=="--build-info") {
+    std::cout<<"field_owner MOVEIT_MOTOR_TIMER\n";
+    return 0;
+  }
+#endif
   const bool peer_inspect=argc==4 && std::string(argv[1])=="--inspect-peer";
-  const bool peer_live=argc==4 && std::string(argv[1])=="--supervised-peer";
+#if defined(MOVEIT_MOTOR_TIMER) && defined(MOVEIT_FIELD_INPUT_ACK) && !defined(MOVEIT_FIELD_TEST_PTY)
+  const bool f75=(argc==4 || argc==5) && std::string(argv[1])=="--supervised-f75";
+#else
+  constexpr bool f75=false;
+#endif
+  const bool peer_live=f75 || ((argc==4 || argc==5) && std::string(argv[1])=="--supervised-peer");
   const bool stream=peer_inspect || (argc==2 && std::string(argv[1])=="--inspect-feed");
   const bool inspect=stream || (argc==2 && std::string(argv[1])=="--inspect");
 #ifdef MOVEIT_FIELD_TEST_PTY
@@ -192,7 +226,7 @@ int main(int argc,char **argv) try {
   check(inspect || peer_live || (argc==2 && std::string(argv[1])=="--supervised"),"expected one mode");
 #endif
   std::optional<PeerRoute> peer;
-  if (peer_inspect || peer_live) peer.emplace(argv[2],argv[3]);
+  if (peer_inspect || peer_live) peer.emplace(argv[2],argv[3],argc==5 ? field_uuid(argv[4]) : Goal{});
   int proof_fd=-1;
   if (!inspect) {
     require_parent(0);
@@ -215,6 +249,18 @@ int main(int argc,char **argv) try {
                      "-r","/navigate_to_pose/_action/status:=/mock_owner_status"});
 #endif
   auto node=std::make_shared<rclcpp::Node>("moveit_field_owner",topics);
+  std::function<void(const Goal &)> on_ready;
+#ifdef MOVEIT_FIELD_INPUT_ACK
+  if (f75) {
+    using UUID=unique_identifier_msgs::msg::UUID;
+    auto ready=node->create_publisher<UUID>("/moveit/zero_ack_goal",rclcpp::QoS(1).reliable());
+    on_ready=[ready](const Goal &goal) {
+      UUID msg;
+      msg.uuid=goal;
+      ready->publish(msg);
+    };
+  }
+#endif
   auto odom_node=std::make_shared<rclcpp::Node>("moveit_field_odom",rclcpp::NodeOptions()
     .arguments({"--ros-args","-r","imu:=moveit/imu_corrected"})
     .parameter_overrides({rclcpp::Parameter("odometry.use_imu",true),
@@ -248,7 +294,7 @@ int main(int argc,char **argv) try {
   Driver sdk({port,200,1000000,2.f});
   exclusive(port);
   sdk.init_read_memory(0,174);
-  Parked parked{sdk,*node,exec,pubs,intake,peer ? &*peer : nullptr};
+  Parked parked{sdk,*node,exec,pubs,intake,peer ? &*peer : nullptr,f75};
   parked.await_reservation(inspect,proof_fd);
   if (inspect) {rclcpp::shutdown();return 0;}
   const auto plan=reservation(0);
@@ -257,10 +303,10 @@ int main(int argc,char **argv) try {
        endpoint(*node,"/odom")},endpoint(*node,"/scan"),
        endpoint(*node,"/navigate_to_pose/_action/status","bt_navigator")};
   if (peer) peer->handoff(binding);
-  FieldProof proof(proof_fd,plan);
+  FieldProof proof(proof_fd,plan,f75);
   Supervisor local{parked,proof};
   const bool ok=run_with_intake(0,sdk,*node,exec,pubs,binding,plan,local,"REAL",intake,
-    [&](const std::string &op,uint64_t seq){return local.verify(op,seq);});
+    [&](const std::string &op,uint64_t seq){return local.verify(op,seq);},std::move(on_ready));
   rclcpp::shutdown();
   return ok?0:3;
 } catch (const std::exception &e) {

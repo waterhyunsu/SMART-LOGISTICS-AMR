@@ -7,6 +7,11 @@ struct Visibility {
   Goal goal{}, plan_id{};
   int64_t observed_ns{};
   bool covered{};
+  std::optional<int64_t> decision_ns{};
+  bool current(int64_t now) const {
+    if (decision_ns) return FieldTimes{observed_ns,*decision_ns}.current(now);
+    return observed_ns>0 && observed_ns<=now && now-observed_ns<100000000;
+  }
 };
 
 // Evidence must come from the local supervisor, never from command messages.
@@ -28,6 +33,7 @@ private:
   Pump pump_;
   FieldEvidence evidence_;
   bool failed_=false;
+  int64_t last_velocity_=0;
   Status::ConstSharedPtr status_;
   Velocity::ConstSharedPtr velocity_;
   rmw_gid_t nav_{}, sender_{};
@@ -67,17 +73,22 @@ public:
                 ros_input::NavFrame & receiver) {
     evidence_=pump_(read,seq,stopping);
     if (failed_ || !status_ || evidence_.active==stopping ||
-        (stopping && (evidence_.grant || velocity_)) || node_.count_publishers("/clock"))
+        (stopping && evidence_.grant) || node_.count_publishers("/clock"))
       throw std::invalid_argument("navigation stream conflict");
     require_publisher(action,expected_.navigator);
     require_publisher(cmd,expected_.sender);
+    const ros_input::GoalEvidence proof{expected_.goal,expected_.navigator,nav_,*status_};
     if (!stopping) {
-      const ros_input::GoalEvidence proof{expected_.goal,expected_.navigator,nav_,*status_};
       ros_input::require_executing(proof,local_time().wall);
       if (velocity_) {
         receiver.velocity(*velocity_,proof,sender_);
+        last_velocity_=ros_input::detail::stamp(velocity_->header);
         velocity_.reset();
       }
+    } else if (velocity_) {
+      last_velocity_=ros_input::trailing_zero(*velocity_,proof,sender_,expected_.sender,
+                                              last_velocity_,local_time().wall);
+      velocity_.reset();
     }
     Input meta;
     meta.sources=expected_; // Intake.join and FeedbackJoin check each GID against this binding.

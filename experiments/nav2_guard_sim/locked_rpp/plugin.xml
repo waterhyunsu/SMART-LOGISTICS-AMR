@@ -1,0 +1,5 @@
+<library path="locked_rpp">
+  <class type="moveit_field::LockedRPP" base_class_type="nav2_core::Controller">
+    <description>Single-goal, initially stopped Regulated Pure Pursuit.</description>
+  </class>
+</library>

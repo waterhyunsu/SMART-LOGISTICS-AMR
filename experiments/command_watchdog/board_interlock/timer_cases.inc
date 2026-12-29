@@ -9,6 +9,7 @@ static void submit_echo() {
 }
 static void timer_run(const std::string &test) {
   if (test == "wrap") now = UINT32_MAX - 164;
+  if (test=="settle_wrap") now = UINT32_MAX - 250;
   motor_driver.torque = false;
   motor_driver.ticks[0] = motor_driver.ticks[1] = 0;
   if (test == "existing") motor_driver.ticks[0] = motor_driver.ticks[1] = 5;
@@ -87,6 +88,88 @@ static void timer_run(const std::string &test) {
   assert(motor_driver.moving && wheels_armed);
   step(now, heartbeat);  // Align both last valid times for the boundary case.
   const uint32_t last=now;
+  if (test.find("settle_")==0) {
+    // Simulate residual speed with both motor goals at zero on readback.
+    const unsigned attempts=motor_driver.attempts;
+    if (test=="settle_wrap") assert(last > UINT32_MAX - 20);
+    step(last+1, zero);
+    assert_locked();
+    assert(!motor_driver.moving && unconfirmed_stop && zero_transmitted);
+    const auto reads=motor_driver.reads;
+    if (test!="settle_right") motor_driver.speed[0]=1;
+    if (test=="settle_right" || test=="settle_both") motor_driver.speed[1]=-1;
+    if (test=="settle_bad_goal") motor_driver.goal[1]=4;
+    if (test=="settle_bad_read") motor_driver.fault="loop_one_reply";
+    step(last+20);
+    publish_wheel_status();
+    const auto fault = [&](unsigned allowed_reads) {
+      assert(bus_fault.latched() && !motor_driver.port_open && unconfirmed_stop);
+      assert(!wheel_torque_authorized && !motors_connected);
+      assert_locked();
+      for (int i=1; i<=4; ++i) {
+        step(now+20, heartbeat);
+        step(now+1, zero);
+        step(now+1, read_status);
+      }
+      assert(motor_driver.reads==reads+allowed_reads);
+      assert(motor_driver.attempts==attempts+1 && !wheels_armed);
+    };
+    if (test=="settle_installed" || test=="settle_bad_goal" || test=="settle_bad_read") {
+      assert(wheel_status.phase==WheelStatus::inhibited);
+      return fault(1);
+    }
+    assert(wheel_status.phase==WheelStatus::stopping && !wheel_status.event);
+    assert(!bus_fault.latched() && unconfirmed_stop && !request_wheel_review());
+    assert(motor_driver.attempts==attempts+1 && motor_driver.reads==reads+1);
+    if (test=="settle_early_motion") {
+      step(last+21, reject_motion);
+      return fault(1);
+    }
+    if (test=="settle_silence") {
+      step(last+40);
+      step(last+99);
+      assert(unconfirmed_stop && !bus_fault.latched());
+      step(last+100);
+      return fault(1);
+    }
+    if (test=="settle_no_host") {
+      step(last+21, read_status);  // Too early. Cannot be reused later.
+      step(last+40, []{ read_item(112); });
+      step(last+60, []{ read_item(116); });
+      step(last+80, zero);
+      assert(unconfirmed_stop && !bus_fault.latched());
+      step(last+100, read_status);
+      return fault(1);
+    }
+    if (test=="settle_tx_loss") port_dxl_slave.tx_ok=false;
+    if (test=="settle_malformed") dxl_slave.deliver=false;
+    if (test=="settle_button") buttons=1;
+    if (test=="settle_repeat_beat") {
+      step(last+30, heartbeat);
+      return fault(1);
+    }
+    if (test=="settle_late") motor_driver.read_delay=60;
+    if (test=="settle_timer_lost") motor_driver.ticks[0]=0;
+    if (test=="settle_second_bad") motor_driver.fault="loop_one_reply";
+    if (test=="settle_second_goal") motor_driver.goal[0]=1;
+    if (test!="settle_persistent") motor_driver.speed[0]=motor_driver.speed[1]=0;
+    step(last+40, read_status);
+    if (test=="settle_tx_loss" || test=="settle_malformed" || test=="settle_button")
+      return fault(1);
+    if (test=="settle_timer_lost") {
+      assert(bus_fault.latched() && !motor_driver.port_open && !wheel_torque_authorized);
+      assert_locked();
+      return;
+    }
+    if (test=="settle_late" || test=="settle_second_bad" || test=="settle_second_goal" ||
+        test=="settle_persistent") return fault(2);
+    publish_wheel_status();
+    assert(wheel_status.phase==WheelStatus::locked && !wheel_status.event && !unconfirmed_stop);
+    assert(!request_wheel_review() && motor_driver.port_open && !bus_fault.latched());
+    step(last+61, reject_motion);
+    assert_locked();
+    return;
+  }
   if (test=="timer_lost") motor_driver.ticks[1]=0;
   if (test=="pending_write" || test=="bad_reply_level") motor_driver.fault=test;
   if (test=="ignored_stop") motor_driver.ignore_zero=true;

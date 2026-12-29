@@ -51,6 +51,10 @@ def test_stock_or_wrong_deps_cannot_pass(tmp_path):
             verify_dependencies(dest, core, dxl, timer=True)
     dest.write_text('test.o: ' + ' '.join(map(str, timer_deps)))
     verify_dependencies(dest, core, dxl, timer=True)
+    with pytest.raises(ValueError):
+        verify_dependencies(dest, core, dxl, timer=True, settling=True)
+    dest.write_text('test.o: ' + ' '.join(map(str, timer_deps + [core / 'settling.hpp'])))
+    verify_dependencies(dest, core, dxl, timer=True, settling=True)
     other.write_text(f'motor.o: /wrong/turtlebot3_motor_driver.cpp {header} {deps[-2]}')
     with pytest.raises(ValueError):
         verify_dependencies(dest, core, dxl)
@@ -62,3 +66,12 @@ def test_missing_sources_cannot_create_build(tmp_path):
                          capture_output=True, text=True)
     assert run.returncode and not out.exists()
     assert 'source' in run.stderr
+
+
+@pytest.mark.parametrize('extra', [[], ['--button-trial'], ['--exercise-input']])
+def test_settling_requires_timer(tmp_path, extra):
+    out = tmp_path / 'out'
+    result = subprocess.run([sys.executable, HERE / 'firmware_build.py', tmp_path, tmp_path,
+                             out, '--settling-trial', *extra], capture_output=True, text=True)
+    assert result.returncode and not out.exists()
+    assert 'requires --motor-timer' in result.stderr

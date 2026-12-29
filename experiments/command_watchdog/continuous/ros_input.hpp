@@ -71,7 +71,8 @@ struct GoalEvidence {
   action_msgs::msg::GoalStatusArray status;
 };
 
-inline void require_executing(const GoalEvidence & proof, int64_t stamp) {
+namespace detail {
+inline void require_goal(const GoalEvidence & proof, int64_t stamp, bool stopping) {
   using Status = action_msgs::msg::GoalStatus;
   if (proof.reserved == Goal{} || gid(proof.status_sender) != proof.expected_navigator)
     throw std::invalid_argument("unbound navigator");
@@ -82,13 +83,37 @@ inline void require_executing(const GoalEvidence & proof, int64_t stamp) {
     if (!same && (entry.status == Status::STATUS_SUCCEEDED ||
                   entry.status == Status::STATUS_CANCELED ||
                   entry.status == Status::STATUS_ABORTED)) continue;
-    if (!same || found || entry.status != Status::STATUS_EXECUTING ||
+    const bool ending = stopping && (entry.status == Status::STATUS_CANCELING ||
+        entry.status == Status::STATUS_SUCCEEDED || entry.status == Status::STATUS_CANCELED ||
+        entry.status == Status::STATUS_ABORTED);
+    if (!same || found || (entry.status != Status::STATUS_EXECUTING && !ending) ||
         info.stamp.sec <= 0 || info.stamp.nanosec >= 1000000000u ||
         stamp <= int64_t{info.stamp.sec} * 1000000000LL + info.stamp.nanosec)
       throw std::invalid_argument("conflicting or inactive navigator goal");
     found = true;
   }
   if (!found) throw std::invalid_argument("no executing navigator goal");
+}
+}  // namespace detail
+
+inline void require_executing(const GoalEvidence & proof, int64_t stamp) {
+  detail::require_goal(proof, stamp, false);
+}
+
+// After explicit revocation only. Validate a trailing Nav2 zero without
+// forwarding it to the writer or using it as a board stop observation.
+inline int64_t trailing_zero(const geometry_msgs::msg::TwistStamped & msg,
+                             const GoalEvidence & proof, const rmw_gid_t & sender,
+                             const Gid & expected, int64_t previous, int64_t now) {
+  const auto stamp = detail::stamp(msg.header);
+  detail::require_goal(proof, stamp, true);
+  const auto & v = msg.twist.linear;
+  const auto & w = msg.twist.angular;
+  if (gid(sender) != expected || stamp <= previous || stamp > now || now-stamp >= 150000000 ||
+      (msg.header.frame_id != "base_link" && msg.header.frame_id != "base_footprint") ||
+      v.x != 0 || v.y != 0 || v.z != 0 || w.x != 0 || w.y != 0 || w.z != 0)
+    throw std::invalid_argument("invalid post-revoke velocity");
+  return stamp;
 }
 
 inline Twist command(const geometry_msgs::msg::TwistStamped & msg, const GoalEvidence & proof,

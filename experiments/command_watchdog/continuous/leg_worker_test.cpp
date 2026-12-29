@@ -117,6 +117,15 @@ struct LeaseSDK : TestSDK {
   void read_data_set() {
     const uint32_t stamp=20*++reads;
     std::memcpy(image.data()+10,&stamp,sizeof(stamp));
+    if (scenario=="zero") {
+      const uint32_t phase=reads==8 ? WheelStatus::approved : reads==9 ? WheelStatus::ready :
+                           reads==10 ? WheelStatus::commanded : WheelStatus::locked;
+      const uint32_t event=phase==WheelStatus::locked ? 0 : 42;
+      std::memcpy(image.data()+WheelStatus::phase_addr,&phase,sizeof(phase));
+      std::memcpy(image.data()+WheelStatus::event_addr,&event,sizeof(event));
+      if (reads==34) image[15]=0;
+      return;
+    }
     // The last heartbeat follows read 7. Drop the link at 500 ms,
     // unless we are testing premature loss or a permanently high bit.
     if (reads==10 && scenario=="early") image[15]=0;
@@ -134,6 +143,10 @@ struct LeaseSDK : TestSDK {
   template<class Select> bool write_guarded(Select select) {
     std::array<uint8_t,24> data{};
     select(data.data());
+    if (scenario=="zero" && reads==9) {
+      CHECK(data[0]==3 && data[20]==4);
+      return true;  // Memory image only, no transport or physical device.
+    }
     CHECK(std::all_of(data.begin(),data.end(),[](uint8_t byte){return !byte;}));
     if (guard_fault) ++fault_zeros;
     return true;
@@ -477,10 +490,11 @@ int main(int argc, char **argv) {
       FieldCheck verify;
       if (!bench) verify=[](const std::string & op,uint64_t) {return op=="preflight" ? "ready" : "";};
       const bool ok=serve_sdk_leg(0,bench ? "BENCH" : "REAL",board,sources,leg,
-        [](auto & receiver, const auto & frame, uint64_t seq, bool stopping) {
-          return synthetic(receiver,frame,seq,!stopping);
+        [&](auto & receiver, const auto & frame, uint64_t seq, bool stopping) {
+          const int motion=board.scenario=="zero" ? (seq==9 ? 9 : 11) : 8;
+          return synthetic(receiver,frame,seq,!stopping,"",motion);
         },std::move(verify));
-      CHECK(board.beats==(board.scenario=="unapproved" ? 0 : 2));
+      CHECK(board.beats==(board.scenario=="unapproved" ? 0 : board.scenario=="zero" ? 4 : 2));
       CHECK(board.guard_fault.load()==!ok);
       CHECK(board.fault_zeros==(ok ? 0 : 1));
       return ok ? 0 : 3;

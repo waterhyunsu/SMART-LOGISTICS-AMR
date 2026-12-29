@@ -117,6 +117,26 @@ void commands() {
   corrupt([](auto & m) { m.header.frame_id = "map"; });
   corrupt([](auto & m) { m.header.stamp.sec = 0; });
   corrupt([](auto & m) { m.header.stamp.nanosec = 1000000000; });
+  const auto expected = input::gid(sender);
+  auto trailing = [&](int64_t previous=stamp-1, int64_t now=stamp) {
+    return input::trailing_zero(t,proof,sender,expected,previous,now);
+  };
+  invalid([&] { trailing(); });  // motion after revoke
+  t.twist = geometry_msgs::msg::Twist();
+  CHECK(trailing()==stamp);
+  proof.status.status_list.front().status = Status::STATUS_SUCCEEDED;
+  CHECK(trailing()==stamp);
+  invalid([&] { trailing(stamp); });
+  invalid([&] { trailing(stamp-1,stamp+150000000); });
+  invalid([&] { trailing(stamp-1,stamp-1); });
+  t.twist.angular.z = nan_value;
+  invalid([&] { trailing(); });
+  t.twist = geometry_msgs::msg::Twist();
+  sender.data[1]++;
+  invalid([&] { trailing(); });
+  sender.data[1]--;
+  proof.status.status_list.front().goal_info.goal_id.uuid[0]++;
+  invalid([&] { trailing(); });
 }
 
 void scans() {

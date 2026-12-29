@@ -6,12 +6,13 @@ thread can prepare, submit an approved proposal, observe or request a stop.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from hashlib import file_digest
 import math
 from pathlib import Path
 import time
 from uuid import uuid4
 
-from .budget_bench import estimate
+from .budget_bench import _ns, estimate
 from .field_clearance import SweptClearance
 from .device_watchdog import DeviceWatchdog
 from .field_inputs import read_action_path, read_grid, read_path
@@ -22,8 +23,6 @@ from .nav2_transport import Nav2Transport
 from .plan_request import PlanRequest
 from .planned_driver import PlannedDriver, Progress
 from .progress import PlanUpdate, ProgressFrame
-from .server import FieldSession, serve
-from .web_control import FieldConsole
 
 
 @dataclass(frozen=True)
@@ -63,6 +62,7 @@ class FieldRuntime:
             raise ValueError('expected non-simulated field dependencies')
         self._device = watchdog if isinstance(watchdog, DeviceWatchdog) else None
         self._device_frame = False
+        self._latest_pair = self._direct_feed = self._grid_stamp = None
         self.revision = revision
         self._sensors = LiveSensors(sensor_gids)
         inputs = (*sensor_gids.values(), planner_gid, grid_gid)
@@ -131,11 +131,18 @@ class FieldRuntime:
             self._fault()
 
     def sensor(self, topic, message, gid, sequence):
+        feed = self._direct_feed
+        if feed and topic in feed.sources:
+            feed.receive(topic, message, gid, sequence)
+            return
         if not self._sensors.observe(topic, message, gid, sequence, *_times()):
             self._fault()
+        if feed and topic == '/scan':
+            feed.scanned(message)
         paired = self._sensors.paired_message()
         if paired is not None:
             self.owner.odometry(*paired)
+            self._latest_pair = paired
 
     def poll_device(self):
         """Drain original DDS evidence until the next exact board group is ready.
@@ -155,6 +162,14 @@ class FieldRuntime:
             self.owner.halt()
             raise
 
+    def frame_context(self):
+        """Current reservation and exact odom sample for independent C/D checks."""
+        if not self._device_frame or not self.paired_ready() or self._latest_pair is None:
+            self._fault()
+        ticket = self.owner.reservation()
+        return ((ticket.goal_uuid if ticket else None, *self._latest_pair),
+                self._sensors.odometry()[1])
+
     def paired_ready(self):
         """Run step once per complete board tuple, irrespective of callback order."""
         return self._sensors.paired_ready()
@@ -165,6 +180,7 @@ class FieldRuntime:
                                  revision=revision, layer=layer)
             if not self._area.update(snapshot):
                 raise ValueError('invalid or stale occupancy')
+            self._grid_stamp = snapshot.stamp
         except Exception:
             self.owner.halt()
             raise
@@ -281,8 +297,21 @@ class FieldRuntime:
         self._plan = None
         return future
 
+    def pending_motor(self):
+        """No permission until the actual driver reports its zero/lock window."""
+        ticket = self.owner.reservation()
+        if self._device is not None and ticket and self._permit:
+            key = self._device.pending_motor()
+            if key and key[0] == ticket.goal_uuid and self._permit[:2] == (ticket.command_id, key[1]):
+                return key
+        return None
+
     def approve_motor(self, goal_id, plan_id):
-        """Local operator only. Never called by the console or a timer."""
+        """The direct console requires the current board prompt, even for API callers."""
+        from .direct_trip import DirectLeg
+
+        if isinstance(self._console, DirectLeg) and self.pending_motor() != (goal_id, plan_id):
+            self._fault()
         ticket = self.owner.reservation()
         if (self._device is None or ticket is None or ticket.goal_uuid != goal_id
                 or not self._permit or self._permit[:2] != (ticket.command_id, plan_id)
@@ -315,13 +344,15 @@ class FieldRuntime:
                                       *odom, issued.seq, issued.stamp, issued.velocity,
                                       self._pose[:2]), update)
 
-    def step(self, observation, *, issued=None, replan=None):
+    def step(self, observation, *, issued=None, replan=None, supervision_stamp=None):
         """One paired frame per cycle. No interpolation over lost sensor or driver data."""
         try:
             if type(observation) is not Observation:
                 self._fault()
             wall, steady = _times()
             obs = self._sensors.restrict(observation, wall, steady)
+            if self._direct_feed and self._grid_stamp is not None:
+                obs = replace(obs, stamp=min(obs.stamp, self._grid_stamp))
             obs = self._link.restrict_robot(obs, wall, steady)
             obs = self._link.restrict(obs, wall, steady)
             if not self._output_ok():
@@ -344,8 +375,19 @@ class FieldRuntime:
                 if ticket is None or not obs.valid(_now(), self.revision):
                     self._fault()
                 progress = self._progress(ticket, issued, replan)
-            if self._device is not None and not self._device.observe(obs, ticket):
-                self._fault()
+            if self._device is not None:
+                if self._direct_feed:
+                    # Charge both independent supervision and the actual new
+                    # wheel tuple to the short decision deadline. Slower
+                    # scan, pose anchor and grid retain their original times.
+                    supervisor = _ns(supervision_stamp)
+                    if not 0 < supervisor <= steady:
+                        self._fault()
+                    wheel = min(_ns(self._sensors.odometry()[1]), supervisor)
+                    if not self._device.observe(obs, ticket, wheel_ns=wheel):
+                        self._fault()
+                elif not self._device.observe(obs, ticket):
+                    self._fault()
             self.owner.step(obs, plan=progress)
         except Exception:
             self.owner.halt()
@@ -355,8 +397,12 @@ class FieldRuntime:
 @contextmanager
 def control_session(node, watchdog, files, revision, *, directory, radius_m,
                     sensor_gids, grid_gid, planner_gid, planner_status_gid=None, e_navigation=None):
-    """Serve the E navigation routes in-process. Never fall back to MOCK or A-only."""
-    if e_navigation is None:
+    """Use local-only temporary goals or the E navigation routes, never both."""
+    from .direct_trip import DirectLeg, F75Pair
+    direct = type(files) is F75Pair
+    if direct and e_navigation is not None:
+        raise ValueError('temporary goals are local only')
+    if not direct and e_navigation is None:
         # Resolve the merged E module before opening the owner or binding ports.
         # Import only the route adapter, not E's app or its demo endpoints.
         from web_control.app import navigation as e_navigation
@@ -370,6 +416,17 @@ def control_session(node, watchdog, files, revision, *, directory, radius_m,
                            grid_gid=grid_gid, planner_gid=planner_gid,
                            planner_status_gid=planner_status_gid)
     try:
+        if direct:
+            runtime._console = DirectLeg(runtime.owner, revision)
+            try:
+                yield runtime, runtime._console
+            finally:
+                runtime.owner.halt()
+                if runtime._planner is not None:
+                    runtime._planner.abort()
+            return
+        from .server import FieldSession, serve
+        from .web_control import FieldConsole
         with serve(FieldSession(), navigation=runtime.owner) as link, FieldConsole(
                 *link, mode='REAL', revision=revision, database=root/'operator.db',
                 e_navigation=e_navigation) as console, console.serve() as login:
@@ -454,8 +511,22 @@ def _device_sources(node, pins, process=None):
 
 
 @contextmanager
+def checked_image(path, expected):
+    """Bind the reviewed host image to the Linux descriptor actually executed."""
+    import os
+    import stat
+
+    with path.open('rb') as image:
+        info = os.fstat(image.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o022 or file_digest(image, 'sha256').hexdigest() != expected):
+            raise ValueError('untrusted owner or host digest mismatch')
+        yield image
+
+
+@contextmanager
 def device_control_session(node, executable, files, revision, *, sensor_gids,
-                           peer_gids=None, **settings):
+                           peer_gids=None, direct_leg=None, host_sha256=None, **settings):
     """Single local supervisor; requires independent field evidence each step.
 
     No approval, goal, clock echo or fake observation is supplied here.
@@ -475,13 +546,32 @@ def device_control_session(node, executable, files, revision, *, sensor_gids,
         raise ValueError('expected a private local field build')
     from .peer_nav import peer_arguments
     args = peer_arguments(node, peer_gids)
+    from .direct_trip import F75Pair
+    direct = type(files) is F75Pair
+    if direct:
+        if direct_leg not in ('F75', 'HOME') or not peer_gids or not host_sha256:
+            raise ValueError('missing direct owner configuration')
+        args[0] = '--supervised-f75'
+        if direct_leg == 'HOME':
+            from .previous_goal import previous_f75
+            previous = previous_f75(settings['directory'], revision)
+            if not previous:
+                raise ValueError('no completed F75 in this ledger')
+            args.append(previous)
+    elif direct_leg is not None or host_sha256 is not None:
+        raise ValueError('temporary owner settings outside F75')
     pins = _device_sources(node, sensor_gids)
     with ExitStack() as stack:
         control, child, proof, evidence = [
             stack.enter_context(s) for _ in range(2)
             for s in socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)]
-        device = DeviceWatchdog(control, proof)
-        proc = subprocess.Popen([path, *args], stdin=child, stdout=evidence)
+        device = DeviceWatchdog(control, proof, direct=direct)
+        child_options = {}
+        if direct:
+            image = stack.enter_context(checked_image(path, host_sha256))
+            fd = image.fileno()
+            child_options = dict(executable=f'/proc/self/fd/{fd}', pass_fds=(fd,))
+        proc = subprocess.Popen([path, *args], stdin=child, stdout=evidence, **child_options)
         child.close()
         evidence.close()
         try:

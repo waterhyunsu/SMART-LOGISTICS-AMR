@@ -77,6 +77,21 @@ public:
     return current(t) && (!revoked_.load() || zero_ack_.mono);
   }
 
+  // Both the supervisor and the board must have seen their post-approval zero.
+  bool motion_ready(Time t) const {
+    return !revoked_.load() && session_.state()==State::ready && current(t) &&
+        !written_.linear && !written_.angular && session_.command_.current(t) &&
+        session_.plan_current(t, session_.plan_stamp_);
+  }
+
+  // Snapshot under the writer lock. This is only a prompt for a fresh input.
+  bool armed_input(Time t) const {
+    return !revoked_.load() && session_.accepts_input(t.mono) && current(t) &&
+        !written_.linear && !written_.angular && session_.command_.current(t) &&
+        session_.plan_current(t, session_.plan_stamp_) &&
+        t.mono-session_.origin_.mono < Session::approval_window;
+  }
+
   // Writer thread only. A failed upstream observation or expiry during
   // silence must stop the device even if no replacement input ever arrives.
   template<class Device>
@@ -108,6 +123,7 @@ public:
     const bool was_driving = session_.state() == State::driving;
     const auto previous_command = session_.command_;
     const auto previous_plan_stamp = session_.plan_stamp_;
+    const auto previous_field = session_.field_;
     try {
       const bool ok = device.write_guarded([&](uint8_t * bytes) {
         std::memset(bytes, 0, 24);
@@ -151,6 +167,8 @@ public:
       if (last_ack_.mono && completed.mono - last_ack_.mono >= Session::period)
         return fail(device);
       if (nonzero && revoked_.load()) return fail(device, Reason::interlock);
+      if (previous_field && !previous_field->current(completed.mono))
+        return fail(device, Reason::timeout);
       if (was_driving && !session_.plan_current(completed, previous_plan_stamp))
         return fail(device, Reason::plan);
       if (was_driving && !previous_command.current(completed))

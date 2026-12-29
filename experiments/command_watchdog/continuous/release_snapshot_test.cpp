@@ -18,6 +18,18 @@ struct Snapshot {
 int main() {
   int64_t t = 1000000000;
   auto now = [&] {return t;};
+  auto pump = [&] {t+=1000000; return true;};
+  auto completed=t;
+  assert(board_interval(completed,t,now,pump) && t-completed==20000000);
+  assert(board_interval(completed,t,now,[]{return false;})); // already due
+  assert(!board_interval(0,t,now,pump));
+  assert(!board_interval(t+1,t,now,pump));
+  completed=t;
+  assert(!board_interval(completed,t,now,[&]{return pump() && t-completed<3000000;}));
+  assert(t-completed==3000000); // queued revoke interrupts before the next read
+  assert(board_interval(completed,t,now,pump) && t-completed==20000000);
+  assert(!board_interval(t,t,now,[&]{t+=50000000; return true;}));
+  assert(!board_interval(t,t,now,[&]{--t; return true;}));
   auto wait = [&] {t += 250000;};
   Snapshot available{0, 1, StopState::confirmed};
   assert(release_snapshot(available, t, now, wait)->stop.state == StopState::confirmed);

@@ -11,7 +11,7 @@ import time
 
 from mission_manager.navigation_commands import MockGoal
 
-from .budget_bench import LegBudget, _ns, estimate
+from .budget_bench import LegBudget, _fresh as source_fresh, _ns, estimate
 from .local_watchdog import LocalWatchdog
 from .navigation import Observation, _valid_gid
 from .planned_driver import Binding, Heartbeat
@@ -30,16 +30,21 @@ class DeviceWatchdog(LocalWatchdog):
 
     requires_executing = True
 
-    def __init__(self, channel, proof_channel):
+    def __init__(self, channel, proof_channel, *, direct=False):
         super().__init__(channel, mode='REAL')
         if (proof_channel.family != socket.AF_UNIX or proof_channel.type != socket.SOCK_SEQPACKET
                 or os.path.samestat(os.fstat(channel.fileno()), os.fstat(proof_channel.fileno()))):
             raise ValueError('expected a separate local packet socket for proofs')
         proof_channel.getpeername()
+        if type(direct) is not bool:
+            raise ValueError('expected a fixed proof format')
+        self._direct = direct
+        self._wheel_ns = None
         self._proof_channel = proof_channel
         self._ticket = self._obs = None
         self._sensor_types = None
         self._output = None
+        self._input_ready = False
         self._used = self._live = self._granted = False
         self._offset = self._grant_ns = 0
 
@@ -69,13 +74,26 @@ class DeviceWatchdog(LocalWatchdog):
         if not msg.startswith(('tick ', 'stop ')):
             return reply
         try:
-            status, seq, zero, read, checked, written, linear, turn = reply.split()
+            status, seq, zero, read, checked, written, linear, turn, *extra = reply.split()
+            self._input_ready = extra == ['armed_input']
+            if extra and (not self._input_ready or not msg.startswith('tick ')
+                          or self._granted or self._revoked):
+                raise ValueError('unexpected motor prompt')
             stamp, x, w = map(int, (written, linear, turn))
             if (not int(read) <= stamp <= int(checked)
                     or not 0 <= x <= 3 or not -10 <= w <= 10
                     or ((self._revoked or not self._granted) and (x or w))
                     or (self._output and self._output[0] >= stamp)):
                 raise ValueError('invalid writer receipt')
+            if not self._revoked:
+                first_zero = bool(self._output and any(self._output[1]) and not (x or w))
+                if (first_zero != (status == 'stopping')
+                        or first_zero and (not self._granted or not self._live or extra
+                                           or not msg.startswith('tick ')
+                                           or int(zero) != stamp or stamp != int(checked))):
+                    raise ValueError('unverified early stop')
+                if first_zero:
+                    self._early_zero_ns = stamp
             self._output = stamp, (x/100., w/100.)
             return ' '.join((status, seq, zero, read, checked))
         except ValueError:
@@ -95,7 +113,18 @@ class DeviceWatchdog(LocalWatchdog):
             self.close()
             raise
 
-    def observe(self, obs, ticket):
+    def _in_time(self, stamp, wheel, now):
+        if not self._direct:
+            return wheel is None and _fresh(stamp, now)
+        # Only the F75 owner supplies the exact acquisition time of the
+        # matched board group. A new wheel never rejuvenates a held scan.
+        return (type(wheel) is int and stamp <= wheel and _fresh(wheel, now)
+                and source_fresh(now, stamp))
+
+    def _current(self, now):
+        return self._obs is not None and self._in_time(_ns(self._obs.stamp), self._wheel_ns, now)
+
+    def observe(self, obs, ticket, *, wheel_ns=None):
         """Called after all field restrictions, before the same owner.step()."""
         if ticket is None and self._ticket is None:
             return True  # No reservation. No evidence is retained.
@@ -103,7 +132,9 @@ class DeviceWatchdog(LocalWatchdog):
         if (self._channel.fileno() < 0 or type(ticket) is not MockGoal
                 or not _id(ticket.goal_uuid) or type(obs) is not Observation
                 or type(ticket.map_revision) is not str or not ticket.map_revision
-                or not _fresh(_ns(obs.stamp), now)
+                or not self._in_time(_ns(obs.stamp), wheel_ns, now)
+                or (self._direct and self._obs is not None and
+                    (not self._current(now) or wheel_ns <= self._wheel_ns))
                 or not obs.valid(now / 1e9, ticket.map_revision)
                 or any(type(v) is not bool for v in
                        (obs.stopped, obs.no_pending_dispatch, obs.no_active_goal))
@@ -113,8 +144,21 @@ class DeviceWatchdog(LocalWatchdog):
                 or (obs.goal_id != ticket.goal_uuid and not (
                     obs.goal_id is None and obs.idle() and (not self._live or self._revoked)))):
             return self.close()
+        self._wheel_ns = wheel_ns
         self._obs, self._ticket, self._used = obs, ticket, False
         return True
+
+    def pending_motor(self):
+        """Offer a local prompt only after fresh stationary live exchanges."""
+        now = time.monotonic_ns()
+        if (self._channel.fileno() >= 0 and self._live and self._binding
+                and self._input_ready and self._seq >= 3 and not self._revoked and not self._granted
+                and not self._grant_ns and self._obs and self._obs.stopped is True
+                and self._obs.goal_id == self._binding.leg.goal_id
+                and self._current(now) and self._output
+                and _fresh(self._output[0], now) and self._output[1] == (0., 0.)):
+            return self._binding.leg.goal_id, self._binding.leg.plan_id
+        return None
 
     def approve_motor(self, goal_id, plan_id):
         """Single local operator request. Only the next live tick can spend it."""
@@ -122,7 +166,7 @@ class DeviceWatchdog(LocalWatchdog):
         if (not self._live or not self._binding or self._revoked or self._granted
                 or self._grant_ns or goal_id != self._binding.leg.goal_id
                 or plan_id != self._binding.leg.plan_id or not self._obs.stopped
-                or not _fresh(_ns(self._obs.stamp), now)):
+                or not self._current(now)):
             return self.close()
         self._grant_ns = now
         return True
@@ -134,7 +178,7 @@ class DeviceWatchdog(LocalWatchdog):
                 or self._ticket.goal_uuid != binding.leg.goal_id
                 or self._ticket.map_revision != binding.leg.revision
                 or (self._used and phase != 'release')
-                or not _fresh(_ns(self._obs.stamp), now)):
+                or not self._current(now)):
             return self.close()
         stamp = _ns(self._obs.stamp)
         grant = 0
@@ -145,8 +189,9 @@ class DeviceWatchdog(LocalWatchdog):
                 if not self._obs.stopped or not _fresh(self._grant_ns, now):
                     return self.close()
                 grant, self._grant_ns, self._granted = self._grant_ns, 0, True
+        suffix = f' {self._wheel_ns}' if self._direct else ''
         packet = (f'proof {binding.leg.goal_id} {binding.leg.plan_id} {phase} '
-                  f'{seq} {stamp} {grant}').encode('ascii')
+                  f'{seq} {stamp} {grant}{suffix}').encode('ascii')
         try:
             if self._proof_channel.send(packet, socket.MSG_DONTWAIT) != len(packet):
                 return self.close()
@@ -193,6 +238,9 @@ class DeviceWatchdog(LocalWatchdog):
         return report
 
     def exchange(self, beat):
+        if self._early_zero_ns:
+            self.close()
+            return None
         if not self._live:
             if not self._seq or not self._binding:
                 self.close()

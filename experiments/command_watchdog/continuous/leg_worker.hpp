@@ -21,6 +21,8 @@ struct Receipt {
   Reason reason;
   Command written{};
   int64_t written_at{};
+  bool armed_input = false;
+  bool motion_ready = false;
 };
 
 // Submit one complete observed frame per cycle, including the first at
@@ -186,10 +188,13 @@ private:
     if (!failed_.load() && (checked_ != submitted_ || revoke_pending_ ||
         (cycle_.state() == State::ended && cycle_.reason() == Reason::none)))
       return std::nullopt;
-    auto report = cycle_.stop_report(local_time());
+    const auto now = local_time();
+    auto report = cycle_.stop_report(now);
     if (failed_.load() || device_.guard_fault.load()) report.state = StopState::fault;
+    const bool armed = report.state == StopState::pending && cycle_.armed_input(now);
+    const bool ready = report.state == StopState::pending && cycle_.motion_ready(now);
     return Receipt{checked_, leg_, std::move(report), cycle_.reason(),
-                   cycle_.written(), cycle_.written_at()};
+                   cycle_.written(), cycle_.written_at(), armed, ready};
   }
 
 public:

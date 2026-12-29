@@ -17,12 +17,12 @@ TICKET = MockGoal('cmd', 'navigation-cmd', 'cmd', 1, 'S1', 'attempt', GOAL, 'map
 
 
 class Session:
-    def __init__(self):
+    def __init__(self, *, direct=False):
         control, self.c = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         proof, self.p = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.c.settimeout(.2)
         self.p.settimeout(.2)
-        self.port = DeviceWatchdog(control, proof)
+        self.port = DeviceWatchdog(control, proof, direct=direct)
         self.binding = Binding(LegBudget(GOAL, PLAN, 'map_1', .75, *estimate(.75),
                                          time.monotonic()), b'g'*16)
 
@@ -40,11 +40,13 @@ class Session:
     def beat(self, seq, issued=(0., 0.)):
         return Heartbeat(self.binding, seq, time.monotonic(), .75, issued)
 
-    def reply(self, wire, *, confirmed=False, read=None):
+    def reply(self, wire, *, confirmed=False, read=None, prompt=False):
         now = time.monotonic_ns()
         read = read or now
         state, zero = ('confirmed', read-1) if confirmed else ('pending', 0)
         ack = f' {now} 0 0' if self.port._live or wire <= self.port._seq else ''
+        if prompt:
+            ack += ' armed_input'
         self.c.send(f'{state} {wire} {zero} {read} {now}{ack}'.encode())
 
     def bind(self):
@@ -268,3 +270,54 @@ def test_malformed_sensor_packets_close_both_links(link, bad):
     with pytest.raises(ValueError):
         link.port.receive_sensor(never)
     assert link.c.recv(64) == b''
+
+
+@pytest.fixture
+def dual(monkeypatch):
+    from types import SimpleNamespace
+    from . import device_watchdog
+    now = [2_000_000_000]
+    monkeypatch.setattr(device_watchdog, 'time', SimpleNamespace(monotonic_ns=lambda: now[0]))
+    obj = Session(direct=True)
+    try:
+        yield obj, now
+    finally:
+        obj.port.close()
+        obj.c.close()
+        obj.p.close()
+
+
+@pytest.mark.parametrize('source,decision,valid', [
+    (120, 35, True), (179, 99, True), (180, 13, False), (105, 100, False),
+    (60, 61, False), (35, -1, False), (0, None, False)])
+def test_direct_source_and_wheel_deadlines(dual, source, decision, valid):
+    obj, now = dual
+    obs = initial_observation((now[0]-source*10**6)/1e9, 'map_1', (0., 0., 0.))
+    wheel = now[0]-decision*10**6 if decision is not None else None
+    assert bool(obj.port.observe(obs, TICKET, wheel_ns=wheel)) is valid
+    if valid:
+        assert obj.port._proof(obj.binding, 'bind', 0)
+        assert obj.p.recv(512).decode().split()[-3:] == [
+            str(now[0]-source*10**6), '0', str(wheel)]
+    else:
+        obj.closed()
+
+
+@pytest.mark.parametrize('elapsed', [0, 20, 80])
+def test_direct_evidence_cannot_reuse_wheels_or_revive_expired_source(dual, elapsed):
+    obj, now = dual
+    obs = initial_observation(1.840, 'map_1', (0., 0., 0.))
+    assert obj.port.observe(obs, TICKET, wheel_ns=1_990_000_000)
+    now[0] += elapsed*10**6
+    assert not obj.port.observe(replace(obs, stamp=1.97), TICKET,
+                                wheel_ns=now[0]-10_000_000)
+    obj.closed()
+
+
+def test_direct_proof_charges_original_age_even_with_a_fresh_wheel(dual):
+    obj, now = dual
+    obs = initial_observation(1.850, 'map_1', (0., 0., 0.))
+    assert obj.port.observe(obs, TICKET, wheel_ns=1_975_000_000)
+    now[0] += 30_000_000
+    assert not obj.port._proof(obj.binding, 'bind', 0)
+    obj.closed()
