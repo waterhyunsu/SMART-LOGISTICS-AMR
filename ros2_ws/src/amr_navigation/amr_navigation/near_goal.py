@@ -14,6 +14,7 @@ file must be outside the repository: it holds private map coordinates.
 """
 import argparse
 import math
+import os
 from pathlib import Path
 
 import yaml
@@ -32,13 +33,18 @@ def read_pgm(path):
                 pos += 1
             continue
         start = pos
-        while not data[pos:pos + 1].isspace():
+        while pos < len(data) and not data[pos:pos + 1].isspace():
             pos += 1
+        if pos == len(data):
+            raise ValueError('incomplete PGM header')
         fields.append(data[start:pos])
-    if fields[0] != b'P5' or int(fields[3]) > 255:
-        raise ValueError('P5 8-bit PGM only')
+    if fields[0] != b'P5' or int(fields[3]) != 255:
+        raise ValueError('P5 PGM with maximum value 255 only')
     w, h = int(fields[1]), int(fields[2])
-    pix = data[pos + 1:pos + 1 + w * h]
+    if w <= 0 or h <= 0:
+        raise ValueError('invalid PGM dimensions')
+    pos += 2 if data[pos:pos + 2] == b'\r\n' else 1
+    pix = data[pos:]
     if len(pix) != w * h:
         raise ValueError('PGM size mismatch')
     return w, h, pix
@@ -49,13 +55,17 @@ class Grid:
 
     def __init__(self, map_yaml):
         meta = yaml.safe_load(Path(map_yaml).read_text())
-        if meta.get('mode', 'trinary') != 'trinary' or abs(float(meta['origin'][2])) > 1e-9:
+        if meta.get('mode', 'trinary') != 'trinary' or not abs(float(meta['origin'][2])) <= 1e-9:
             raise ValueError('trinary map with origin yaw 0 only')
         self.res = float(meta['resolution'])
+        if not math.isfinite(self.res) or self.res <= 0:
+            raise ValueError('resolution must be finite and positive')
         self.ox, self.oy = float(meta['origin'][0]), float(meta['origin'][1])
         self.w, self.h, pix = read_pgm(Path(map_yaml).parent / meta['image'])
         neg = int(meta.get('negate', 0))
         occ, free = float(meta['occupied_thresh']), float(meta['free_thresh'])
+        if neg not in (0, 1) or not 0 <= free < occ <= 1:
+            raise ValueError('invalid trinary map thresholds or negate')
         self.cells = []
         for r in range(self.h):
             row = pix[(self.h - 1 - r) * self.w:(self.h - r) * self.w]
@@ -67,27 +77,51 @@ class Grid:
         return self.cells[r][c] if 0 <= c < self.w and 0 <= r < self.h else 2
 
     def clearance(self, x, y, reach=1.0):
-        """Distance to the nearest non-free cell edge, searched within ``reach``."""
-        c0, r0 = int((x - self.ox) / self.res), int((y - self.oy) / self.res)
-        n = int(reach / self.res) + 1
-        best, half = reach, self.res / 2
-        for r in range(r0 - n, r0 + n + 1):
-            for c in range(c0 - n, c0 + n + 1):
-                k = self.cells[r][c] if 0 <= c < self.w and 0 <= r < self.h else 2
-                if k == 0:
-                    continue
-                cx, cy = self.ox + (c + 0.5) * self.res, self.oy + (r + 0.5) * self.res
-                d = math.hypot(max(abs(x - cx) - half, 0.0), max(abs(y - cy) - half, 0.0))
-                best = min(best, d)
-        return best
+        return self.corridor((x, y), (x, y), reach)
 
-    def corridor(self, a, b):
-        n = max(2, int(math.dist(a, b) / (self.res / 2)) + 1)
-        return min(self.clearance(a[0] + (b[0] - a[0]) * i / (n - 1),
-                                  a[1] + (b[1] - a[1]) * i / (n - 1)) for i in range(n))
+    def corridor(self, a, b, reach=1.0):
+        """Minimum centreline distance to a non-free cell rectangle, capped at reach."""
+        x, y = a
+        dx, dy = b[0] - x, b[1] - y
+        length2 = dx * dx + dy * dy
+
+        def indices(lo, hi, origin):
+            return range(math.floor((lo - reach - origin) / self.res),
+                         math.floor((hi + reach - origin) / self.res) + 1)
+
+        best = reach
+        cols = indices(min(x, b[0]), max(x, b[0]), self.ox)
+        for r in indices(min(y, b[1]), max(y, b[1]), self.oy):
+            for c in cols:
+                if 0 <= c < self.w and 0 <= r < self.h and self.cells[r][c] == 0:
+                    continue
+                left, bottom = self.ox + c * self.res, self.oy + r * self.res
+                right, top = left + self.res, bottom + self.res
+                # Between side crossings, squared distance is constant or quadratic.
+                # Its minimum is at an endpoint, a crossing or a corner projection.
+                ts = [0., 1.]
+                if dx:
+                    ts.extend(((left - x) / dx, (right - x) / dx))
+                if dy:
+                    ts.extend(((bottom - y) / dy, (top - y) / dy))
+                if length2:
+                    ts.extend(((u - x) * dx + (v - y) * dy) / length2
+                              for u in (left, right) for v in (bottom, top))
+                for t in ts:
+                    if 0 <= t <= 1:
+                        px, py = x + t * dx, y + t * dy
+                        best = min(best, math.hypot(max(0., left - px, px - right),
+                                                    max(0., bottom - py, py - top)))
+                        if best == 0:
+                            return 0.
+        return best
 
 
 def plan(grid, x, y, yaw, distance=0.75, radius=0.22, margin=0.10):
+    if not all(math.isfinite(value) for value in (x, y, yaw, radius, margin)):
+        raise ValueError('pose, radius and margin must be finite')
+    if radius <= 0 or margin < 0:
+        raise ValueError('radius must be positive and margin nonnegative')
     if not MIN_STRAIGHT < distance <= MAX_STRAIGHT:
         raise ValueError(f'distance must be in ({MIN_STRAIGHT}, {MAX_STRAIGHT}] m')
     yaw = math.atan2(math.sin(yaw), math.cos(yaw))
@@ -102,14 +136,14 @@ def plan(grid, x, y, yaw, distance=0.75, radius=0.22, margin=0.10):
     path_clear = grid.corridor((x, y), (gx, gy)) - radius
     for name, value in (('start', start_clear), ('goal', goal_clear), ('corridor', path_clear)):
         if value < margin:
-            problems.append(f'{name} margin {value:.3f} m < {margin} m')
-    report = dict(distance_m=distance, start_margin_m=round(start_clear, 3),
-                  goal_margin_m=round(goal_clear, 3), corridor_margin_m=round(path_clear, 3),
+            problems.append(f'{name} margin {value:.6g} m < {margin} m')
+    report = dict(distance_m=distance, start_margin_m=round(start_clear, 6),
+                  goal_margin_m=round(goal_clear, 6), corridor_margin_m=round(path_clear, 6),
                   rotation_total_rad=round(2 * math.pi, 3),
                   rotation_note='no reversing: turn about pi at the forward goal and about pi at HOME',
                   problems=problems)
-    poses = {'HOME_START': dict(x=round(x, 4), y=round(y, 4), yaw=round(yaw, 6)),
-             'F75': dict(x=round(gx, 4), y=round(gy, 4), yaw=round(yaw, 6))}
+    poses = {'HOME_START': dict(x=x, y=y, yaw=yaw),
+             'F75': dict(x=gx, y=gy, yaw=yaw)}
     return poses, report
 
 
@@ -125,18 +159,19 @@ def main(argv=None):
     p.add_argument('--out', required=True)
     a = p.parse_args(argv)
     out = Path(a.out).resolve()
-    repo = Path(__file__).resolve().parents[4]
-    if repo in out.parents:
+    # A colcon installation can be outside the checkout. Check the destination
+    # after resolving symlinks, including worktrees whose .git is a file.
+    if any((d / '.git').exists() or ((d / 'AGENTS.md').is_file() and (d / 'ros2_ws').is_dir())
+           for d in out.parents):
         raise SystemExit('refusing to write map coordinates inside the repository')
     poses, report = plan(Grid(a.map_yaml), a.x, a.y, a.yaw, a.distance, a.radius, a.margin)
     print(yaml.safe_dump(report, allow_unicode=True, sort_keys=False))
     if report['problems']:
         raise SystemExit('not written: ' + '; '.join(report['problems']))
-    with open(out, 'x') as f:
+    with open(out, 'x', opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
         yaml.safe_dump(dict(frame_id='map', source='converged /amcl_pose at the start, not a survey',
                             purpose='first short trip only; A dispatches', poses=poses),
                        f, allow_unicode=True, sort_keys=False)
-    out.chmod(0o600)
     print(f'written {out}')
     return 0
 
