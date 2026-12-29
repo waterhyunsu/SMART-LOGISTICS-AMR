@@ -3,10 +3,81 @@ from collections import deque
 import json
 import math
 from pathlib import Path
+import time
+
+
+class ScanWindow:
+    """Queue measured scans briefly for TF. Never re-stamp or approve a drive."""
+    MAX_AGE_NS = 180_000_000
+
+    def __init__(self):
+        self.frames = deque()
+        self.last = self.expired = self.rejected = self.sent = 0
+        self.max_age_ns = 0
+
+    def push(self, stamp, msg):
+        if stamp <= self.last:
+            raise ValueError('non-increasing scan time')
+        self.last = stamp
+        # Catch up only small delivery skew. The raw Timing record still fails.
+        if stamp - time.time_ns() > 5_000_000 or len(self.frames) >= 3:
+            self.rejected += 1
+            return
+        self.frames.append((stamp, time.monotonic_ns(), msg))
+
+    def drain(self, covered, emit):
+        while self.frames:
+            stamp, received, msg = self.frames[0]
+            age = time.time_ns() - stamp
+            if (age >= self.MAX_AGE_NS or
+                    time.monotonic_ns() - received >= self.MAX_AGE_NS):
+                self.frames.popleft()
+                self.expired += 1
+                continue
+            if age < 0 or not covered(stamp):
+                break
+            self.frames.popleft()
+            age = time.time_ns() - stamp
+            if (not 0 <= age < self.MAX_AGE_NS or
+                    time.monotonic_ns() - received >= self.MAX_AGE_NS):
+                self.expired += 1
+                continue
+            if emit(msg) is False:
+                continue  # Initial localization context not ready yet.
+            self.sent += 1
+            self.max_age_ns = max(self.max_age_ns, age)
+
+    def summary(self):
+        return dict(sent=self.sent, expired=self.expired, rejected=self.rejected,
+                    pending=len(self.frames), max_ms=self.max_age_ns/1e6)
+
+
+def _visibility(scans):
+    """Optional after acquisition. Keep the whole record, including partial sweeps."""
+    try:
+        from experiments.lidar_occlusion.recurring import ANGLE_DEG, MIN_FRAMES
+        from experiments.lidar_occlusion.stationary_visibility import report
+
+        def complete(row):
+            step = math.degrees(row['angle_increment'])
+            return 0 < step <= ANGLE_DEG and len(row['ranges'])*step >= 355
+
+        mid = len(scans)//2
+        if any(sum(map(complete, half)) < MIN_FRAMES for half in (scans[:mid], scans[mid:])):
+            return None
+        return report(scans)
+    except (ImportError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        # A partial deployment or bad source geometry cannot erase raw evidence.
+        return None
 
 
 class Capture:
     localizing = False
+    replay = False
+
+    def label(self, result):
+        if self.replay:
+            result.update(replay=True, source='OFFLINE_REPLAY', real_evidence=False)
 
     def attach(self, node, tf):
         pass
@@ -36,6 +107,10 @@ class Capture:
     def finish(self, sensors, timing):
         report = dict(sensors=sensors, timing={k: v.report() for k, v in timing.items()},
                       scans=list(self.scans), odometry=list(self.odometry), motion_authorized=False)
+        visibility = _visibility(report['scans'])
+        self.label(report)
+        if visibility is not None:
+            report['visibility'] = visibility
         with (self.directory/'capture.json').open('x') as out:
             json.dump(report, out, allow_nan=False)
 
@@ -114,7 +189,8 @@ class Localization(Capture):
         self.path = path.resolve(strict=True)
         self.hashes, self.geometry, self.cells = raster(self.path)
         prior = json.loads(previous.read_text())
-        if (prior['motion_authorized'] is not False or
+        if (prior.get('replay') or prior.get('source') == 'OFFLINE_REPLAY'
+                or prior['motion_authorized'] is not False or
                 not all(prior['timing'][k]['time_ready'] for k in ('/scan', '/odom'))):
             raise ValueError('prior capture did not pass timing')
         self.seed, self.hypotheses = seed_from(self.path, prior['scans'])
@@ -129,15 +205,19 @@ class Localization(Capture):
     def params(self, amcl):
         settings = dict(amcl['ros__parameters'])
         settings.update(use_sim_time=False, set_initial_pose=False, always_reset_initial_pose=True,
-                        save_pose_rate=-1., base_frame_id='base_footprint', scan_topic='scan',
+                        save_pose_rate=-1., base_frame_id='base_footprint', scan_topic=self.SCAN,
                         tf_broadcast=True, global_frame_id='map', odom_frame_id='odom',
                         sigma_hit=.075, max_beams=120)
         return {'map_server': {'ros__parameters': {'use_sim_time': False,
                                                     'yaml_filename': str(self.path)}},
                 'amcl': {'ros__parameters': settings}}
 
+    SCAN = '/moveit/stationary_amcl_scan'
+
     def attach(self, node, tf):
         from geometry_msgs.msg import PoseWithCovarianceStamped
+        from sensor_msgs.msg import LaserScan
+        from rclpy.qos import qos_profile_sensor_data
         from nav_msgs.msg import OccupancyGrid
         from rclpy.qos import QoSProfile, DurabilityPolicy
         from std_srvs.srv import Empty
@@ -147,6 +227,21 @@ class Localization(Capture):
         node.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self.pose, 10)
         self.initial = node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
         self.update = node.create_client(Empty, '/request_nomotion_update')
+        self.window = ScanWindow()
+        self.aligned = node.create_publisher(LaserScan, self.SCAN, qos_profile_sensor_data)
+        node.create_timer(.005, self._flush)
+
+    def _flush(self):
+        from rclpy.time import Time
+        if not self.window.frames:
+            return
+        self.source(self.SCAN, self.node.get_name())
+
+        def covered(stamp):
+            return (self.odometry and self.odometry[-1][0] >= stamp and
+                    self.tf.can_transform('odom', 'base_scan', Time(nanoseconds=stamp)))
+
+        self.window.drain(covered, self._deliver)
 
     def source(self, topic, name):
         pubs = self.node.get_publishers_info_by_topic(topic)
@@ -173,35 +268,75 @@ class Localization(Capture):
             raise ValueError('invalid AMCL covariance')
         self.poses.append(dict(stamp_ns=stamp, pose=planar(p.position, p.orientation), variance=cov))
 
+    # Match the PC sensor freshness check without importing the driving stack.
+    _MAX_AGE_NS = ScanWindow.MAX_AGE_NS
+
+    def _initial_time(self, scan_ns, now_ns):
+        """Use a measured odom sample covered by TF, behind its advancing edge."""
+        from rclpy.time import Time
+
+        if not self.odometry or not 0 <= now_ns - scan_ns < self._MAX_AGE_NS:
+            return None
+        newer = self.odometry[-1][0]
+        if not 0 <= now_ns - newer < self._MAX_AGE_NS:
+            return None
+        # AMCL has its own subscriber. Leave at least one newer TF sample so
+        # that delivery skew does not routinely put the seed ahead of its cache.
+        have_newer_tf = False
+        for stamp_ns, *_ in reversed(self.odometry):
+            if stamp_ns <= self.prior_end or now_ns - stamp_ns >= self._MAX_AGE_NS:
+                break
+            if stamp_ns > newer:
+                return None
+            when = Time(nanoseconds=stamp_ns)
+            if self.tf.can_transform('odom', 'base_footprint', when):
+                if (have_newer_tf and stamp_ns < newer and stamp_ns <= scan_ns
+                        and self.tf.can_transform('base_footprint', 'base_scan', when)
+                        and self.tf.can_transform('odom', 'base_scan', when)):
+                    return when
+                have_newer_tf = True
+            newer = stamp_ns
+        return None
+
     def scan(self, msg, stamp):
-        import rclpy.time
-        from geometry_msgs.msg import PoseWithCovarianceStamped
-        from std_srvs.srv import Empty
         super().scan(msg, stamp)
         if stamp <= self.prior_end:
             raise RuntimeError('overlap between prior and live observations')
         if (not self.map_seen or len(self.odometry) < 2
                 or self.odometry[-1][0]-self.odometry[0][0] < 5_000_000_000):
             return
+        self.window.push(stamp, msg)
+
+    def _deliver(self, msg):
+        from geometry_msgs.msg import PoseWithCovarianceStamped
+        from std_srvs.srv import Empty
+        stamp = msg.header.stamp.sec*10**9 + msg.header.stamp.nanosec
         if not self.seed_sent:
-            if (not self.initial.get_subscription_count()
-                    or not self.tf.can_transform('odom', 'base_scan', rclpy.time.Time())):
-                return
+            if not self.initial.get_subscription_count():
+                return False
             self.source('/initialpose', self.node.get_name())
+            when = self._initial_time(stamp, time.time_ns())
+            if when is None:
+                return False
             seed = PoseWithCovarianceStamped()
             seed.header.frame_id = 'map'
-            seed.header.stamp = self.tf.lookup_transform(
-                'odom', 'base_footprint', rclpy.time.Time()).header.stamp
+            seed.header.stamp = when.to_msg()
             p = seed.pose.pose
             p.position.x, p.position.y, yaw = self.seed
             p.orientation.z, p.orientation.w = math.sin(yaw/2), math.cos(yaw/2)
             # Prior spread only. This is not measured localization accuracy.
             seed.pose.covariance[0] = seed.pose.covariance[7] = .15**2
             seed.pose.covariance[35] = math.radians(12)**2
+            if not 0 <= time.time_ns() - when.nanoseconds < self._MAX_AGE_NS:
+                return False
             self.initial.publish(seed)
             self.seed_sent = True
             self.next_update = stamp + 1_000_000_000
-        elif stamp >= self.next_update and self.update.service_is_ready():
+        if not 0 <= time.time_ns()-stamp < self._MAX_AGE_NS:
+            self.window.expired += 1
+            return False
+        self.aligned.publish(msg)
+        if stamp >= self.next_update and self.update.service_is_ready():
             if self.pending is not None:
                 if not self.pending.done():
                     return
@@ -224,9 +359,13 @@ class Localization(Capture):
         tf_pose = planar(link.translation, link.rotation)
         fit = evaluate(self.path, self.scans, latest['pose'])
         metrics = diagnostics(self.odometry, self.poses, fit, tf_pose, timing)
+        metrics['scan_window'] = self.window.summary()
+        if self.window.rejected or self.window.expired or self.window.frames:
+            metrics['time_ready'] = False
         observed = dict(hashes=self.hashes, seed=self.seed, hypotheses=self.hypotheses,
                         poses=self.poses, fit=fit, tf_pose=tf_pose, diagnostics=metrics,
                         motion_authorized=False)
+        self.label(observed)
         with (self.directory/'localization.json').open('x') as out:
             json.dump(observed, out, allow_nan=False)
         print('AMCL_PROJECTED', fit['inliers'], 'of', fit['rays'], 'motion_authorized=false', flush=True)

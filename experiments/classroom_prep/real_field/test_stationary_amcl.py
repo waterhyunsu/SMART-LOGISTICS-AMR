@@ -108,3 +108,30 @@ def test_localization_activation_is_bounded(monkeypatch, name):
         with pytest.raises(ValueError):
             peer.lifecycle(node, name, True, localization=True)
         node.create_client.assert_not_called()
+
+
+@pytest.mark.parametrize('case', ['full', 'partial_start', 'sparse', 'duplicate', 'malformed'])
+def test_capture_visibility_is_optional_and_preserves_all_readings(tmp_path, case):
+    recording = loc.Capture(tmp_path/'audited')
+    msg = NS(header=NS(frame_id='base_scan'), angle_min=0., angle_increment=math.tau/360,
+             range_min=.16, range_max=7., ranges=[])
+    for i in range(12):
+        partial = (case == 'partial_start' and i == 0) or (case == 'sparse' and i < 2)
+        msg.ranges = [2.] * (200 if partial else 360)
+        msg.ranges[57] = .163 if i == 0 else math.inf
+        if case == 'malformed' and i == 1:
+            msg.angle_increment = 0.
+        recording.scan(msg, 1 if i == 1 and case == 'duplicate' else i+1)
+        msg.angle_increment = math.tau/360
+    recording.finish([], {})
+    doc = json.loads((recording.directory/'capture.json').read_text())
+    assert doc['scans'] == list(recording.scans)
+    assert doc['motion_authorized'] is False
+    if case in ('full', 'partial_start'):
+        visibility = doc['visibility']
+        assert visibility['partial'] == int(case == 'partial_start')
+        assert visibility['raw_near'] == 1
+        assert visibility['regions']['front_left']['no_direct_deg'] == [57]
+        assert visibility['motion_authorized'] is False
+    else:
+        assert 'visibility' not in doc

@@ -19,6 +19,8 @@ NAV = {CMD: ('collision_monitor', 'geometry_msgs/msg/TwistStamped'),
 SENSORS = {'/scan': (None, 'sensor_msgs/msg/LaserScan'),
            '/odom': ('moveit_field_odom', 'nav_msgs/msg/Odometry')}
 NODES = ('collision_monitor', 'bt_navigator')
+REPLAY_SENSORS = {'/scan': ('moveit_replay_odom', SENSORS['/scan'][1]),
+                  '/odom': ('moveit_replay_odom', SENSORS['/odom'][1])}
 
 
 def check_env(env):
@@ -48,7 +50,7 @@ def pins(node, expected, *, wait=False):
         p = pubs[0]
         # The DDS endpoint can precede the ROS participant metadata at
         # startup and outlast it at shutdown. Never attribute such samples.
-        if wait and expected is SENSORS and 'UNKNOWN' in p.node_name:
+        if wait and (expected is SENSORS or expected is REPLAY_SENSORS) and 'UNKNOWN' in p.node_name:
             continue
         gid = bytes(p.endpoint_gid)
         if (p.topic_type != kind or p.node_namespace != '/'
@@ -223,6 +225,7 @@ def observe(node, children, seconds, *, model=False, capture=None):
             raise RuntimeError('unexpected velocity or action during stationary inspection')
 
     timing = {key: Timing() for key in SENSORS}
+    expected = REPLAY_SENSORS if capture is not None and capture.replay else SENSORS
     recent = deque(maxlen=60)
     raw = deque(maxlen=180)
     visible = None
@@ -234,7 +237,7 @@ def observe(node, children, seconds, *, model=False, capture=None):
 
     def sample(topic, msg):
         now = time.time_ns()
-        if not visible or pins(node, SENSORS, wait=True) != visible:
+        if not visible or pins(node, expected, wait=True) != visible:
             return
         ts = msg.header.stamp
         stamp = ts.sec * 10**9 + ts.nanosec if 0 <= ts.nanosec < 10**9 else 0
@@ -274,7 +277,7 @@ def observe(node, children, seconds, *, model=False, capture=None):
             print('PEER_PINS', *nav, flush=True)
         if nav != owners:
             raise RuntimeError('Nav2 publisher changed')
-        visible = current = pins(node, SENSORS, wait=True)
+        visible = current = pins(node, expected, wait=True)
         if current and sensors is None:
             sensors = current
             print('SENSOR_PINS', *sensors, flush=True)
@@ -346,8 +349,19 @@ def main():
     parser.add_argument('--capture', type=Path, help='new private directory outside the checkout')
     parser.add_argument('--localize', nargs=2, type=Path, metavar=('MAP_YAML', 'PRIOR_CAPTURE'),
                         help='stationary map server and AMCL only, requires model and new capture')
+    parser.add_argument('--offline-replay', action='store_true',
+                        help='isolated PC, replay publisher only, never a field result')
     args = parser.parse_args()
-    check_env(os.environ)
+    if args.offline_replay:
+        from .replay_parked import check_env as replay_env
+        replay_env(os.environ)
+        if not args.localize:
+            parser.error('replay requires stationary localization')
+        print('OFFLINE_REPLAY real_evidence=false', flush=True)
+    else:
+        if 'MOVEIT_OFFLINE_REPLAY' in os.environ:
+            parser.error('unexpected replay environment')
+        check_env(os.environ)
     capture = None
     if args.localize and not (args.capture and args.waffle_pi_model):
         parser.error('localization requires --capture and --waffle-pi-model')
@@ -355,6 +369,7 @@ def main():
         from .stationary_amcl import Capture, Localization
         capture = (Localization(args.capture, *args.localize) if args.localize
                    else Capture(args.capture))
+        capture.replay = args.offline_replay
     import rclpy
     import yaml
     from ament_index_python.packages import get_package_share_directory

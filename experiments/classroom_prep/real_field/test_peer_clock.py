@@ -1,0 +1,66 @@
+"""Four timestamp fixtures. No ROS nodes, control inputs or time adjustments."""
+import json
+import pytest
+
+from .peer_clock import report
+
+MS = 1_000_000
+
+
+def probe(n, delta=0, forward=1, reverse=1, pc_step=0, pi_step=0):
+    now = n*50*MS
+    t1 = now + 1_000_000*MS
+    t2 = t1 + (delta+forward)*MS
+    t3 = t2 + MS
+    t4 = t1 + (forward+reverse+1)*MS
+    return (n, t1+pc_step*MS, t2+pi_step*MS, t3+pi_step*MS, t4+pc_step*MS,
+            now, now+(forward+reverse+1)*MS,
+            now+(forward+500)*MS, now+(forward+501)*MS)
+
+
+def test_asymmetric_links_retain_uncertainty_and_round_trip_excludes_echo():
+    out = report(4, [probe(1, forward=4), probe(2, reverse=3),
+                     probe(3, forward=1, reverse=4), probe(4, forward=2, reverse=2)])
+    assert out['pi_minus_pc_ms'] == 0 and out['asymmetry_uncertainty_ms'] == 1
+    assert out['common_offset_ms'] == [-1.,1.]
+    assert out['rtt_ms'] == dict(min=4., median=4.5, max=5.)
+    assert not out['issues'] and not out['motion_authorized']
+    json.dumps(out, allow_nan=False)
+
+
+@pytest.mark.parametrize('delta, fault', [(-45, 'future_at_pi'), (45, 'future_at_pc')])
+def test_raw_future_survives_diagnosis(delta, fault):
+    out = report(4, [probe(n, delta=delta) for n in range(1, 5)])
+    assert out['faults'][fault] == 4 and out['pi_minus_pc_ms'] == delta
+    assert 'future, reversed or expired transmission' in out['issues']
+
+
+@pytest.mark.parametrize('side', ['pc', 'pi'])
+def test_visible_step_cancels_common_estimate(side):
+    kw = {side+'_step': 5}
+    out = report(4, [probe(1), probe(2), probe(3), probe(4, **kw)])
+    assert out['faults'][side+'_clock_jump'] == 1
+    assert out['pi_minus_pc_ms'] is None and out['common_offset_ms'] is None
+
+
+def test_delayed_echo_not_silently_dropped_or_used_to_tighten():
+    rows = [probe(n) for n in range(1, 5)] + [probe(5, reverse=200)]
+    out = report(5, rows)
+    assert out['faults']['age_ge_180ms_at_pc'] == 1
+    assert out['faults']['excluded_from_bounds'] == 1
+    assert out['common_offset_ms'] == [-1., 1.]
+
+
+def test_loss_invalid_duplicate_and_empty():
+    out = report(4, [probe(2), probe(2), probe(1), probe(8)])
+    assert out['faults']['missing'] == 2 and out['faults']['invalid'] == 1
+    assert out['faults']['reversed'] == out['faults']['duplicate'] == 1
+    assert out['pi_minus_pc_ms'] is None
+    assert report(0, [])['issues'] == ['insufficient_samples']
+    with pytest.raises(ValueError):
+        report(-1, [])
+
+
+def test_no_intersection_no_midpoint():
+    out = report(4, [probe(1), probe(2), probe(3), probe(4, delta=3)])
+    assert 'inconsistent_offset' in out['issues'] and out['pi_minus_pc_ms'] is None

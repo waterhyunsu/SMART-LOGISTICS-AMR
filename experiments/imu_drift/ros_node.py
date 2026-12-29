@@ -112,10 +112,13 @@ class ExactPairs:
         return True
 
 
-def connect(node, *, fail_on_loss=False, parked_probe=False):
+def connect(node, *, fail_on_loss=False, parked_probe=False, travel_probe=False):
     """Validate resolved topics before creating any sensor publisher."""
     if parked_probe and (not fail_on_loss or node.get_name() != 'moveit_parked_bias_probe'):
         raise ValueError('stationary inspection only')
+    if travel_probe and (parked_probe or not fail_on_loss or
+                         node.get_name() != 'moveit_travel_bias_trial'):
+        raise ValueError('separate travel trial required')
     for topic in (IMU, JOINTS, OUTPUT):
         if node.resolve_topic_name(topic) != topic:
             raise ValueError(f"Topic remapping is disabled for {topic}")
@@ -129,17 +132,25 @@ def connect(node, *, fail_on_loss=False, parked_probe=False):
     started = monotonic()
     last_health = started
 
+    emitted = False
+
     def emit(message):
-        nonlocal warned
+        nonlocal warned, emitted
+        if travel_probe and pairs.state.rate is None:
+            return  # No uncalibrated pose increments during startup.
         publisher.publish(message)
-        if pairs.last_output is None:
+        if not emitted:
             node.get_logger().info('Matched IMU and wheels, corrected stream started')
+            emitted = True
         warned = False
 
     pairs = ExactPairs(emit, lambda: node.get_clock().now().nanoseconds)
     if parked_probe:
         from .parked_bias import ParkedBias
         pairs.state = ParkedBias()
+    if travel_probe:
+        from .travel_bias import TravelBias
+        pairs.state = TravelBias()
 
     def health():
         nonlocal warned, last_health
@@ -169,16 +180,17 @@ def connect(node, *, fail_on_loss=False, parked_probe=False):
     node.create_timer(HEALTH_S, health)
 
 
-def main(args=None, *, fail_on_loss=False):
+def main(args=None, *, fail_on_loss=False, travel_probe=False):
     import rclpy
     from rclpy.executors import ExternalShutdownException
 
     rclpy.init(args=args)
     node = rclpy.create_node(
-        "moveit_imu_corrector", enable_rosout=False, start_parameter_services=False
+        "moveit_travel_bias_trial" if travel_probe else "moveit_imu_corrector",
+        enable_rosout=False, start_parameter_services=False
     )
     try:
-        connect(node, fail_on_loss=fail_on_loss)
+        connect(node, fail_on_loss=fail_on_loss, travel_probe=travel_probe)
         if fail_on_loss:
             print('MOVEIT_IMU_READY', flush=True)
         rclpy.spin(node)

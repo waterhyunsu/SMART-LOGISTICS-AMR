@@ -95,7 +95,8 @@ def test_deny_untrusted_or_missing_sources(graph, fault):
         runtime._device_sources(node, pins, process)
 
 
-@pytest.mark.parametrize('name', ['moveit_parked_bias_probe', '_NODE_NAME_UNKNOWN_', 'other'])
+@pytest.mark.parametrize('name', ['moveit_parked_bias_probe', 'moveit_travel_bias_trial',
+                                  '_NODE_NAME_UNKNOWN_', 'other'])
 def test_stationary_or_unknown_corrector_cannot_supply_motor_session(graph, name):
     node, pins, topics, process = graph
     topics['/moveit/imu_corrected'][0].node_name = name
