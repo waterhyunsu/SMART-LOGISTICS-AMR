@@ -2,6 +2,7 @@
 // the Waffle status/command subset and observe which callbacks actually run.
 #include <utility/slave.h>
 #include <vector>
+const uint8_t ID_DXL_SLAVE = 200;
 #include "wheel_transport.hpp"
 #include "wheel_status.hpp"
 #include "../continuous/driver_cycle.hpp"
@@ -58,10 +59,10 @@ static Bytes host_command() {
   return params;
 }
 
-static Bytes packet(uint8_t instruction, Bytes params) {
+static Bytes packet(uint8_t instruction, Bytes params, uint8_t id = ID_DXL_SLAVE) {
   InfoToMakeDXLPacket_t info{};
   Bytes frame(256);
-  assert(begin_make_dxl_packet(&info, 200, 2, instruction, 0, frame.data(), frame.size()) == DXL_LIB_OK);
+  assert(begin_make_dxl_packet(&info, id, 2, instruction, 0, frame.data(), frame.size()) == DXL_LIB_OK);
   assert(add_param_to_dxl_packet(&info, params.data(), params.size()) == DXL_LIB_OK);
   assert(end_make_dxl_packet(&info) == DXL_LIB_OK);
   frame.resize(info.generated_packet_length);
@@ -84,9 +85,16 @@ static Bytes status(uint8_t error = 0) {
 static std::vector<uint16_t> reads, writes;
 static int32_t axes[6]{};
 static bool reject;
+static uint32_t echo;
+static bool mismatch;
 static void receive(uint16_t addr, uint8_t &, void *) { reads.push_back(addr); }
 static void command(uint16_t addr, uint8_t &error, void *) {
   writes.push_back(addr);
+  if (addr == WheelStatus::echo_addr) {
+    if (!port.take_echo_write(mismatch ? echo + 1 : echo)) error = DXL_ERR_ACCESS;
+    assert(!port.take_echo_write(echo));  // Even a failed check consumes this frame.
+    return;
+  }
   if (addr == 150) {
     assert(axes[0] == 2 && axes[5] == 0);  // Z has not yet been applied.
     if (reject) error = DXL_ERR_ACCESS;
@@ -94,17 +102,94 @@ static void command(uint16_t addr, uint8_t &error, void *) {
   if (addr == 170) assert(axes[0] == 2 && axes[5] == -5);
 }
 
+static void echo_case(const std::string &test) {
+  assert(slave.addControlItem(WheelStatus::echo_addr, echo) == DXL_LIB_OK);
+  const auto queue = [](const Bytes &frame) {
+    usb.incoming.insert(usb.incoming.end(), frame.begin(), frame.end());
+  };
+  Bytes params{144, 0, 0x67, 0x45, 0x23, 1};
+  if (test == "echo_stuffed") params = {144, 0, 0xff, 0xff, 0xfd, 1};
+  if (test == "echo_wide_left") {
+    params[0] = 143;
+    params.insert(params.begin()+2, 0);
+  }
+  if (test == "echo_wide_right") params.push_back(0);
+  if (test == "echo_partial") params.pop_back();
+  mismatch = test == "echo_mismatch";
+  const auto id = test == "echo_broadcast" ? DXL_BROADCAST_ID :
+                  test == "echo_other_id" ? 201 : ID_DXL_SLAVE;
+  auto frame = packet(DXL_INST_WRITE, params, id);
+  if (test == "echo_stale") {
+    queue(frame);
+    assert(slave.processPacket() && port.take_tx_ok() && status().empty());
+    assert(writes.size() == 1 && echo == 0x01234567);
+    writes.clear();
+    params.push_back(0);
+    frame = packet(DXL_INST_WRITE, params);
+  }
+  if (test == "echo_crc") frame.back() ^= 1;
+  if (test == "echo_prefix") usb.incoming.push_back(0);
+  if (test == "echo_read_ahead") queue(packet(DXL_INST_READ, {112, 0, 8, 0}));
+  if (test == "echo_fragment") {
+    queue(Bytes(frame.begin(), frame.end()-1));
+    assert(slave.processPacket() && port.take_tx_ok() && !attempts && writes.empty());
+    frame = {frame.back()};
+  }
+  queue(frame);
+  if (test == "echo_queued_zero") {
+    Bytes zero(26);
+    zero[0] = 150;
+    queue(packet(DXL_INST_WRITE, zero));
+  }
+  if (test == "echo_read_ahead") {
+    assert(slave.processPacket() && port.take_tx_ok() && writes.empty());
+    assert(status().size() == 8 && usb.incoming.size() == frame.size());
+  }
+  const bool processed = slave.processPacket();
+  assert(processed == (test != "echo_broadcast") && port.take_tx_ok());
+  if (id != ID_DXL_SLAVE || test == "echo_crc") {
+    assert(!attempts && writes.empty() && !echo);
+    if (test == "echo_crc") {
+      // Ignore even a correctly framed echo directly after a decoder error.
+      queue(packet(DXL_INST_WRITE, params));
+      assert(slave.processPacket() && port.take_tx_ok());
+      assert(status(DXL_ERR_ACCESS).empty() && !echo);
+      // An ordinary completed exchange leaves a clean receive boundary.
+      queue(packet(DXL_INST_READ, {112, 0, 8, 0}));
+      assert(slave.processPacket() && port.take_tx_ok() && status().size() == 8);
+      ++params[2];
+      queue(packet(DXL_INST_WRITE, params));
+      assert(slave.processPacket() && port.take_tx_ok() && status().empty());
+      assert(echo == 0x01234568);
+    }
+  } else if (test == "echo_partial") {
+    // Slave acknowledges a write covering no complete item, without a callback.
+    assert(writes.empty() && status().empty() && !echo);
+  } else {
+    assert(writes == std::vector<uint16_t>{144});
+    const bool accepted = test == "echo_exact" || test == "echo_stuffed";
+    assert(status(accepted ? 0 : DXL_ERR_ACCESS).empty());
+    if (accepted) assert(echo == (test == "echo_stuffed" ? 0x01fdffff : 0x01234567));
+    else assert(echo == (test == "echo_stale" ? 0x01234567 : 0u));  // Restored by Slave.
+  }
+  assert(!port.take_echo_write(echo));
+}
+
 int main(int argc, char **argv) {
   assert(argc == 2);
   const std::string test(argv[1]);
   slave.begin();
-  assert(slave.setID(200));
+  assert(slave.setID(ID_DXL_SLAVE));
   WheelStatus report{WheelStatus::approved, 0x01234567};
   assert(slave.addControlItem(WheelStatus::phase_addr, report.phase) == DXL_LIB_OK);
   assert(slave.addControlItem(WheelStatus::event_addr, report.event) == DXL_LIB_OK);
   for (int i = 0; i < 6; ++i) assert(slave.addControlItem(150 + 4*i, axes[i]) == DXL_LIB_OK);
   slave.setReadCallbackFunc(receive);
   slave.setWriteCallbackFunc(command);
+  if (test.find("echo_") == 0) {
+    echo_case(test);
+    return 0;
+  }
   const auto read = packet(DXL_INST_READ, {0, 0, 174, 0});
   auto write = packet(DXL_INST_WRITE, host_command());
   const bool read_first = test == "read" || test == "queued" || test == "read_full";

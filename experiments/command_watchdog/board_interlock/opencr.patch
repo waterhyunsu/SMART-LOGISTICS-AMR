@@ -19,7 +19,13 @@
 +  dxl_slave.addControlItem(WheelStatus::phase_addr, wheel_status.phase);
 +  dxl_slave.addControlItem(WheelStatus::event_addr, wheel_status.event);
    // Items to check status of motors
-@@ -528,2 +534,3 @@
+@@ -443,2 +449,5 @@
+   // Items to control motors
++#ifdef MOVEIT_MOTOR_TIMER
++  dxl_slave.addControlItem(WheelStatus::echo_addr, wheel_echo_word);
++#endif
+   dxl_slave.addControlItem(ADDR_MOTOR_CONNECT, control_items.is_connect_motors);
+@@ -528,2 +537,3 @@
    dxl_slave.setWriteCallbackFunc(dxl_slave_write_callback_func);
 +  dxl_slave.setReadCallbackFunc(wheel_status_read);
 
@@ -111,7 +117,7 @@
    static uint32_t pre_time;
 -  int16_t current_l, current_r;
 
-@@ -743,14 +792,37 @@
+@@ -743,14 +792,44 @@
 
 -    uint32_t pre_time_dxl;
 -
@@ -126,6 +132,13 @@
 -
 -      control_items.motor_torque_enable_state = motor_driver.get_torque();
 +    if (get_connection_state_with_motors()) {
++#ifdef MOVEIT_MOTOR_TIMER
++      // A long sensor call must not refresh an expired motor lease.
++      if (!wheel_stop_ready() || (wheels_armed && !enforce_wheel_guard(millis()))) {
++        fail_wheel_bus();
++        return;
++      }
++#endif
 +      WheelReading pair[2]{};
 +      const uint32_t started = millis();
 +      if (!read_wheel_feedback(pair)) {
@@ -161,10 +174,17 @@
 +        lock_wheels();
 +      }
      }
-@@ -784,2 +856,24 @@
+@@ -784,2 +859,31 @@
 
 +  // Waffle only. Do not start blocking calibration, profile, test or
 +  // manipulator operations from this command channel.
++#ifdef MOVEIT_MOTOR_TIMER
++  if (item_addr == WheelStatus::echo_addr) {
++    if (receive_wheel_echo()) stopped.echo_received = true;
++    else { lock_wheels(); dxl_err_code = DXL_ERR_ACCESS; }
++    return;
++  }
++#endif
 +  if (item_addr == ADDR_HEARTBEAT) return;
 +  if (item_addr == ADDR_MOTOR_TORQUE && !control_items.motor_torque_enable_state) {
 +    lock_wheels();

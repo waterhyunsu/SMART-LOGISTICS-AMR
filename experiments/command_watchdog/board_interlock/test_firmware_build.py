@@ -44,6 +44,13 @@ def test_stock_or_wrong_deps_cannot_pass(tmp_path):
     with dest.open('a') as stream:
         stream.write(f' {core / "wheel_buttons.hpp"}')
     verify_dependencies(dest, core, dxl, buttons=True)
+    timer_deps = deps + [core / x for x in (*TRIAL_HEADERS, 'motor_timer_setup.hpp')]
+    for missing in [*TRIAL_HEADERS, 'motor_timer_setup.hpp']:
+        dest.write_text('test.o: ' + ' '.join(str(x) for x in timer_deps if x.name != missing))
+        with pytest.raises(ValueError):
+            verify_dependencies(dest, core, dxl, timer=True)
+    dest.write_text('test.o: ' + ' '.join(map(str, timer_deps)))
+    verify_dependencies(dest, core, dxl, timer=True)
     other.write_text(f'motor.o: /wrong/turtlebot3_motor_driver.cpp {header} {deps[-2]}')
     with pytest.raises(ValueError):
         verify_dependencies(dest, core, dxl)

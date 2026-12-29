@@ -29,6 +29,11 @@ def compile_probe(folder, variant):
         flags.append('-DPINNED_MOTOR')
     if variant == 'TRIAL69':
         flags = ['-std=c++17', '-DCANDIDATE', '-DHOST69', '-DMOVEIT_BUS_TRIAL']
+    if variant == 'TIMER69':
+        flags = ['-std=c++17', '-DCANDIDATE', '-DHOST69', '-DMOVEIT_BUS_TRIAL',
+                 '-DMOVEIT_MOTOR_TIMER']
+    if variant == 'TIMER_PROBE':
+        flags.extend(['-DCANDIDATE', '-DMOVEIT_MOTOR_TIMER', '-DMOVEIT_BUS_TRIAL'])
     if variant == 'BUTTON_TRIAL':
         flags.append('-DMOVEIT_BUTTON_TRIAL')
     if variant in ('BUS_TRIAL', 'BUTTON_TRIAL'):
@@ -288,3 +293,32 @@ def button_trial(probes):
 ])
 def test_onboard_buttons(button_trial, case):
     subprocess.run([button_trial, case], timeout=3, check=True)
+
+
+@pytest.fixture(scope='module')
+def timer_probe(probes):
+    return compile_probe(probes[1].parent, 'TIMER_PROBE')
+
+
+@pytest.mark.parametrize('case', [
+    'existing', 'wrong_model', 'tripped', 'asymmetric', 'button_at_boot', 'ignore_timer',
+    'moving_boot', 'no_echo', 'partial', 'unread', 'wrong_echo', 'stale', 'unframed',
+    'no_review_zero', 'no_review_beat', 'tx_loss', 'ack_loss', 'button', 'replay',
+    'early_move', 'silent', 'heartbeat_only', 'timer_lost', 'bad_feedback', 'wrap',
+    'ignored_stop', 'failed_stop', 'pending_write', 'bad_reply_level',
+])
+def test_timer_cutoff(timer_probe, case):
+    subprocess.run([timer_probe, case], timeout=3, check=True)
+
+
+@pytest.fixture(scope='module')
+def timer69(probes):
+    return compile_probe(probes[1].parent, 'TIMER69')
+
+
+@pytest.mark.parametrize('case', [
+    'normal_stop', 'missing_echo', 'altered_echo', 'heartbeat_only', 'host_loss',
+    'echo_ack_loss', 'missing_review', 'early_motion', 'replayed_token', 'lost_timer',
+])
+def test_timer69(timer69, case):
+    subprocess.run([timer69, case], timeout=3, check=True)

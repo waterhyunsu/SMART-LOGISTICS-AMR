@@ -58,6 +58,11 @@ static bool read_wheel_feedback(WheelReading (&wheels)[2])
 
 #ifdef MOVEIT_BUS_TRIAL
 #include "wheel_fault.hpp"
+#ifdef MOVEIT_MOTOR_TIMER
+static bool timer_start_permitted() {
+  return !bus_fault.latched() && !getPushButton() && get_connection_state_with_motors();
+}
+#endif
 #endif
 
 // Verify physical readback immediately, before any lengthy IMU calibration.
@@ -69,7 +74,9 @@ static inline bool check_wheel_reset(bool initialized)
       read_wheel_feedback(pair) && !pair[0].goal && !pair[1].goal &&
       !pair[0].velocity && !pair[1].velocity) return true;
   motor_driver.set_torque(false);
+#ifndef MOVEIT_MOTOR_TIMER
   motor_driver.control_motors(p_tb3_model_info->wheel_separation, 0, 0, sent_wheel_goal);
+#endif
 #ifdef MOVEIT_BUS_TRIAL
   fail_wheel_bus(true);
 #endif
@@ -80,6 +87,16 @@ static inline bool check_wheel_reset(bool initialized)
 // startup, a host torque-off, or lost torque cannot initiate a retry.
 static bool qualify_wheel_torque()
 {
+#ifdef MOVEIT_MOTOR_TIMER
+  // A previous calibration can take seconds. Recheck the physical pair.
+  WheelReading parked[2]{};
+  if (!timer_start_permitted() || !verify_wheel_torque(false) || !read_wheel_feedback(parked) ||
+      parked[0].goal || parked[1].goal || parked[0].velocity || parked[1].velocity) return false;
+  timer_sample_at = millis();
+  timer_verified = motor_timer::prepare(motor_driver.getDxl(), wheel_reply,
+                                       trial_time, timer_start_permitted);
+  if (!wheel_stop_ready()) return false;
+#endif
 #ifdef MOVEIT_BUS_TRIAL
   if (!wheel_stop_ready() || getPushButton() || bus_fault.latched() ||
       !trial_watchdog(wheel_watchdog::Check::torque_off)) return false;
@@ -95,6 +112,10 @@ static bool qualify_wheel_torque()
     if (!wheel_stop_ready() || getPushButton() || !read_wheel_feedback(pair) ||
         !stationary_window(window, pair[0], pair[1])) return false;
   }
+#ifdef MOVEIT_MOTOR_TIMER
+  // Reconfirm both timers before the only torque-on transition.
+  if (!trial_watchdog(wheel_watchdog::Check::torque_off)) return false;
+#endif
   if (!wheel_stop_ready() || getPushButton() || millis() - first_zero >= WHEEL_COMMAND_TIMEOUT_MS ||
       !motor_driver.set_torque(true)) return false;
   const uint32_t started = millis();
@@ -117,8 +138,10 @@ static void begin_wheel_torque(bool reset_ok)
   if (!wheel_torque_authorized) {
     motor_driver.set_torque(false);
     require_wheel_stop_readback();
+#ifndef MOVEIT_MOTOR_TIMER
     record_wheel_output(motor_driver.control_motors(
         p_tb3_model_info->wheel_separation, 0, 0, sent_wheel_goal));
+#endif
 #ifdef MOVEIT_BUS_TRIAL
     fail_wheel_bus(true);
 #endif

@@ -86,7 +86,20 @@ def stage(src, dest, hardware=False):
     if (!guard_fault && healthy() && !transmit(device_.id, 19, 1, &count, nullptr)) {
       guard_fault = true;
     }
-  }''')
+  }
+#ifdef MOVEIT_MOTOR_TIMER
+  template<typename Healthy>
+  bool echo_if(Healthy healthy, uint32_t event) {
+    std::lock_guard<std::mutex> lock(sdk_mutex_);
+    if (guard_fault || !event || !healthy()) return false;
+    uint8_t data[4];
+    for (unsigned i = 0; i < sizeof(data); ++i)
+      data[i] = static_cast<uint8_t>(event >> (8 * i));
+    const bool ok = transmit(device_.id, 144, sizeof(data), data, nullptr);
+    if (!ok) guard_fault = true;
+    return ok;
+  }
+#endif''')
     replace(sdk, '  bool write_register(', '''  bool transmit(uint8_t, uint16_t, uint16_t, uint8_t *, const char **);
   bool write_register(''')
     cpp = dest/'src/dynamixel_sdk_wrapper.cpp'

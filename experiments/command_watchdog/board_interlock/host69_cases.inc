@@ -20,6 +20,23 @@ struct Board {
   static inline int32_t linear, angular;
   static inline bool accepted;
   unsigned denials = 0;
+#ifdef TIMER69
+  static inline bool valid_echo;
+  unsigned echoes = 0;
+  std::string fault;
+  template<class Healthy> bool echo_if(Healthy healthy, uint32_t event) {
+    if (!healthy() || fault=="missing_echo") return false;
+    ++echoes;
+    if (fault=="echo_ack_loss") port_dxl_slave.tx_ok=false;
+    wheel_echo_word = event + (fault=="altered_echo");
+    step(now+1, [] {
+      uint8_t error=0;
+      dxl_slave_write_callback_func(WheelStatus::echo_addr, error, nullptr);
+      valid_echo=!error;
+    });
+    return valid_echo && fault!="echo_ack_loss";
+  }
+#endif
 
   template<class Select> bool write_guarded(Select select) {
     uint8_t packet[24]{};
@@ -99,6 +116,10 @@ struct Trial {
       step(now + 1);  // Next board loop recognizes the new counter.
       beat_sent = true;
       if (guarded) grant.acknowledged(clock().wall);
+#ifdef TIMER69
+      if (!grant.echo_if(board,[&]{return !driver.written().linear && !driver.written().angular;}))
+        return false;
+#endif
     }
     return true;
   }
@@ -348,4 +369,59 @@ void check(const std::string &test) {
   assert_locked();
   assert(!motor_driver.moving);
 }
+#ifdef TIMER69
+// Owner approval is injected only at tick 6. The Waffle owns all transitions
+// from the physical stop window through the first motion and timeout.
+void check_timer(const std::string &test) {
+  now = UINT32_MAX - 79;
+  motor_driver.torque=false;
+  motor_driver.ticks[0]=motor_driver.ticks[1]=0;
+  begin_wheel_torque(check_wheel_reset(true));
+  assert(wheel_torque_authorized && now==0 && motor_driver.timer_writes==1);
+  Trial trial;
+  trial.guarded=true;
+  trial.board.fault=test;
+  for (unsigned seq=1; seq<=10; ++seq) {
+    sample(seq*40-20);
+    assert(trial.tick(seq));
+    assert(!wheels_armed && !motor_driver.motion_attempts && !trial.board.echoes);
+  }
+  sample(420);
+  assert(stopped.review && !wheels_armed);
+  if (test=="missing_review") trial.injected=WheelStatus{WheelStatus::approved,1};
+  if (test=="early_motion" || test=="missing_review" || test=="missing_echo" ||
+      test=="altered_echo" || test=="echo_ack_loss") {
+    assert(!trial.tick(11, test=="early_motion"));
+    step(now+100);
+    assert_locked();
+    assert(!motor_driver.motion_attempts);
+    return;
+  }
+  assert(trial.tick(11) && trial.board.echoes==1);
+  assert(trial.observed.phase==WheelStatus::awaiting_echo && wheels_armed);
+  if (test=="replayed_token") {
+    assert(!trial.board.echo_if([]{return true;}, trial.observed.event));
+    assert_locked();
+    return;
+  }
+  sample(460);
+  assert(trial.tick(12) && trial.observed.phase==WheelStatus::approved);
+  assert(stopped.post_approval_zero && !motor_driver.motion_attempts);
+  sample(500);
+  assert(trial.tick(13,true) && trial.observed.phase==WheelStatus::ready);
+  assert(motor_driver.moving && trial.board.echoes==1);
+  if (test=="normal_stop") {
+    trial.stop(true,false);
+    assert(motor_driver.port_open && !motor_driver.moving && !unconfirmed_stop);
+    return;
+  }
+  if (test=="lost_timer") motor_driver.ticks[1]=0;
+  for (int i=1; i<=6; ++i) {
+    if (test=="heartbeat_only") step(520+20*i, []{++control_items.heart_beat;});
+    else sample(520+20*i);
+  }
+  assert_locked();
+  assert(!motor_driver.port_open && !motor_driver.moving);
+}
+#endif
 }  // namespace host69

@@ -1,8 +1,11 @@
-// Extra constraints for the offline XM430 build only. The independent-stop
-// input stays mandatory. This code never sets or clears a motor watchdog.
+// Both trials and the timer build stop motor traffic on terminal fault.
+// Motor-side communication timeout is distinct from physical power removal.
 #pragma once
 #include "bus_stop.hpp"
 #include "fault_bus.hpp"
+#ifdef MOVEIT_MOTOR_TIMER
+#include "motor_timer_setup.hpp"
+#endif
 
 static bus_stop::Stop bus_fault;
 static fault_bus::Silence bus_closed;
@@ -15,7 +18,12 @@ struct TrialReader {
         (!active || enforce_wheel_guard(millis()));
   }
   bool syncRead(ParamForSyncReadInst_t &query, RecvInfoFromStatusInst_t &reply, uint32_t timeout) {
-    return eligible() && motor_driver.getDxl().syncRead(query, reply, timeout) && eligible();
+    if (!eligible() || !motor_driver.getDxl().syncRead(query, reply, timeout) || !eligible())
+      return false;
+#ifdef MOVEIT_MOTOR_TIMER
+    if (query.addr == 64 && !motor_timer::status_ready(reply)) return false;
+#endif
+    return true;
   }
 };
 static uint32_t trial_time() { return millis(); }
@@ -26,8 +34,13 @@ static bool trial_watchdog(wheel_watchdog::Check check)
   TrialReader reader{wheels_armed};
   const auto report = wheel_watchdog::inspect(reader, wheel_reply,
       trial_time, 1, WheelStatus::timeout_ms / 20U, check);
-  return check == wheel_watchdog::Check::torque_off ?
+  const bool ok = check == wheel_watchdog::Check::torque_off ?
       report.result == wheel_watchdog::Result::preflight : report.fresh(millis(), 1);
+#ifdef MOVEIT_MOTOR_TIMER
+  timer_verified = ok;
+  if (ok) timer_sample_at = report.started_ms;
+#endif
+  return ok;
 }
 
 // Terminal fault. Revoke before any I/O. The owner of the independent cut must
@@ -35,6 +48,9 @@ static bool trial_watchdog(wheel_watchdog::Check check)
 // at zero, at most one later observation. Even reads refresh the wheel timers.
 static void service_failed_bus()
 {
+#ifdef MOVEIT_MOTOR_TIMER
+  timer_verified = false;
+#endif
   wheel_torque_authorized = false;
   lock_wheels();
   require_wheel_stop_readback();

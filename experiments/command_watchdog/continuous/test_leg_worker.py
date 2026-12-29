@@ -211,8 +211,8 @@ def sdk_build(tmp_path_factory):
         sdk = Path(os.environ['DXL_CPP']).resolve()
         lib = sdk/'build/linux64'
         library = [f'-L{lib}', f'-Wl,-rpath,{lib}', '-ldxl_x64_cpp']
-    return lambda source: compile_test(
-        tmp_path_factory.mktemp('sdk_bin'), source, '-DMOVEIT_SDK_PTY', *jazzy(),
+    return lambda source, *flags: compile_test(
+        tmp_path_factory.mktemp('sdk_bin'), source, '-DMOVEIT_SDK_PTY', *flags, *jazzy(),
         f'-I{driver}/include', f'-isystem{sdk}/include',
         link=[driver/'src/dynamixel_sdk_wrapper.cpp', *library, '-L/opt/ros/jazzy/lib', '-lrcutils'])
 
@@ -220,6 +220,101 @@ def sdk_build(tmp_path_factory):
 @pytest.fixture(scope='module')
 def staged_worker(sdk_build):
     return sdk_build('leg_worker_test.cpp')
+
+
+@pytest.fixture(scope='module')
+def timer_worker(sdk_build):
+    return sdk_build('leg_worker_test.cpp', '-DMOVEIT_MOTOR_TIMER')
+
+
+@pytest.mark.parametrize('case', [
+    'ok', 'unapproved', 'early', 'foreign', 'residual', 'reconnect', 'stop', 'queued',
+    'zero-loss', 'echo-loss', 'repeat', 'wrong-id', 'post-zero-loss', 'bench',
+])
+def test_timer_echo(timer_worker, case):
+    """Exercise the REAL policy in the PTY-only binary with synthetic observations."""
+    from experiments.command_watchdog.mock_opencr import MockOpenCR
+    from experiments.classroom_prep.real_field.budget_bench import estimate
+
+    event = 0xfedcba98
+    writes = []
+    host, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+
+    class TimerBoard(MockOpenCR):
+        def _handle(self, instruction, params):
+            seq = len(self.wheels)
+            if instruction == 2:
+                seq += 1
+                phase = {8: 7, 9: 1, 10: 2}.get(seq, 0)
+                if seq == 8 and case == 'foreign':
+                    phase = 1
+                if seq == 9 and case == 'repeat':
+                    phase = 7
+                number = event - int(seq == 9 and case == 'wrong-id')
+                struct.pack_into('<II', self._memory, 112, 0x4d570200 + phase,
+                                 number if phase else 0)
+                if seq == 8 and case == 'residual':
+                    self._memory[173] = 1
+                if seq == 8 and case == 'reconnect':
+                    self._memory[19] ^= 1
+                if (seq, case) in ((8, 'zero-loss'), (9, 'post-zero-loss')):
+                    self.drop_next_stop_ack = True
+            if instruction == 3:
+                address = struct.unpack_from('<H', params)[0]
+                writes.append((seq, address, params[2:]))
+                if seq == 8 and case == 'queued' and address == 19:
+                    host.sendall(b'revoke')
+                if address == 144 and case == 'echo-loss':
+                    return None
+            return super()._handle(instruction, params)
+
+    mode = 'BENCH' if case == 'bench' else 'REAL'
+    goal, plan, gid = '01'+'00'*15, '02'+'00'*15, (b'n'*16).hex()
+    distance, duration = estimate(1.2)
+    echoed = case in ('ok', 'echo-loss', 'repeat', 'wrong-id', 'post-zero-loss')
+    with TimerBoard() as board, host, child, subprocess.Popen(
+            [timer_worker, 'echo-'+case], stdin=board._slave, stdout=child) as proc:
+        child.close()
+        host.settimeout(2.)
+
+        def request(msg):
+            host.sendall(msg.encode())
+            return host.recv(512).decode()
+
+        bind = f'bind {mode} {goal} {gid} {plan} synthetic 1.2 {distance} {duration}'
+        assert request(bind) == f'bound {mode}'
+        if mode == 'REAL':
+            assert request('preflight 1') == 'ready'
+        last = 10 if case == 'ok' else 9 if echoed and case != 'echo-loss' else 8
+        for seq in range(1, last+1):
+            if seq == 8 and case == 'stop':
+                host.sendall(b'revoke')
+            time.sleep(.02)
+            reply = request(f'stop {seq}' if seq == 8 and case == 'stop' else
+                            f'tick {seq} {time.monotonic_ns()} 1.2')
+            if seq == last and case not in ('ok', 'bench'):
+                assert not reply
+            else:
+                assert reply.startswith(f'pending {seq} ')
+        if case == 'ok':
+            host.sendall(b'revoke')
+            for seq in range(11, 38):
+                time.sleep(.02)
+                assert request(f'stop {seq}')
+            assert request('release 37') == 'released'
+        elif case == 'bench':
+            host.shutdown(socket.SHUT_WR)
+        assert proc.wait(timeout=2) == (0 if case == 'ok' else 3)
+        assert all(addr in (19, 144, 150) for _, addr, _ in writes)
+        assert [(seq, data) for seq, addr, data in writes if addr == 144] == (
+            [(8, struct.pack('<I', event))] if echoed else [])
+        if echoed:
+            assert [(addr, data) for seq, addr, data in writes if seq == 8][:3] == [
+                (150, bytes(24)), (19, b'\x03'), (144, struct.pack('<I', event))]
+        assert [seq for seq, addr, data in writes if addr == 150 and any(data)] == (
+            [10] if case == 'ok' else [])
+        if case == 'unapproved':
+            assert not board.heartbeats
 
 
 def test_stationary_link(sdk_build):

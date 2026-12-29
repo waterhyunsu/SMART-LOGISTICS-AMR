@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 struct WheelStatus {
-  static constexpr uint16_t phase_addr = 112, event_addr = 116;
+  static constexpr uint16_t phase_addr = 112, event_addr = 116, echo_addr = 144;
   static constexpr uint32_t timeout_ms = 100;
   enum : uint32_t {
     locked = 0x4d570200,  // MW, protocol 2, phase 0
@@ -14,7 +14,8 @@ struct WheelStatus {
     commanded,            // Nonzero accepted, not proof of physical motion
     inhibited,            // Missing independent stop input. Cannot arm.
     stopping,             // Disarmed, pending fresh zero goal readback from both motors.
-    reviewing             // SW1 held while locked, no approval or motion.
+    reviewing,            // SW1 held while locked, no approval or motion.
+    awaiting_echo         // Locked. Only the owner of an approved zero stream may reply.
   };
   uint32_t phase, event;
 };

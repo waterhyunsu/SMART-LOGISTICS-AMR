@@ -30,22 +30,25 @@ def _require(depfile, required):
         raise ValueError('missing candidate or pinned driver dependencies')
 
 
-def verify_dependencies(depfile, core, dxl, exercise=False, buttons=False):
+def verify_dependencies(depfile, core, dxl, exercise=False, buttons=False, timer=False):
     motor = core.parents[1] / 'include/turtlebot3/turtlebot3_motor_driver.h'
     shared = [dxl / 'src/Dynamixel2Arduino.h', motor]
     required = [core / name for name in ('turtlebot3.cpp', *HEADERS)]
     if buttons:
         required.append(core / 'wheel_buttons.hpp')
-    if exercise or buttons:
+    if timer:
+        required.append(core / 'motor_timer_setup.hpp')
+    if exercise or buttons or timer:
         required.extend(core / name for name in TRIAL_HEADERS)
+    if exercise or buttons:
         required.append(core / 'inert_inputs.hpp')
     _require(depfile, required + shared)
     _require(depfile.with_name('turtlebot3_motor_driver.cpp.d'),
              [core / 'turtlebot3_motor_driver.cpp', *shared])
 
 
-def build(opencr, dxl, out, cli, gcc, exercise=False, buttons=False):
-    if exercise and buttons:
+def build(opencr, dxl, out, cli, gcc, exercise=False, buttons=False, timer=False):
+    if sum((exercise, buttons, timer)) > 1:
         raise ValueError('choose one trial input')
     check_source(opencr, OPENCR)
     check_source(dxl, DYNAMIXEL)
@@ -68,7 +71,13 @@ def build(opencr, dxl, out, cli, gcc, exercise=False, buttons=False):
                    cwd=library, check=True)
     if buttons:
         shutil.copyfile(HERE / 'wheel_buttons.hpp', core / 'wheel_buttons.hpp')
-    for name in HEADERS + (TRIAL_HEADERS if exercise or buttons else ()):
+    if timer:
+        shutil.copyfile(HERE / 'motor_timer_setup.hpp', core / 'motor_timer_setup.hpp')
+        for file in ('turtlebot3.cpp', 'turtlebot3_motor_driver.cpp'):
+            source = core / file
+            source.write_text('#define MOVEIT_BUS_TRIAL\n#define MOVEIT_MOTOR_TIMER\n'
+                              + source.read_text())
+    for name in HEADERS + (TRIAL_HEADERS if exercise or buttons or timer else ()):
         shutil.copyfile(HERE / name, core / name)
     if exercise or buttons:
         # The monitor has no writer on either offline image. A button
@@ -92,7 +101,7 @@ def build(opencr, dxl, out, cli, gcc, exercise=False, buttons=False):
         '--build-path', dest, '--library', library, '--library', dxl, sketch,
     ], cwd=out, env=dict(os.environ, ARDUINO_DIRECTORIES_USER=str(user)), check=True)
     dependency, = dest.glob('libraries/**/turtlebot3.cpp.d')
-    verify_dependencies(dependency, core, dxl, exercise, buttons)
+    verify_dependencies(dependency, core, dxl, exercise, buttons, timer)
     binary = dest / 'turtlebot3_waffle.ino.elf'
     nm = gcc / 'bin/arm-none-eabi-nm'
     if subprocess.check_output([nm, '-u', binary], text=True).strip():
@@ -106,6 +115,8 @@ def main():
     parser.add_argument('dxl', type=Path)
     parser.add_argument('out', type=Path, help='new private folder outside the checkouts')
     trial = parser.add_mutually_exclusive_group()
+    trial.add_argument('--motor-timer', action='store_true',
+                       help='build guarded XM430 timer and explicit host approval, no upload')
     trial.add_argument('--button-trial', action='store_true',
                        help='compile SW1/SW2 inputs with an inert independent stop, offline only')
     trial.add_argument('--exercise-input', action='store_true',
@@ -117,7 +128,7 @@ def main():
     try:
         build(args.opencr.resolve(), args.dxl.resolve(), args.out.resolve(),
               str(Path(cli).resolve()) if cli else args.cli, args.gcc.resolve(),
-              args.exercise_input, args.button_trial)
+              args.exercise_input, args.button_trial, args.motor_timer)
     except ValueError as exc:
         parser.error(str(exc))
 

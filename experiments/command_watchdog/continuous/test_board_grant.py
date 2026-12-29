@@ -92,6 +92,7 @@ int main() {
   assert(!BoardGrant::locked(review));
   assert(!accepts(grant,review));
   assert(accepts(grant,locked));
+  assert(!accepts(grant,{WheelStatus::awaiting_echo,1}));
 #ifndef MOVEIT_BUTTON_TRIAL
   assert(!accepts(grant,review));
 #else
@@ -137,3 +138,123 @@ int main() {
 }
 ''')
         subprocess.run([binary], cwd=tmp_path, check=True)
+
+
+def test_motor_timer_requires_a_single_fresh_echo_and_separate_zero_ack(tmp_path):
+    binary = tmp_path / 'timer'
+    subprocess.run([
+        'g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-DMOVEIT_MOTOR_TIMER', '-I',
+        str(Path(__file__).resolve().parent), '-x', 'c++', '-', '-o', str(binary),
+    ], text=True, check=True, input=r'''
+#include "board_grant.hpp"
+#include <cassert>
+using namespace moveit_guard::continuous;
+constexpr uint32_t id=0xfedcba98u;
+struct SDK {
+  int calls=0;
+  bool success=true;
+  template<class Healthy> bool echo_if(Healthy healthy, uint32_t value) {
+    assert(value==id);
+    ++calls;
+    return healthy() && success;
+  }
+};
+int main() {
+  static_assert(WheelStatus::echo_addr==144 && WheelStatus::awaiting_echo==0x4d570207);
+  const WheelStatus locked{WheelStatus::locked,0}, ask{WheelStatus::awaiting_echo,id},
+    approved{WheelStatus::approved,id}, ready{WheelStatus::ready,id};
+  BoardGrant g;
+  SDK sdk;
+  Input in{};
+  in.sample=Sample{};
+  in.command=Twist{};
+  in.active=true;
+  auto accepts=[&](BoardGrant & grant, WheelStatus status, int ms, bool beat=true,
+                   bool stop=false, bool confirmed=false, int delay=0) {
+    in.sample->board_ms=ms;
+    in.sample->read_at=ms*1000000LL;
+    try {
+      grant.check(status,beat,in,in.sample->read_at+delay*1000000LL,stop,confirmed);
+      return true;
+    } catch (const std::invalid_argument &) {return false;}
+  };
+  auto healthy=[] {return true;};
+  assert(!accepts(g,ask,10));
+  assert(accepts(g,locked,10));
+  assert(!accepts(g,ask,20));  // Previous locked write not acknowledged.
+  g.acknowledged(10);
+  assert(g.echo_if(sdk,healthy) && !sdk.calls);
+  assert(!accepts(g,approved,20));
+  assert(!accepts(g,ask,20,false));
+  auto stopping=g;
+  assert(!accepts(stopping,ask,20,true,true));
+  assert(!accepts(g,ask,20,true,false,true));
+  assert(!accepts(g,{WheelStatus::awaiting_echo,0},20));
+  in.active=false;
+  assert(!accepts(g,ask,20));
+  in.active=true;
+  auto interrupted=g;
+  assert(accepts(interrupted,locked,15,false));
+  assert(!accepts(interrupted,ask,20));
+  in.manual=Approval{};
+  assert(!accepts(g,ask,20));
+  in.manual.reset();
+  for (auto & wheel : in.sample->velocity) {
+    wheel=-1;
+    assert(!accepts(g,ask,20));
+    wheel=0;
+  }
+  for (auto axis : {&Twist::linear,&Twist::angular,&Twist::linear_y,
+                    &Twist::linear_z,&Twist::angular_x,&Twist::angular_y}) {
+    (*in.command).*axis=.01;
+    assert(!accepts(g,ask,20));
+    (*in.command).*axis=0;
+  }
+  auto late=g;
+  assert(!accepts(late,ask,20,true,false,false,100));
+  assert(accepts(g,ask,20));
+  auto no_ack=g;
+  assert(!no_ack.echo_if(sdk,healthy) && !sdk.calls);
+  assert(!accepts(no_ack,approved,40));
+  g.acknowledged(21);
+  assert(!accepts(g,approved,40));
+  auto veto=g;
+  assert(!veto.echo_if(sdk,[] {return false;}));
+  assert(!veto.echo_if(sdk,healthy) && sdk.calls==1);
+  assert(!accepts(veto,approved,40));
+  auto lost=g;
+  sdk.success=false;
+  assert(!lost.echo_if(sdk,healthy));
+  sdk.success=true;
+  assert(!lost.echo_if(sdk,healthy) && sdk.calls==2);
+  assert(!accepts(lost,approved,40));
+  assert(g.echo_if(sdk,healthy) && sdk.calls==3);
+  assert(!g.echo_if(sdk,healthy) && sdk.calls==3);
+  assert(!accepts(g,approved,20));
+  assert(!accepts(g,ask,40));
+  assert(!accepts(g,ready,40));
+  assert(!accepts(g,locked,40));
+  assert(!accepts(g,{WheelStatus::approved,id-1},40));
+  assert(!accepts(g,approved,120));
+  assert(!accepts(g,approved,40,true,false,false,80));
+  assert(accepts(g,approved,40));
+  assert(!accepts(g,ready,60));  // Echo-cycle zero is not a post-grant zero.
+  g.acknowledged(42);
+  assert(g.echo_if(sdk,healthy) && sdk.calls==3);
+  assert(!accepts(g,approved,60));
+  assert(!accepts(g,ask,60));
+  assert(accepts(g,ready,60));
+  in.command->linear=.03;
+  in.command->stamp=42;
+  assert(!accepts(g,ready,80));
+  in.command->stamp=43;
+  assert(accepts(g,ready,80));
+  assert(accepts(g,{WheelStatus::commanded,id},100));
+  assert(!accepts(g,ask,120));
+  in.command.reset();
+  assert(accepts(g,locked,140,true,true));
+  assert(!accepts(g,ask,160));
+  assert(sdk.calls==3);
+}
+''')
+    subprocess.run([binary], cwd=tmp_path, check=True)

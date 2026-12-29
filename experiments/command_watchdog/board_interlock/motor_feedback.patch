@@ -8,7 +8,7 @@
 
 --- a/src/turtlebot3/turtlebot3_motor_driver.cpp
 +++ b/src/turtlebot3/turtlebot3_motor_driver.cpp
-@@ -73,6 +73,7 @@
+@@ -73,6 +73,12 @@
 
 -  // Enable Dynamixel Torque
 -  set_torque(true);
@@ -17,8 +17,13 @@
 +  // No torque-on before the Waffle boot interlock. Try both writes even
 +  // if one fails: the motor power supply may have survived a board reset.
 +  const bool disabled = set_torque(false);
++#ifdef MOVEIT_MOTOR_TIMER
++  // No goal until model and torque-on-by-goal mode have been verified.
++  return disabled;
++#else
 +  const bool cleared = write_velocity(0, 0);
 +  return disabled && cleared;
++#endif
  }
 @@ -221,3 +222,4 @@
 

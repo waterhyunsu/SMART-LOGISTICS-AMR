@@ -1,11 +1,22 @@
 // Review candidate for the Waffle ROS 2 core. Include after "control_items".
-// All hooks run serially in the board loop. No DXL register grants permission.
+// All hooks run serially. A register write alone cannot authorize motion.
 #pragma once
 #include "wheel_status.hpp"
 
 // No physical wiring or polarity has been approved. A board-local adapter
 // must supply two live levels. Neither input is a host-writable register.
-#ifdef MOVEIT_WHEEL_INPUT_HEADER
+#ifdef MOVEIT_MOTOR_TIMER
+#if !defined(MOVEIT_BUS_TRIAL) || defined(MOVEIT_WHEEL_INPUT_HEADER) || defined(MOVEIT_BUTTON_TRIAL)
+#error "Select exactly one source of stop readiness and approval"
+#endif
+// Verified motor-side communication timeout, not an external power cutoff.
+static bool timer_verified;
+static uint32_t timer_sample_at;
+static bool wheel_stop_ready() {
+  return timer_verified && millis() - timer_sample_at < WheelStatus::timeout_ms;
+}
+static uint32_t wheel_echo_word;
+#elif defined(MOVEIT_WHEEL_INPUT_HEADER)
 #include MOVEIT_WHEEL_INPUT_HEADER
 #else
 static bool wheel_stop_ready() { return false; }
@@ -46,6 +57,9 @@ struct WheelStop {
   uint64_t review;
   uint32_t requested_at, approved_at;
   bool approval_read, post_approval_zero;
+#ifdef MOVEIT_MOTOR_TIMER
+  bool review_read, review_zero, review_beat, echo_received;
+#endif
 };
 static WheelStop stopped;
 
@@ -106,6 +120,9 @@ static void lock_wheels()
   observed_heartbeat = control_items.heart_beat;
   pending_axes = WheelPacket{};
   stopped = WheelStop{};
+#ifdef MOVEIT_MOTOR_TIMER
+  wheel_echo_word = 0;
+#endif
   clear_wheel_goals();
 }
 
@@ -116,6 +133,9 @@ static bool enforce_wheel_guard(uint32_t now)
   const bool changed = control_items.heart_beat != observed_heartbeat;
   observed_heartbeat = control_items.heart_beat;
   if (!wheel_torque_authorized || !wheel_stop_ready() || wheel_button_veto() ||
+#ifdef MOVEIT_MOTOR_TIMER
+      ((wheels_armed || stopped.linked) && now - heartbeat_at_ms >= WHEEL_COMMAND_TIMEOUT_MS) ||
+#endif
       (wheels_armed && (now - last_feedback_at >= WHEEL_COMMAND_TIMEOUT_MS ||
                         now - last_output_at >= WHEEL_COMMAND_TIMEOUT_MS)) ||
       !get_connection_state_with_ros2_node() || !get_connection_state_with_motors() ||
@@ -139,9 +159,17 @@ static bool enforce_wheel_guard(uint32_t now)
   if (changed) {
     heartbeat_at_ms = now;
     if (!wheels_armed) stopped.linked = true;
+#ifdef MOVEIT_MOTOR_TIMER
+    if (stopped.review_zero) stopped.review_beat = true;
+#endif
   }
-  if (stopped.review && now - stopped.requested_at >= WHEEL_COMMAND_TIMEOUT_MS)
+  if (stopped.review && now - stopped.requested_at >= WHEEL_COMMAND_TIMEOUT_MS) {
+#ifdef MOVEIT_MOTOR_TIMER
+    lock_wheels();  // An expired request cannot roll into a replacement.
+#else
     stopped.review = 0;
+#endif
+  }
   return wheels_armed;
 }
 
@@ -157,6 +185,13 @@ static bool accept_axis_write(WheelAxis axis, int32_t value, uint8_t &error)
       error = DXL_ERR_ACCESS;
       return false;
     }
+#ifdef MOVEIT_MOTOR_TIMER
+    if (stopped.review_read) {
+      bool &axis_seen = linear ? pending_axes.linear : pending_axes.angular;
+      if (axis_seen) { lock_wheels(); error = DXL_ERR_ACCESS; return false; }
+      axis_seen = true;
+    }
+#endif
     if (stopped.linked) {
       if (linear) {
         stopped.linear_zero = true;
@@ -189,7 +224,15 @@ static bool accept_axis_write(WheelAxis axis, int32_t value, uint8_t &error)
 // transiently have two zeros between the linear and angular writes.
 static void finish_wheel_packet()
 {
-  if (!enforce_wheel_guard(millis())) return;
+  if (!enforce_wheel_guard(millis())) {
+#ifdef MOVEIT_MOTOR_TIMER
+    if (pending_axes.linear != pending_axes.angular) lock_wheels();
+    if (pending_axes.linear && pending_axes.angular && stopped.review_read)
+      stopped.review_zero = true;
+    pending_axes = WheelPacket{};
+#endif
+    return;
+  }
   if (!pending_axes.linear && !pending_axes.angular) return;
   if (!pending_axes.linear || !pending_axes.angular) {
     lock_wheels();
@@ -321,7 +364,12 @@ static bool approve_wheels_locally(uint64_t review, bool independent_stop_ready)
 // A held switch, an expired review and a boot-time high cannot authorize.
 static void poll_wheel_review()
 {
-#ifdef MOVEIT_BUTTON_TRIAL
+#ifdef MOVEIT_MOTOR_TIMER
+  const uint64_t review = request_wheel_review();
+  if (!stopped.echo_received) return;
+  stopped.echo_received = false;
+  if (!review || !approve_wheels_locally(review, wheel_stop_ready())) lock_wheels();
+#elif defined(MOVEIT_BUTTON_TRIAL)
   const uint64_t review = request_wheel_review();
   if (!review || !can_review_button()) {
     wheel_buttons.reset();
@@ -350,11 +398,34 @@ static void poll_wheel_review()
 static WheelStatus wheel_status;
 static bool phase_read;
 
+#ifdef MOVEIT_MOTOR_TIMER
+// A CHANGED heartbeat after a fresh zero after the paired read is mandatory.
+// Commit only after the packet handler and the reply have both succeeded.
+static bool receive_wheel_echo() {
+  const uint32_t value = wheel_echo_word;
+  wheel_echo_word = 0;
+  return port_dxl_slave.take_echo_write(value) && value &&
+      !enforce_wheel_guard(millis()) && !unconfirmed_stop &&
+      stopped.review == value && stopped.review_read && stopped.review_zero &&
+      stopped.review_beat && !stopped.echo_received && stopped.samples >= 4 &&
+      wheel_status.phase == WheelStatus::awaiting_echo && wheel_status.event == value &&
+      !control_items.cmd_vel_linear[0] && !control_items.cmd_vel_angular[2];
+}
+#endif
+
 // The host may have read "locked" just before a local edge and still owe
 // a zero from that cycle. Wait for BOTH words in the same read transaction.
 // The outer packet handler locks on failure, including failed read responses.
 static void wheel_status_read(uint16_t item, uint8_t &error, void *)
 {
+#ifdef MOVEIT_MOTOR_TIMER
+  if (!error && !wheels_armed && stopped.review && wheel_status.phase == WheelStatus::awaiting_echo &&
+      wheel_status.event == stopped.review) {
+    if (item == WheelStatus::phase_addr) phase_read = true;
+    if (item == WheelStatus::event_addr && phase_read) stopped.review_read = true;
+    return;
+  }
+#endif
   if (error || !wheels_armed || wheel_status.phase != WheelStatus::approved ||
       wheel_status.event != active_wheel_event) return;
   if (item == WheelStatus::phase_addr) phase_read = true;
@@ -380,6 +451,12 @@ static void publish_wheel_status()
 #ifdef MOVEIT_BUTTON_TRIAL
     if (bits == 1 && can_review_button()) {
       wheel_status = {WheelStatus::reviewing, 0};
+      return;
+    }
+#endif
+#ifdef MOVEIT_MOTOR_TIMER
+    if (stopped.review && !unconfirmed_stop) {
+      wheel_status = {WheelStatus::awaiting_echo, static_cast<uint32_t>(stopped.review)};
       return;
     }
 #endif
