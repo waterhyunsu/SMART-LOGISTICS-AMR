@@ -1,0 +1,58 @@
+--- a/src/turtlebot3/turtlebot3.cpp
++++ b/src/turtlebot3/turtlebot3.cpp
+@@ -319,4 +319,5 @@
+ #include "wheel_guard.hpp"
+ #include "wheel_io.hpp"
++#include "settling.hpp"
+
+
+@@ -536,5 +537,5 @@
+   // Set user callback function for processing write command from master.
+   dxl_slave.setWriteCallbackFunc(dxl_slave_write_callback_func);
+-  dxl_slave.setReadCallbackFunc(wheel_status_read);
++  dxl_slave.setReadCallbackFunc(settling_read);
+
+   // Check connection state with motors.
+@@ -594,4 +595,5 @@
+ #ifdef MOVEIT_BUS_TRIAL
+     if (bus_fault.latched()) { service_failed_bus(); return; }
++    if (settling.active && !settling.eligible()) return;
+     if (motion_attempted && !wheels_armed && (!ordinary_stop || !get_connection_state_with_motors())) {
+       motion_attempted = false;
+@@ -609,4 +611,5 @@
+ #ifdef MOVEIT_BUS_TRIAL
+     if (!sent) fail_wheel_bus(true);
++    else settling.begin();
+ #endif
+   };
+@@ -653,3 +656,8 @@
+   poll_wheel_review();
+   stop_on_lock();
++  if (settling.active && settling.host_read) {
++    // Never carry a host read forward. Use only a due slot on this loop.
++    update_motor_status(INTERVAL_MS_TO_UPDATE_CONTROL_ITEM);
++    settling.host_read = false;
++  }
+
+@@ -667,5 +675,5 @@
+ #ifdef MOVEIT_BUS_TRIAL
+       stop_on_lock();
+-      if (bus_fault.latched() || !get_connection_state_with_motors()) return;
++      if (settling.active || bus_fault.latched() || !get_connection_state_with_motors()) return;
+ #endif
+       motion_attempted = goal_velocity[VelocityType::LINEAR] != 0 ||
+@@ -788,7 +796,8 @@
+ void update_motor_status(uint32_t interval_ms)
+ {
+   static uint32_t pre_time;
+
+   if(millis() - pre_time >= interval_ms){
++    if (settling.active && !settling.may_read()) return;
+     pre_time = millis();
+
+@@ -814,4 +823,5 @@
+         return;
+       }
++      if (settling.active && settling.defer(started, pair)) return;
+       const bool active = wheels_armed;
+       observe_wheels(started, pair[0], pair[1]);

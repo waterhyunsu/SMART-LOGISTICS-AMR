@@ -3,6 +3,7 @@
 from hashlib import sha256
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
@@ -300,13 +301,16 @@ def timer_probe(probes):
     return compile_probe(probes[1].parent, 'TIMER_PROBE')
 
 
-@pytest.mark.parametrize('case', [
+TIMER_CASES = [
     'existing', 'wrong_model', 'tripped', 'asymmetric', 'button_at_boot', 'ignore_timer',
     'moving_boot', 'no_echo', 'partial', 'unread', 'wrong_echo', 'stale', 'unframed',
     'no_review_zero', 'no_review_beat', 'tx_loss', 'ack_loss', 'button', 'replay',
     'early_move', 'silent', 'heartbeat_only', 'timer_lost', 'bad_feedback', 'wrap',
     'ignored_stop', 'failed_stop', 'pending_write', 'bad_reply_level',
-])
+]
+
+
+@pytest.mark.parametrize('case', TIMER_CASES)
 def test_timer_cutoff(timer_probe, case):
     subprocess.run([timer_probe, case], timeout=3, check=True)
 
@@ -316,9 +320,46 @@ def timer69(probes):
     return compile_probe(probes[1].parent, 'TIMER69')
 
 
-@pytest.mark.parametrize('case', [
+HOST_TIMER_CASES = [
     'normal_stop', 'missing_echo', 'altered_echo', 'heartbeat_only', 'host_loss',
     'echo_ack_loss', 'missing_review', 'early_motion', 'replayed_token', 'lost_timer',
-])
+]
+
+
+@pytest.mark.parametrize('case', HOST_TIMER_CASES)
 def test_timer69(timer69, case):
     subprocess.run([timer69, case], timeout=3, check=True)
+
+
+@pytest.fixture(scope='module')
+def settling_probes(probes, tmp_path_factory):
+    folder = tmp_path_factory.mktemp('settling')
+    original = probes[1].parent
+    (folder / CPP).parent.mkdir(parents=True)
+    shutil.copyfile(original / CPP, folder / CPP)
+    for item in original.glob('motor_*.inc'):
+        shutil.copyfile(item, folder / item.name)
+    subprocess.run(['git', 'apply', HERE / 'settling.patch'], cwd=folder, check=True)
+    header = (Path(os.environ['OPENCR_WAFFLE_SRC']) / HEADER).read_text()
+    timer = upstream(folder, (folder / CPP).read_text(), header, 'TIMER_PROBE')
+    return timer, compile_probe(folder, 'TIMER69')
+
+
+def test_installed_residual_inhibits(timer_probe):
+    subprocess.run([timer_probe, 'settle_installed'], timeout=3, check=True)
+
+
+@pytest.mark.parametrize('case', TIMER_CASES + [
+    'settle_left', 'settle_right', 'settle_both', 'settle_wrap',
+    'settle_bad_goal', 'settle_bad_read', 'settle_no_host', 'settle_early_motion',
+    'settle_tx_loss', 'settle_malformed', 'settle_button', 'settle_repeat_beat',
+    'settle_silence', 'settle_timer_lost',
+    'settle_late', 'settle_second_bad', 'settle_second_goal', 'settle_persistent',
+])
+def test_settling(settling_probes, case):
+    subprocess.run([settling_probes[0], case], timeout=3, check=True)
+
+
+@pytest.mark.parametrize('case', HOST_TIMER_CASES)
+def test_settling_timer69(settling_probes, case):
+    subprocess.run([settling_probes[1], case], timeout=3, check=True)
