@@ -1,0 +1,17 @@
+scenario_id,pair_id,direction,expected,planner_id,algorithm,trials,plan_successes,success_rate,expectation_met,planned_distance_mean,planned_distance_std,planned_distance_min,planned_distance_max,planning_time_median,planning_time_max,roundtrip_time_median,failure_reasons,map_variant,obstacle_crossings
+BOX-HOME-S1-LOW:fwd,BOX-HOME-S1-LOW,fwd,success,NavFnDijkstra,dijkstra,30,30,100.0,30,3.3218,0.0,3.3218,3.3218,0.33,0.925,8.0145,,,30
+BOX-HOME-S1-LOW:fwd,BOX-HOME-S1-LOW,fwd,success,NavFnAStar,astar,30,30,100.0,30,3.5524,0.0,3.5524,3.5524,0.314,0.407,8.569,,,30
+BOX-HOME-S1-LOW:rev,BOX-HOME-S1-LOW,rev,success,NavFnDijkstra,dijkstra,30,30,100.0,30,2.9729,0.0,2.9729,2.9729,0.2625,0.403,7.4675,,,0
+BOX-HOME-S1-LOW:rev,BOX-HOME-S1-LOW,rev,success,NavFnAStar,astar,30,30,100.0,30,3.321,0.0,3.321,3.321,0.316,0.517,8.3965,,,30
+BOX-HOME-S1-HIGH:fwd,BOX-HOME-S1-HIGH,fwd,success,NavFnDijkstra,dijkstra,30,30,100.0,30,2.9729,0.0,2.9729,2.9729,0.261,0.43,8.0095,,,30
+BOX-HOME-S1-HIGH:fwd,BOX-HOME-S1-HIGH,fwd,success,NavFnAStar,astar,30,30,100.0,30,3.321,0.0,3.321,3.321,0.3405,0.514,8.915,,,0
+BOX-HOME-S1-HIGH:rev,BOX-HOME-S1-HIGH,rev,success,NavFnDijkstra,dijkstra,30,30,100.0,30,3.3218,0.0,3.3218,3.3218,0.3315,0.461,8.491,,,0
+BOX-HOME-S1-HIGH:rev,BOX-HOME-S1-HIGH,rev,success,NavFnAStar,astar,30,30,100.0,30,3.5524,0.0,3.5524,3.5524,0.3105,0.46,8.3205,,,0
+BOX-HOME-S1-LOW:fwd:blocked,BOX-HOME-S1-LOW,fwd,success,NavFnDijkstra,dijkstra,30,30,100.0,30,3.0396,0.0,3.0396,3.0396,0.2505,0.404,14.037,,BOX-HOME-S1-LOW,0
+BOX-HOME-S1-LOW:fwd:blocked,BOX-HOME-S1-LOW,fwd,success,NavFnAStar,astar,30,30,100.0,30,3.5379,0.0,3.5379,3.5379,0.349,0.451,14.137,,BOX-HOME-S1-LOW,0
+BOX-HOME-S1-LOW:rev:blocked,BOX-HOME-S1-LOW,rev,success,NavFnDijkstra,dijkstra,30,30,100.0,30,2.9729,0.0,2.9729,2.9729,0.2175,0.364,13.0305,,BOX-HOME-S1-LOW,0
+BOX-HOME-S1-LOW:rev:blocked,BOX-HOME-S1-LOW,rev,success,NavFnAStar,astar,30,30,100.0,30,3.0494,0.0,3.0494,3.0494,0.2735,0.372,14.4055,,BOX-HOME-S1-LOW,0
+BOX-HOME-S1-HIGH:fwd:blocked,BOX-HOME-S1-HIGH,fwd,success,NavFnDijkstra,dijkstra,30,30,100.0,30,3.4725,0.0,3.4725,3.4725,0.267,0.37,18.141,,BOX-HOME-S1-HIGH,0
+BOX-HOME-S1-HIGH:fwd:blocked,BOX-HOME-S1-HIGH,fwd,success,NavFnAStar,astar,30,30,100.0,30,3.321,0.0,3.321,3.321,0.271,0.35,17.2865,,BOX-HOME-S1-HIGH,0
+BOX-HOME-S1-HIGH:rev:blocked,BOX-HOME-S1-HIGH,rev,success,NavFnDijkstra,dijkstra,30,30,100.0,30,3.3218,0.0001,3.3212,3.3218,0.268,0.37,18.002,,BOX-HOME-S1-HIGH,0
+BOX-HOME-S1-HIGH:rev:blocked,BOX-HOME-S1-HIGH,rev,success,NavFnAStar,astar,30,30,100.0,30,3.5524,0.0001,3.5521,3.5524,0.2815,0.401,18.9545,,BOX-HOME-S1-HIGH,0

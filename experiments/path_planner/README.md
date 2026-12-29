@@ -8,9 +8,10 @@
 | 항목 | 상태 |
 | --- | --- |
 | B 가이드 첫 번째 기능: 재현 가능한 비교 조건 | 구현함. 고정 출발/목표 쌍, 실패 사례, 설정 쌍, 실행 스크립트, 결과 기록 |
-| MOCK | `tests/` 101개 통과 (가짜 플래너, 경로 차단·lifecycle 대기·입력 검증 포함, 접근 방향 검토 21개) |
+| MOCK | `tests/` 116개 통과 (가짜 플래너, 경로 차단·lifecycle 대기·입력 검증 포함, 접근 방향 검토 21개, 정차 방향 제안·상자 시나리오 15개) |
 | SIM (planner-only) | Jazzy Docker에서 측정: R1-A~C·도달 불가 [`results/20261118T061956Z_SIM_lecture_hall_v1`](results/20261118T061956Z_SIM_lecture_hall_v1/summary.md), R1-D 경로 차단 [`results/20261119T012513Z_SIM_lecture_hall_v1_r1d`](results/20261119T012513Z_SIM_lecture_hall_v1_r1d/summary.md), 시작 조건을 고친 뒤의 R1-D 재측정 [`results/20261120T010411Z_SIM_lecture_hall_v1_r1d`](results/20261120T010411Z_SIM_lecture_hall_v1_r1d/summary.md). A가 Ubuntu 24.04 ARM64(UTM)에서 교차 실행해 같은 결과를 재현했다 |
 | 강의실 접근 방향 검토 | 공개 강의실 SIM 지도 3종에서 측정(2026-12-28): [`CLASSROOM_APPROACH.md`](CLASSROOM_APPROACH.md). 실측 지도·지점은 A가 대조한 묶음을 받은 뒤 저장소 밖에서 잰다 |
+| 시연 경로 준비 | 정차 방향(yaw) 제안과 상자 우회 비교(2026-12-29, 공개 SIM): [`DEMO_ROUTE_PREP.md`](DEMO_ROUTE_PREP.md). 실측본은 `scripts/reverify.sh` 한 번으로 저장소 밖에서 다시 잰다 |
 | SIM (Gazebo 주행) / REAL | 미측정 |
 | 지도 | **[초안-팀합의필요]** legacy 강의실 복제 맵을 임시로 사용. D의 공식 지도·HOME·A~D 지점(P-014) 확정 전 |
 | 전역 플래너 최종 선정 (P-009) | VERIFY. A↔D 통합은 우선 NavFn Dijkstra(`use_astar: false`)로 진행한다(2026-11-20, A). 최종 확정은 공식 지도와 D의 설정에서 주행까지 비교한 뒤다 |
@@ -23,16 +24,20 @@
 | [`REPORT.md`](REPORT.md) | 기술 선정 보고서 (기획서 §12.4 양식, 작성 중) |
 | [`EXPERIMENT_LOG.md`](EXPERIMENT_LOG.md) | 날짜순 실험 기록: 실험마다 목적, 바꾼 조건, 관찰, 문제와 원인 |
 | [`CLASSROOM_APPROACH.md`](CLASSROOM_APPROACH.md) | 강의실 다섯 지점의 방향별 경로 검토: 성공률, 계획 거리, 계획 시간, 최소 여유, 마지막 접근 방향과 D 전달 제안, 실측본 측정 절차 |
+| [`DEMO_ROUTE_PREP.md`](DEMO_ROUTE_PREP.md) | 지점별 정차 방향 제안, HOME 왕복에서 도는 각도, 경로 위 상자의 우회 가능 여부, 실측본 재검증 명령 |
 | [`config/navfn_compare.yaml`](config/navfn_compare.yaml) | planner_server 하나에 NavFn 두 개(`NavFnAStar`, `NavFnDijkstra`). `use_astar`만 다르고 같은 global costmap을 쓴다 |
 | [`config/navfn_compare_real_draft.yaml`](config/navfn_compare_real_draft.yaml) | D의 실차 설정 초안과 같은 플래너·costmap 값(`tolerance` 0.0, `allow_unknown` false, inflation 0.70 m)에서 `use_astar`만 다르게 둔 비교 설정 |
 | [`scenarios/lecture_hall_v1.yaml`](scenarios/lecture_hall_v1.yaml) | 고정 지점과 쌍: R1-A 개방, R1-B 장애물 우회, R1-C 좁은 통로(각각 정·역방향), FAIL-WALLED(벽으로 막힌 영역), FAIL-OFFMAP(지도 밖 목표) |
 | [`scenarios/lecture_hall_v1_r1d.yaml`](scenarios/lecture_hall_v1_r1d.yaml) | R1-D 경로 차단: R1-D1 복도 하나를 막아 우회 경로 재생성, R1-D2 복도 셋을 모두 막아 실패 처리(각각 정·역방향, 차단 전·후) |
 | `scenarios/classroom_sim_<지도>.yaml` | 공개 강의실 SIM 지도 3종(`r2_reference`, `board_detour`, `board_wait`)의 모의 지점 HOME·S1·S2·G1·G2, 방향별 20구간 **[초안-팀합의필요]** |
+| `scenarios/classroom_sim_<지도>_box.yaml` | 같은 지도·지점에서 경로 위에 0.40 m 상자를 둔 쌍(차단 전후). 우회 가능 6쌍, 경로 없음 2쌍 **[초안-팀합의필요]** |
 | [`launch/planner_bench.launch.py`](launch/planner_bench.launch.py) | planner-only 스택: map_server + planner_server + lifecycle_manager + 정적 TF `map → base_footprint` |
 | [`scripts/run_compare.py`](scripts/run_compare.py) | `ComputePathToPose`(`start` + `use_start: true`, `planner_id`)로 같은 쌍을 두 설정에서 반복 실행하고 결과를 기록 |
 | [`scripts/bench_core.py`](scripts/bench_core.py) | ROS 없는 핵심 로직: 시나리오·설정 검증, 버전 해시, 경로 길이, 시행 반복, CSV/JSON 기록 |
 | [`scripts/approach_report.py`](scripts/approach_report.py) | 측정 결과 폴더와 지도 파일로 구간·설정별 표(`approach.md`·`approach.csv`), 지점 주변 여유(`goal_sides.csv`), 경로 그림(`--svg`)을 만든다. ROS 불필요 |
 | [`scripts/approach_core.py`](scripts/approach_core.py) | ROS 없는 경로 기하: 점유 칸까지 거리, 마지막 접근 방향, 지점 주변 여유, 반환 경로 기록 |
+| [`scripts/yaw_proposal.py`](scripts/yaw_proposal.py) | 결과 폴더의 계획 경로에서 지점별 정차 방향 제안(`yaw_proposal.md`)과 왕복 회전 각도를 만든다. ROS 불필요 |
+| [`scripts/reverify.sh`](scripts/reverify.sh) | 넘겨받은 시나리오 하나로 측정 → 접근 방향 표 → 정차 방향 제안까지 실행. 출력 폴더가 저장소 안이면 거부한다 |
 | [`scripts/run_planner_only.sh`](scripts/run_planner_only.sh) | 런치 → 비교 → 종료를 한 번에 실행. DDS 탐색 범위 기본값은 `LOCALHOST` |
 | [`docker/Dockerfile`](docker/Dockerfile) | ROS 2 Jazzy + Nav2 planner-only 실행 환경 |
 | `tests/` | MOCK 테스트 |
@@ -91,7 +96,12 @@ bash experiments/path_planner/scripts/run_planner_only.sh experiments/path_plann
 python3 experiments/path_planner/scripts/approach_report.py experiments/path_planner/results/<experiment_id> --svg
 ```
 
-실측 지도는 저장소 밖에서 `--out`을 지정해 잰다: [`CLASSROOM_APPROACH.md`](CLASSROOM_APPROACH.md#실측본을-받은-뒤).
+실측 지도는 `reverify.sh`로 저장소 밖에서 잰다(측정과 표 생성을 한 번에): [`DEMO_ROUTE_PREP.md`](DEMO_ROUTE_PREP.md#실측본-재검증).
+
+```bash
+bash experiments/path_planner/scripts/reverify.sh <scenario.yaml> <저장소 밖 결과 폴더>
+python3 experiments/path_planner/scripts/yaw_proposal.py experiments/path_planner/results/<experiment_id>   # 이미 있는 결과에서 정차 방향 제안만
+```
 
 ### MOCK 테스트
 
@@ -126,6 +136,7 @@ python3 -m pytest experiments/path_planner/tests -q      # PyYAML, pytest 필요
 | `meta.json` | 버전, 측정 코드 커밋, 실행 환경(ROS·Nav2 버전, Docker 이미지), 실제 로드된 지도, planner_server 실제 파라미터 |
 | `paths.json` | 요청(지도 변형·플래너·출발·목표)마다 반환된 서로 다른 경로의 점과 횟수. 2026-12-28 측정부터 쓴다. 횟수에는 예열이 포함된다 |
 | `approach.md`, `approach.csv`, `goal_sides.csv`, `paths_<구간>.svg` | `approach_report.py`가 만든다. 최소 여유·마지막 접근 방향 표, 지점 주변 여유, 경로 그림. 지표 정의는 [`CLASSROOM_APPROACH.md`](CLASSROOM_APPROACH.md#지표) |
+| `yaw_proposal.md`, `yaw_proposal.csv`, `yaw_routes.csv`, `yaw_round_trips.csv` | `yaw_proposal.py`가 만든다. 지점별 제안 yaw, 구간별 출발·도착 방향, HOME 왕복에서 도는 각도 |
 
 | 열 | 단위·의미 |
 | --- | --- |
@@ -230,7 +241,7 @@ NavFn은 요청마다 costmap 전체에서 새로 계산하므로 차단 후 계
 
 ## 다음 작업 후보
 
-1. A가 대조한 실측 강의실 지도·지점을 받으면 [`CLASSROOM_APPROACH.md`의 절차](CLASSROOM_APPROACH.md#실측본을-받은-뒤)로 HOME ↔ S1부터 방향별 구간을 저장소 밖에서 측정하고 표를 A·C·D에게 전달한다.
+1. A가 대조한 실측 강의실 지도·지점을 받으면 [`reverify.sh`](DEMO_ROUTE_PREP.md#실측본-재검증)로 HOME ↔ S1부터 방향별 구간을 저장소 밖에서 측정하고 표를 A·C·D에게 전달한다.
 2. 경로 품질 지표(장애물까지 최소 거리, 매끄러움)와 경로 그림을 추가한다(후속 PR).
 3. D와 Gazebo Harmonic에서 주행 비교를 하고(차단 상자를 주행 중에 만나는 R1-D 포함), 이어서 실차 검증(REAL)을 한다.
 4. 팀원 환경(네이티브 Ubuntu 또는 Mac VM)에서 같은 명령을 실행해 경로 길이가 일치하는지 교차 확인한다.

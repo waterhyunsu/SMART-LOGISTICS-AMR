@@ -67,6 +67,9 @@ NavFn 내용은 Nav2 Jazzy 소스 기준이다:
 | `20261228T054306Z_SIM_classroom_sim_r2_reference` | 2026-12-28 | SIM (planner-only), 공개 강의실 SIM 지도, D 실차 초안과 같은 플래너·costmap 값 | 예열 1 + 30 | [approach.md](results/20261228T054306Z_SIM_classroom_sim_r2_reference/approach.md). 1,200/1,200 성공 |
 | `20261228T054335Z_SIM_classroom_sim_board_detour` | 2026-12-28 | 위와 같음, 보드 1장 | 예열 1 + 30 | [approach.md](results/20261228T054335Z_SIM_classroom_sim_board_detour/approach.md). 1,200/1,200 성공 |
 | `20261228T054404Z_SIM_classroom_sim_board_wait` | 2026-12-28 | 위와 같음, 입구 보드 2장 | 예열 1 + 30 | [approach.md](results/20261228T054404Z_SIM_classroom_sim_board_wait/approach.md). 1,200/1,200 성공 |
+| `20261229T031602Z_SIM_classroom_sim_r2_reference_box` | 2026-12-29 | SIM (planner-only), 경로 위 0.40 m 상자, 차단 전후 | 예열 1 + 30 | [approach.md](results/20261229T031602Z_SIM_classroom_sim_r2_reference_box/approach.md). 720/720 기대 일치 |
+| `20261229T031657Z_SIM_classroom_sim_board_detour_box` | 2026-12-29 | 위와 같음, 보드 1장 | 예열 1 + 30 | [approach.md](results/20261229T031657Z_SIM_classroom_sim_board_detour_box/approach.md). 480/480 기대 일치 |
+| `20261229T031715Z_SIM_classroom_sim_board_wait_box` | 2026-12-29 | 위와 같음, 입구 보드 2장 | 예열 1 + 30 | [approach.md](results/20261229T031715Z_SIM_classroom_sim_board_wait_box/approach.md). 720/720 기대 일치(성공 480, 기대한 실패 240) |
 
 **R1-A~C, 도달 불가** (`20261118T061956Z`)
 
@@ -96,6 +99,13 @@ NavFn 내용은 Nav2 Jazzy 소스 기준이다:
 - `board_detour`의 HOME ↔ S1에서 Dijkstra는 갈 때 보드 아래(3.32 m), 올 때 보드 위(2.97 m)로 돌았다. A*는 두 방향 모두 아래로 돌았다(3.55 m, 3.32 m).
 - 구간 중간의 차체 여유(로봇 반경 0.22 m를 뺀 값) 최솟값은 `board_wait`의 G1 칸 입구에서 0.25~0.27 m였다.
 - 경로 그림은 실험 폴더의 `paths_<구간>.svg`다.
+
+**정차 방향 제안과 상자 우회** (`20261229T0316~0317Z`). 표와 검토는 [`DEMO_ROUTE_PREP.md`](DEMO_ROUTE_PREP.md)에 있다.
+
+- Dijkstra 계획 경로의 도착 방향으로 지점별 yaw를 제안했다. S2·G1·G2는 도착 후 돌 각도의 최댓값이 58~173°에서 6~39°로 줄고, HOME·S1은 55~98°까지만 줄어든다.
+- HOME 왕복 12개 중 11개는 목적지에서 도는 각도의 합이 yaw와 거의 무관하게 166~180°다.
+- 0.40 m 상자를 둔 8쌍 중 6쌍은 두 설정 모두 30/30 우회 경로를 냈고, G1 칸 입구 가운데를 막은 2쌍은 두 설정 모두 0/30 `NO_VALID_PATH`였다.
+- 차단 후 성공한 12구간 중 10구간에서 A*가 5 cm 넘게 길었고(최대 +1.07 m), Dijkstra가 길었던 구간은 1개(+0.15 m)였다. 열린 지도의 HOME ↔ S1에서는 A*의 차체 여유가 0.42~0.48 m로 Dijkstra(0.13~0.22 m)보다 넓었다.
 
 ## 5. 결과 차이와 실패 원인 분석
 
