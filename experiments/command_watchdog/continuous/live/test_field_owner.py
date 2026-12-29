@@ -2,6 +2,7 @@
 from dataclasses import replace
 import math
 import os
+from pathlib import Path
 import struct
 import subprocess
 import threading
@@ -21,9 +22,12 @@ def board_report(board, phase=0, event=0):
 
 
 @pytest.mark.parametrize('case', [
-    'release', 'no_grant', 'no_board_grant', 'host_loss', 'near', 'legacy', 'v1', 'inhibited', 'unpowered',
+    'post', 'post_near', 'post_shadow', 'release', 'no_grant', 'no_board_grant',
+    'host_loss', 'near', 'legacy', 'v1', 'inhibited', 'unpowered',
 ])
-def test_supervised_leg(case):
+def test_supervised_leg(case, tmp_path):
+    filtered = case.startswith('post')
+    relay = None
     grant = case != 'no_grant'
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
@@ -51,7 +55,33 @@ def test_supervised_leg(case):
         connect(node)
         batteries = []
         node.create_subscription(BatteryState, '/battery_state', batteries.append, 5)
-        laser = node.create_publisher(LaserScan, '/scan', 5)
+        topic = '/moveit/scan_raw' if filtered else '/scan'
+        laser = node.create_publisher(LaserScan, topic, 5)
+        if filtered:
+            from experiments.classroom_prep.real_field.post_clearance import PostClearance
+            from experiments.classroom_prep.real_field.test_navigation import initial_observation
+            from experiments.imu_drift.yaw import stamp_ns
+            from experiments.lidar_occlusion.motion_fusion import Pose
+
+            body, views = [], []
+            node.create_subscription(LaserScan, '/scan', body.append, 5)
+            node.create_subscription(LaserScan, '/moveit/visibility_scan', views.append, 5)
+        if filtered:
+            profile = tmp_path/'sim.txt'
+            # Side shadows outside this synthetic straight sweep, or crossing it.
+            index = 75 if case == 'post' else 45
+            profile.write_text(
+                'base_scan_mm_v1 -75 75 -180 180 '
+                '45 168 9 1 45 -168 9 1 -45 168 9 1 -45 -168 9 1'
+                if case == 'post' else
+                'base_scan_mm_v1 -180 180 -180 180 '
+                '120 120 9 1 120 -120 9 1 -120 120 9 1 -120 -120 9 1')
+            relay = subprocess.Popen([Path(BINARY).with_name('post_scan'), profile,
+                                      '--ros-args', '-r', '/moveit/body_scan:=/scan'])
+            limit = time.monotonic()+3
+            while not laser.get_subscription_count():
+                assert relay.poll() is None and time.monotonic() < limit
+                time.sleep(.02)
         scan = LaserScan()
         scan.header.frame_id = 'base_scan'
         scan.angle_increment = math.tau/360
@@ -65,6 +95,9 @@ def test_supervised_leg(case):
 
         if case == 'near':
             scan.ranges[57] = .164
+        if filtered:
+            scan.ranges[index] = .165 if case == 'post' else .161
+            scan.ranges[index-1] = .25 if case == 'post_near' else .75
         node.create_timer(.10, send_scan)
         cmd = node.create_publisher(TwistStamped, '/mock_owner_velocity', 5)
         status = nav.create_publisher(GoalStatusArray, '/mock_owner_status',
@@ -112,12 +145,35 @@ def test_supervised_leg(case):
                             assert observed[topic] + 1 == seq
                         observed[topic] = seq
                         sensor_value(topic, msg)
+                        if filtered and topic == '/scan':
+                            assert math.isnan(msg.ranges[index]) and msg.ranges[index-1] == .75
 
                     def drain():
                         while port.receive_sensor(receive):
                             pass
 
-                    if case == 'near':
+                    if filtered:
+                        assert relay.poll() is None
+                    if case in ('post', 'post_shadow'):
+                        paired = {stamp_ns(m): m for m in body}
+                        view = next(v for v in reversed(views) if stamp_ns(v) in paired)
+                        t = stamp_ns(view)
+                        msg = paired[t]
+                        assert math.isnan(view.ranges[index-1]) and msg.ranges[index-1] == .75
+                        assert sensor_value('/scan', msg) == 0
+                        offset = -.1 if case == 'post' else 0.
+                        guard = PostClearance(offset_m=(offset, 0.), radius_m=.26)
+                        guard.add(msg, view, [Pose(t/1e9, 0., 0., 0.)],
+                                  now_ns=time.time_ns())
+                        obs = initial_observation(time.monotonic(), 'map_1', (0., 0., 0.))
+                        limited = guard.restrict(obs, scan_ns=t, now_ns=time.time_ns())
+                        assert limited.raw_near_hits == 0
+                        assert limited.clearance == (case == 'post')
+                        if case == 'post_shadow':
+                            assert not session.observe(goal=None, clearance=limited.clearance)
+                            assert not board.heartbeats and not board.commands
+                            return
+                    if case in ('near', 'post_near'):
                         assert session.observe(goal=None)
                         assert not port.bind(session.binding)
                         assert child.wait(timeout=2) != 0
@@ -128,7 +184,7 @@ def test_supervised_leg(case):
                         assert time.monotonic() < deadline
                         drain()
                         time.sleep(.004)
-                    assert session.observe(goal=None)
+                    assert session.observe(goal=None, clearance=limited.clearance if filtered else True)
                     assert port.output()[1] == (0., 0.)
                     assert port.bind(session.binding)
                     assert port.preflight(session.beat(1))
@@ -226,4 +282,7 @@ def test_supervised_leg(case):
             node.destroy_node()
             nav.destroy_node()
     finally:
+        if relay is not None:
+            relay.terminate()
+            relay.wait(timeout=3)
         rclpy.shutdown()

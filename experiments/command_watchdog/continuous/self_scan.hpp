@@ -1,0 +1,67 @@
+#pragma once
+#include "ros_input.hpp"
+#include "self_geometry.hpp"
+#include <istream>
+
+namespace moveit_guard::continuous {
+
+// Private measured profile, not a list of recurrent angle bands. Quadrants
+// are front-left, front-right, back-left, back-right in base_scan.
+inline SelfGeometry read_geometry(std::istream & src) {
+  std::string tag;
+  if (!(src >> tag) || tag != "base_scan_mm_v1")
+    throw std::invalid_argument("missing base_scan_mm_v1");
+  auto metres = [&src]() {
+    double mm;
+    if (!(src >> mm) || !std::isfinite(mm) || std::abs(mm)>300.)
+      throw std::invalid_argument("invalid dimension in mm");
+    return mm / 1000.;
+  };
+  SelfGeometry g{};
+  g.enabled = true;
+  g.min_x_m=metres(); g.max_x_m=metres();
+  g.min_y_m=metres(); g.max_y_m=metres();
+  for (size_t i=0; i<g.posts.size(); ++i) {
+    auto & p=g.posts[i];
+    p={metres(),metres(),metres(),metres()};
+    if ((i<2 ? p.x_m : -p.x_m)<=p.radius_m ||
+        (i%2==0 ? p.y_m : -p.y_m)<=p.radius_m)
+      throw std::invalid_argument("post quadrant mismatch");
+  }
+  if (!g.valid() || (src >> tag) || !src.eof() || src.bad())
+    throw std::invalid_argument("ambiguous post profile");
+  return g;
+}
+
+using PostLaser = sensor_msgs::msg::LaserScan;
+struct PostViews {
+  PostLaser obstacles;  // retain all external hits, even in a nominal shadow
+  PostLaser visibility; // may only narrow free-space evidence
+};
+
+inline PostViews split_scan(const PostLaser & raw, const SelfGeometry & model) {
+  ros_input::scan(raw,false); // validate frame, stamp and metadata, never grant coverage
+  const double step=raw.angle_increment;
+  constexpr double turn=6.283185307179586;
+  if (!model.valid() || raw.range_min>.30f || step>turn/180.+2e-6 ||
+      raw.ranges.size()*step<355./360.*turn)
+    throw std::invalid_argument("invalid scan or geometry");
+  PostViews out{raw,raw};
+  bool direct=false;
+  const float missing=std::numeric_limits<float>::quiet_NaN();
+  for (size_t i=0; i<raw.ranges.size(); ++i) {
+    const float r=raw.ranges[i];
+    const double angle=raw.angle_min+i*step;
+    const bool valid=r>0 && r>=raw.range_min && r<raw.range_max;
+    if (model.occluded(angle)) {
+      out.visibility.ranges[i]=missing;
+      if (valid && r<=.30f && model.is_self(angle,r))
+        out.obstacles.ranges[i]=missing;
+    } else if (valid) {
+      direct=true;
+    }
+  }
+  if (!direct) throw std::invalid_argument("no remaining direct measurement");
+  return out;
+}
+}  // namespace moveit_guard::continuous
