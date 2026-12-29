@@ -1,0 +1,47 @@
+# Waffle 펌웨어와 #69 승인 경로 확인
+
+이 실험에서 답하려는 질문은 호스트가 응답을 잃거나 접속이 끊겼을 때 보드가 어떤 조건에서 구동을 막는지다. 아래 절차는 **장치 없이 빌드와 검사를 수행한다.** 저장소의 기본 브링업, 시스템 라이브러리, 실물 OpenCR은 변경하지 않는다.
+
+## 재현 환경
+
+UTM Ubuntu 24.04 ARM64에서 Arduino CLI 1.3.1, GNU Arm Embedded 13.2.1, newlib, Python 3.12, Git, 호스트 g++를 사용했다. 두 원본은 아래 커밋에 맞춘 깨끗한 로컬 Git 사본이 필요하다. Arduino CLI의 패키지·라이브러리 인덱스는 미리 준비한다.
+
+- [OpenCR 68ec75d](https://github.com/ROBOTIS-GIT/OpenCR/tree/68ec75d8a400949580ecf263e0105ea9743b878e)
+- [Dynamixel2Arduino 0.8.2](https://github.com/ROBOTIS-GIT/Dynamixel2Arduino/tree/89f1387f6973a4acf4911785d741db2b99afa2bb)
+
+저장소 루트에서 `OPENCR_SRC`와 `OPENCR_DXL_SRC`를 각각 해당 원본의 루트로 설정한다. `ARM_PREFIX`는 `bin/arm-none-eabi-g++`가 있는 설치 경로다. 두 빌드는 서로 다른 새 디렉터리를 사용한다.
+
+```bash
+(
+  set -eu
+  : "${OPENCR_SRC:?}" "${OPENCR_DXL_SRC:?}" "${ARM_PREFIX:?}"
+  b=experiments/command_watchdog/board_interlock
+  t=$(mktemp -d)
+  export OPENCR_DXL_SRC
+  export OPENCR_WAFFLE_SRC="$OPENCR_SRC/arduino/opencr_arduino/opencr/libraries/turtlebot3_ros2"
+  python3 "$b/firmware_build.py" "$OPENCR_SRC" "$OPENCR_DXL_SRC" "$t/default" --gcc "$ARM_PREFIX"
+  python3 "$b/firmware_build.py" "$OPENCR_SRC" "$OPENCR_DXL_SRC" "$t/inert" --gcc "$ARM_PREFIX" --exercise-input
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q "$b" "$b/../continuous/test_board_grant.py"
+)
+```
+
+[빌드 도구](firmware_build.py)는 임시 사본에 두 패치와 네 헤더를 적용한다. 컴파일러 의존성 파일로 Waffle 코어와 모터 드라이버 모두 해당 사본을 사용했는지 검사하고 ELF의 미해결 심벌을 확인한다. 출력물은 로컬에만 보관한다. 두 빌드 모두 실물 설치 대상에서 제외한다.
+
+| 12월 29일 ARM 링크 결과 | 플래시 사용량 | 전역 변수 메모리 |
+|---|---:|---:|
+| 공개 원본 | 115,856 B | 80,372 B |
+| 기본 잠금 | 114,344 B | 80,452 B |
+| 입력 이후 분기 포함 | 116,072 B | 80,500 B |
+
+기본 빌드는 차단 장치의 입력을 확인할 수 없어 토크 켜기를 거부한다. `--exercise-input`은 컴파일러가 승인 뒤의 분기를 제거하지 않도록 쓰기 경로가 없는 두 시험 변수를 사용한다. 핀을 배정하거나 승인을 만들지 않는다. 입력에 따른 상태 전환은 모의시험에서만 발생한다.
+
+## 무엇을 확인했나
+
+- [보드 모의시험](test_interlock.py)에서 부팅, 한쪽만 응답, 잘못된 축, 통신 단절, 지연, 정지 뒤 잔류 목표 재등장과 재접속을 검사한다. 모터의 동기 쓰기 성공 후에도 **새로운 양륜 목표와 실제 속도**를 읽어야 보드가 정지 확인 중에서 잠금으로 바뀐다.
+- [패킷 시험](test_wire_packet.py)은 공개 DYNAMIXEL 라이브러리의 실제 디코더와 가상 USB를 연결한다. 174바이트 조회의 112·116 순서와 #69의 24바이트 쓰기에서 150~170의 여섯 항목을 대조했다. 잘못된 CRC는 콜백이 없어 기존 명령 유효 시간을 연장하지 못한다.
+- [USB 응답](wheel_transport.hpp)은 Waffle의 상태 응답만 한 번 큐에 넣는다. 원본의 [가상 직렬 출력](https://github.com/ROBOTIS-GIT/OpenCR/blob/68ec75d8a400949580ecf263e0105ea9743b878e/arduino/opencr_arduino/opencr/variants/OpenCR/hw/driver/vcp.c#L66-L93)은 큐가 가득 차면 100ms 넘게 재시도할 수 있고 [패킷 처리기](https://github.com/ROBOTIS-GIT/Dynamixel2Arduino/blob/89f1387f6973a4acf4911785d741db2b99afa2bb/src/utility/slave.cpp#L697-L701)는 쓰기 결과를 확인하지 않는다. 전용 어댑터가 실패나 짧은 쓰기를 기억해 같은 루프에서 잠근다. 큐에 들어간 사실만으로 호스트 수신은 증명되지 않는다.
+- [호스트](../continuous/board_grant.hpp)는 프로토콜 2를 요구한다. 구판의 즉시 잠금 표시를 거부하고 주행 철회 첫 관측부터 100ms 안에 잠금으로 돌아오지 않으면 해당 예약을 폐기한다. 정지 확인 중으로 바뀌어도 기한은 늘어나지 않는다.
+
+## 현장 인계
+
+[초안-팀합의필요] A·C가 승인 접점과 독립 차단 장치, 실제 모터·배선과 복구 방식을 확정해야 한다. [접점 예시](wheel_contacts.hpp)는 입력을 읽는 코드다. 보드나 모터 버스 자체가 멎는 경우에 물리적으로 전력을 차단하는 기능은 제공하지 않는다. 보드의 100ms는 명령 만료 조건이다. 실제 정지까지 걸린 시간과 거리, 재접속 후 정지 유지는 현장에서 별도로 측정한다.

@@ -11,6 +11,8 @@ import pytest
 HERE = Path(__file__).resolve().parent
 CPP = Path('src/turtlebot3/turtlebot3.cpp')
 HEADER = Path('include/turtlebot3/turtlebot3.h')
+MOTOR_CPP = CPP.with_name('turtlebot3_motor_driver.cpp')
+MOTOR_HEADER = HEADER.with_name('turtlebot3_motor_driver.h')
 
 
 def pinned(path, digest):
@@ -23,6 +25,10 @@ def pinned(path, digest):
 def compile_probe(folder, variant):
     binary = folder / variant
     flags = ['-std=c++17', '-DCANDIDATE'] if variant == 'HOST69' else ['-std=c++11']
+    if (folder / 'motor_decl.inc').exists():
+        flags.append('-DPINNED_MOTOR')
+    if variant == 'UNWIRED':
+        flags.append('-DCANDIDATE')
     subprocess.run([
         'g++', *flags, '-Wall', '-Wextra', '-Werror', '-pedantic',
         '-fsanitize=undefined', '-fno-sanitize-recover=all', '-D' + variant,
@@ -51,7 +57,7 @@ def upstream(folder, cpp, header, variant):
         section('void update_goal_velocity_from_3values(void)\n{'),
         section('static void dxl_slave_write_callback_func(uint16_t item_addr,',
                 '    case ADDR_MODEL_INFORM:'),
-        section('    case ADDR_CMD_VEL_LINEAR_X:', '    case ADDR_PROFILE_ACC_L:'),
+        section('    case ADDR_MOTOR_TORQUE:', '    case ADDR_PROFILE_ACC_L:'),
         '  }\n  (void)dxl_err_code;\n}',
         # The pinned status updater assigns pre_time_dxl without using it.
         # Keep the upstream body intact and limit the diagnostic to this function.
@@ -60,9 +66,47 @@ def upstream(folder, cpp, header, variant):
         section('void update_motor_status(uint32_t interval_ms)\n{'),
         '#pragma GCC diagnostic pop',
         section('void TurtleBot3Core::run()'),
+        'void register_callbacks() {',
+        section('  dxl_slave.setWriteCallbackFunc(', '  // Check connection state with motors.'),
+        '}',
+        '#ifdef PINNED_MOTOR',
+        'void boot_motor_path() { bool ret;',
+        section('  // Setting for Dynamixel motors', '  // Setting for IMU'),
+        section('  // Check connection state with motors.', '  if (p_tb3_model_info->has_manipulator'),
+        section('  // Init IMU ', '  //To indicate'),
+        '  (void)ret; }',
+        '#endif',
     ]
     (folder / 'upstream.inc').write_text('\n'.join(snippets) + '\n')
     return compile_probe(folder, variant)
+
+
+def include_motor_driver(folder, root):
+    # Older two-file fixtures can still exercise the loop with the motor
+    # double. With the full checkout replace that double down to syncWrite.
+    if not (root / MOTOR_HEADER).exists() and not (root / MOTOR_CPP).exists():
+        return
+    for name, digest in [
+        (MOTOR_CPP, 'e4611ed5d4eed93fe6260a8b08c3797d7e2a342b74852be63be25d4d8b3f0956'),
+        (MOTOR_HEADER, 'd46892328c6552875d8db991ab71a1d16fd01487ed2f34f736928b53d295b429'),
+    ]:
+        target = folder / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(pinned(root / name, digest))
+    subprocess.run(['git', 'apply', HERE / 'motor_feedback.patch'], cwd=folder, check=True)
+    header = (folder / MOTOR_HEADER).read_text()
+    cpp = (folder / MOTOR_CPP).read_text()
+    (folder / 'motor_decl.inc').write_text(
+        header[header.index('class Turtlebot3MotorDriver'):header.index('#endif')])
+    (folder / 'motor_output.inc').write_text(
+        cpp[cpp.index('const uint16_t LIMIT_X_MAX_VELOCITY'):cpp.index('/* DYNAMIXEL Information')]
+        + cpp[cpp.index('bool Turtlebot3MotorDriver::init'):
+              cpp.index('Dynamixel2Arduino& Turtlebot3MotorDriver::getDxl')]
+        + cpp[cpp.index('bool Turtlebot3MotorDriver::set_torque'):
+              cpp.index('bool Turtlebot3MotorDriver::get_torque')]
+        + cpp[cpp.index('bool Turtlebot3MotorDriver::write_velocity'):
+              cpp.index('bool Turtlebot3MotorDriver::write_profile_acceleration')]
+        + cpp[cpp.index('bool Turtlebot3MotorDriver::control_motors'):])
 
 
 @pytest.fixture(scope='module')
@@ -80,6 +124,7 @@ def probes(tmp_path_factory):
     target.parent.mkdir(parents=True)
     target.write_text(cpp)
     subprocess.run(['git', 'apply', HERE / 'opencr.patch'], cwd=folder, check=True)
+    include_motor_driver(folder, root)
     return stock, upstream(folder, target.read_text(), header, 'CANDIDATE')
 
 
@@ -137,6 +182,56 @@ def host69(probes):
 @pytest.mark.parametrize('case', [
     'short', 'lost_sample', 'no_local_event', 'no_independent_stop',
     'missing_post_zero', 'expired_review', 'motion_then_loss',
+    'gate_first_link', 'gate_stock', 'gate_foreign', 'gate_before_linked_zero', 'gate_short',
+    'gate_no_local_event', 'gate_without_zero', 'gate_skipped_approval',
+    'gate_write_phase', 'gate_write_event', 'gate_event_change', 'gate_old_command',
+    'gate_premature_active', 'gate_expired', 'gate_replayed_ready', 'gate_motion_then_loss',
+    'gate_stop_before_motion', 'gate_stuck_ready', 'gate_stop_in_motion', 'gate_stuck_commanded',
+    'gate_ready_timeout', 'gate_approval_timeout',
 ])
 def test_host69_board_approval(host69, case):
     subprocess.run([host69, case], timeout=3, check=True)
+
+
+@pytest.mark.parametrize('case', [
+    'approval', 'before_approval', 'held', 'held_across_stop', 'missing_zero',
+    'same_loop_zero', 'expired_edge', 'readiness_lost', 'lost_during_read',
+    'lost_during_send', 'no_stop', 'fresh_after_failure', 'no_status_refresh',
+    'no_output_refresh', 'failed_packet', 'usb_backpressure', 'missed_reply', 'zero_only',
+    'left_goal', 'right_goal', 'left_velocity', 'right_velocity', 'creep',
+    'one_reply', 'wrong_id', 'short', 'long', 'left_error', 'right_alert',
+    'failed_read', 'torque_lost', 'stale', 'timeout_during_read', 'feedback',
+    'bad_left_echo', 'bad_right_echo', 'delayed_echo', 'pending_command',
+    'read_before_zero', 'read_phase_only', 'read_event_only', 'read_split', 'read_failed',
+    'button_raw', 'torque_short', 'torque_alert', 'torque_missing', 'torque_wrong_id',
+    'torque_off', 'write_enable', 'write_profile', 'write_debug', 'write_recalibrate',
+    'write_led', 'write_inactive', 'write_24bytes', 'unconfirmed_goal', 'failed_zero',
+    'reappearing_goal', 'reappearing_velocity', 'late_missing_pair',
+    'same_ms_feedback', 'stop_velocity', 'stop_invalid_pair', 'stop_failed_send',
+])
+def test_waffle_loop(probes, case):
+    # Only packet, bus and physical input levels are injected. All decisions
+    # and timestamps, including review number creation, belong to run().
+    subprocess.run([probes[1], 'loop_' + case], timeout=3, check=True)
+
+
+def test_unwired_firmware_stays_locked(probes):
+    folder = probes[1].parent
+    subprocess.run([compile_probe(folder, 'UNWIRED'), 'loop_unwired'], timeout=3, check=True)
+
+
+@pytest.mark.parametrize('case', ['left_zero', 'right_zero', 'limited', 'failed_write'])
+def test_driver_integer_targets(probes, case):
+    if not (probes[1].parent / 'motor_decl.inc').exists():
+        pytest.skip('Full pinned turtlebot3_ros2 motor driver required')
+    subprocess.run([probes[1], 'loop_driver_' + case], timeout=3, check=True)
+
+
+@pytest.mark.parametrize('case', [
+    'startup', 'no_monitor', 'button', 'stale_goal', 'moving', 'incomplete', 'missing_torque',
+    'failure_enable', 'monitor_drop', 'drift', 'failure_zero', 'torque_stuck', 'blocked_reenable',
+])
+def test_boot_and_torque(probes, case):
+    if not (probes[1].parent / 'motor_decl.inc').exists():
+        pytest.skip('Full pinned turtlebot3_ros2 motor driver required')
+    subprocess.run([probes[1], 'boot_' + case], timeout=3, check=True)

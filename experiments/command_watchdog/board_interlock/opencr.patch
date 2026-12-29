@@ -1,10 +1,39 @@
 --- a/src/turtlebot3/turtlebot3.cpp
 +++ b/src/turtlebot3/turtlebot3.cpp
-@@ -317,2 +317,3 @@
+@@ -124,2 +124,3 @@
+-DYNAMIXEL::USBSerialPortHandler port_dxl_slave(SERIAL_DXL_SLAVE);
++#include "wheel_transport.hpp"
++WheelPort port_dxl_slave(SERIAL_DXL_SLAVE);
+ DYNAMIXEL::Slave dxl_slave(port_dxl_slave, MODEL_NUM_DXL_SLAVE);
+@@ -317,2 +318,4 @@
  static ControlItemVariables control_items;
 +#include "wheel_guard.hpp"
++#include "wheel_io.hpp"
 
-@@ -579,2 +580,15 @@
+@@ -353,2 +356,3 @@
+   ret = motor_driver.init();
++  const bool wheel_reset_ok = check_wheel_reset(ret);
+   DEBUG_PRINTLN(ret==true?"Motor driver setup completed.":"Motor driver setup failed.");
+@@ -435,2 +439,4 @@
+   dxl_slave.addControlItem(ADDR_ORIENTATION_Z, control_items.orientation[3]);
++  dxl_slave.addControlItem(WheelStatus::phase_addr, wheel_status.phase);
++  dxl_slave.addControlItem(WheelStatus::event_addr, wheel_status.event);
+   // Items to check status of motors
+@@ -528,2 +534,3 @@
+   dxl_slave.setWriteCallbackFunc(dxl_slave_write_callback_func);
++  dxl_slave.setReadCallbackFunc(wheel_status_read);
+
+@@ -531,3 +538,2 @@
+   if(motor_driver.is_connected() == true){
+-    motor_driver.set_torque(true);
+     control_items.device_status = STATUS_RUNNING;
+@@ -562,3 +568,4 @@
+   sensors.initIMU();
+-  sensors.calibrationGyro();
++  if (wheel_reset_ok) sensors.calibrationGyro();
++  begin_wheel_torque(wheel_reset_ok);
+
+@@ -579,2 +586,15 @@
    update_connection_state_with_ros2_node();
 +  // A failed or late nonzero send may still have reached one or both wheels.
 +  // Try a single zero on lock, without deferring to the next periodic call.
@@ -15,22 +44,34 @@
 +    const uint32_t now = millis();
 +    if (now - pre_time_to_control_motor >= INTERVAL_MS_TO_CONTROL_MOTOR)
 +      pre_time_to_control_motor = now;
-+    record_wheel_output(motor_driver.control_motors(p_tb3_model_info->wheel_separation, 0, 0));
++    record_wheel_output(motor_driver.control_motors(p_tb3_model_info->wheel_separation, 0, 0, sent_wheel_goal));
 +  };
 +  enforce_wheel_guard(millis());
 +  stop_on_lock();
 
-@@ -606,2 +620,4 @@
+@@ -585,4 +605,3 @@
+   diagnosis.updateVoltageCheck(true);
+-  // Check push button pressed for simple test drive
+-  test_motors_with_buttons(diagnosis.getButtonPress(3000));
++  // Raw switches veto the guard. Never run the test-drive position read.
+
+@@ -606,2 +625,4 @@
    update_motor_status(INTERVAL_MS_TO_UPDATE_CONTROL_ITEM);
 +  enforce_wheel_guard(millis());
 +  stop_on_lock();
    update_battery_status(INTERVAL_MS_TO_UPDATE_CONTROL_ITEM);
-@@ -612,2 +628,4 @@
-   dxl_slave.processPacket();
+@@ -611,3 +632,9 @@
+   // Packet processing with ROS2 Node.
+-  dxl_slave.processPacket();
++  publish_wheel_status();
++  stop_on_lock();
++  const bool processed = dxl_slave.processPacket();
++  if (!port_dxl_slave.take_tx_ok() || !processed) lock_wheels();
 +  finish_wheel_packet();
++  poll_wheel_review();
 +  stop_on_lock();
 
-@@ -617,8 +635,14 @@
+@@ -617,8 +644,15 @@
      pre_time_to_control_motor = millis();
 -    if(get_connection_state_with_ros2_node() == false){
 -      memset(goal_velocity_from_cmd, 0, sizeof(goal_velocity_from_cmd));
@@ -41,28 +82,78 @@
      }
 -    update_goal_velocity_from_3values();
      if(get_connection_state_with_motors() == true){
-+      enforce_wheel_guard(millis());
 -      motor_driver.control_motors(p_tb3_model_info->wheel_separation, goal_velocity[VelocityType::LINEAR], goal_velocity[VelocityType::ANGULAR]);
++      enforce_wheel_guard(millis());
 +      motion_attempted = goal_velocity[VelocityType::LINEAR] != 0 ||
 +                         goal_velocity[VelocityType::ANGULAR] != 0;
 +      record_wheel_output(motor_driver.control_motors(p_tb3_model_info->wheel_separation,
-+          goal_velocity[VelocityType::LINEAR], goal_velocity[VelocityType::ANGULAR]));
++          goal_velocity[VelocityType::LINEAR], goal_velocity[VelocityType::ANGULAR], sent_wheel_goal),
++          motion_attempted);
 +      stop_on_lock();
      }
-@@ -747,4 +771,6 @@
-     if(get_connection_state_with_motors() == true){
+@@ -737,3 +771,2 @@
+   static uint32_t pre_time;
+-  int16_t current_l, current_r;
+
+@@ -743,14 +776,19 @@
+
+-    uint32_t pre_time_dxl;
+-
+-    pre_time_dxl = millis();
+-    if(get_connection_state_with_motors() == true){
 -      motor_driver.read_present_position(control_items.present_position[MortorLocation::LEFT], control_items.present_position[MortorLocation::RIGHT]);
 -      motor_driver.read_present_velocity(control_items.present_velocity[MortorLocation::LEFT], control_items.present_velocity[MortorLocation::RIGHT]);
-+      if (!motor_driver.read_present_position(control_items.present_position[MortorLocation::LEFT],
-+          control_items.present_position[MortorLocation::RIGHT])) lock_wheels();
-+      if (!motor_driver.read_present_velocity(control_items.present_velocity[MortorLocation::LEFT],
-+          control_items.present_velocity[MortorLocation::RIGHT])) lock_wheels();
-       if(motor_driver.read_present_current(current_l, current_r) == true){
-@@ -815,2 +841,3 @@
+-      if(motor_driver.read_present_current(current_l, current_r) == true){
+-        control_items.present_current[MortorLocation::LEFT] = current_l;
+-        control_items.present_current[MortorLocation::RIGHT] = current_r;
+-      }
+-
+-      control_items.motor_torque_enable_state = motor_driver.get_torque();
++    if (get_connection_state_with_motors()) {
++      WheelReading pair[2]{};
++      const uint32_t started = millis();
++      if (!read_wheel_feedback(pair)) {
++        require_wheel_stop_readback();
++        control_items.motor_torque_enable_state = false;
++        lock_wheels();
++        return;
++      }
++      const bool active = wheels_armed;
++      observe_wheels(started, pair[0], pair[1]);
++      if (active && !wheels_armed) return;  // Stop before a second bus transaction.
++      control_items.motor_torque_enable_state = verify_wheel_torque(true);
++      if (!control_items.motor_torque_enable_state) {
++        wheel_torque_authorized = false;
++        lock_wheels();
++      }
+     }
+@@ -784,2 +822,21 @@
+
++  // Waffle only. Do not start blocking calibration, profile, test or
++  // manipulator operations from this command channel.
++  if (item_addr == ADDR_HEARTBEAT) return;
++  if (item_addr == ADDR_MOTOR_TORQUE && !control_items.motor_torque_enable_state) {
++    lock_wheels();
++    wheel_torque_authorized = false;
++    if (!motor_driver.set_torque(false)) dxl_err_code = DXL_ERR_ACCESS;
++    return;
++  }
++  if (item_addr == ADDR_CMD_VEL_LINEAR_Y || item_addr == ADDR_CMD_VEL_LINEAR_Z ||
++      item_addr == ADDR_CMD_VEL_ANGULAR_X || item_addr == ADDR_CMD_VEL_ANGULAR_Y) {
++    if (!control_items.cmd_vel_linear[1] && !control_items.cmd_vel_linear[2] &&
++        !control_items.cmd_vel_angular[0] && !control_items.cmd_vel_angular[1]) return;
++  }
++  if (item_addr != ADDR_CMD_VEL_LINEAR_X && item_addr != ADDR_CMD_VEL_ANGULAR_Z) {
++    lock_wheels();
++    dxl_err_code = DXL_ERR_ACCESS;
++    return;
++  }
+   switch(item_addr)
+@@ -815,2 +872,3 @@
      case ADDR_CMD_VEL_LINEAR_X:
 +      if (!accept_axis_write(WheelAxis::Linear, control_items.cmd_vel_linear[0], dxl_err_code)) break;
        goal_velocity_from_cmd[VelocityType::LINEAR] = constrain((float)(control_items.cmd_vel_linear[0]*0.01f), min_linear_velocity, max_linear_velocity);
-@@ -819,2 +846,3 @@
+@@ -819,2 +877,3 @@
      case ADDR_CMD_VEL_ANGULAR_Z:
 +      if (!accept_axis_write(WheelAxis::Angular, control_items.cmd_vel_angular[2], dxl_err_code)) break;
        goal_velocity_from_cmd[VelocityType::ANGULAR] = constrain((float)(control_items.cmd_vel_angular[2]*0.01f), min_angular_velocity, max_angular_velocity);

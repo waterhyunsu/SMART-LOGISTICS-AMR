@@ -1,0 +1,110 @@
+"""Compile the offline Waffle candidate. No port discovery or upload commands."""
+import argparse
+import os
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+OPENCR = '68ec75d8a400949580ecf263e0105ea9743b878e'
+DYNAMIXEL = '89f1387f6973a4acf4911785d741db2b99afa2bb'
+HEADERS = ('wheel_guard.hpp', 'wheel_io.hpp', 'wheel_status.hpp', 'wheel_transport.hpp')
+
+
+def check_source(root, revision):
+    def git(*args):
+        return subprocess.check_output(['git', '-C', root, *args], text=True).strip()
+
+    if (not (root / '.git').exists() or git('rev-parse', 'HEAD') != revision
+            or git('status', '--porcelain', '--untracked-files=all', '--ignored')):
+        raise ValueError(f'expected clean source checkout at {revision}')
+
+
+def _require(depfile, required):
+    # Arduino may silently use another installed library with the same name.
+    text = depfile.read_text().replace('\\\n', ' ')
+    deps = {Path(s).resolve() for s in shlex.split(text.split(':', 1)[1])}
+    if not all(path.resolve() in deps for path in required):
+        raise ValueError('missing candidate or pinned driver dependencies')
+
+
+def verify_dependencies(depfile, core, dxl, exercise=False):
+    motor = core.parents[1] / 'include/turtlebot3/turtlebot3_motor_driver.h'
+    shared = [dxl / 'src/Dynamixel2Arduino.h', motor]
+    required = [core / name for name in ('turtlebot3.cpp', *HEADERS)]
+    if exercise:
+        required.append(core / 'inert_inputs.hpp')
+    _require(depfile, required + shared)
+    _require(depfile.with_name('turtlebot3_motor_driver.cpp.d'),
+             [core / 'turtlebot3_motor_driver.cpp', *shared])
+
+
+def build(opencr, dxl, out, cli, gcc, exercise=False):
+    check_source(opencr, OPENCR)
+    check_source(dxl, DYNAMIXEL)
+    if any(out.is_relative_to(path) for path in (opencr, dxl, HERE)):
+        raise ValueError('use a separate build folder')
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    # No configuration or libraries from the default user sketchbook.
+    user = out / 'user'
+    board = opencr / 'arduino/opencr_arduino/opencr'
+    platform = user / 'hardware/OpenCR/OpenCR'
+    platform.parent.mkdir(parents=True)
+    platform.symlink_to(board, target_is_directory=True)
+    library = out / 'turtlebot3_ros2'
+    shutil.copytree(board / 'libraries/turtlebot3_ros2', library)
+    core = library / 'src/turtlebot3'
+    for source in (core / 'turtlebot3.cpp', core / 'turtlebot3_motor_driver.cpp',
+                   library / 'include/turtlebot3/turtlebot3_motor_driver.h'):
+        source.write_text(source.read_text(encoding='utf-8'), encoding='utf-8')
+    subprocess.run(['git', 'apply', HERE / 'opencr.patch', HERE / 'motor_feedback.patch'],
+                   cwd=library, check=True)
+    for name in HEADERS:
+        shutil.copyfile(HERE / name, core / name)
+    if exercise:
+        # Keep all branches in the cross-build. Neither volatile fixture has
+        # a writer. No pins, serial command or grant are assigned here.
+        (core / 'inert_inputs.hpp').write_text(
+            'static volatile bool monitor_fixture, edge_fixture;\n'
+            'static bool wheel_stop_ready() { return monitor_fixture; }\n'
+            'static bool wheel_approval_high() { return edge_fixture; }\n')
+        source = core / 'turtlebot3.cpp'
+        source.write_text('#define MOVEIT_WHEEL_INPUT_HEADER "inert_inputs.hpp"\n'
+                          + source.read_text())
+    sketch = library / 'examples/turtlebot3_waffle'
+    dest = out / 'build'
+    subprocess.run([
+        cli, 'compile', '--fqbn', 'OpenCR:OpenCR:OpenCR', '--jobs', '2',
+        '--build-property', f'runtime.tools.opencr_gcc.path={gcc}',
+        '--build-path', dest, '--library', library, '--library', dxl, sketch,
+    ], cwd=out, env=dict(os.environ, ARDUINO_DIRECTORIES_USER=str(user)), check=True)
+    dependency, = dest.glob('libraries/**/turtlebot3.cpp.d')
+    verify_dependencies(dependency, core, dxl, exercise)
+    binary = dest / 'turtlebot3_waffle.ino.elf'
+    nm = gcc / 'bin/arm-none-eabi-nm'
+    if subprocess.check_output([nm, '-u', binary], text=True).strip():
+        raise ValueError('unresolved symbols in Waffle image')
+    print('Waffle candidate linked. No upload or field authorization.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('opencr', type=Path)
+    parser.add_argument('dxl', type=Path)
+    parser.add_argument('out', type=Path, help='new private folder outside the checkouts')
+    parser.add_argument('--exercise-input', action='store_true',
+                        help='also compile paths behind inert test inputs, never attach a board')
+    parser.add_argument('--cli', default='arduino-cli')
+    parser.add_argument('--gcc', type=Path, default=Path('/usr'))
+    args = parser.parse_args()
+    cli = shutil.which(args.cli)
+    try:
+        build(args.opencr.resolve(), args.dxl.resolve(), args.out.resolve(),
+              str(Path(cli).resolve()) if cli else args.cli, args.gcc.resolve(), args.exercise_input)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
+if __name__ == '__main__':
+    main()

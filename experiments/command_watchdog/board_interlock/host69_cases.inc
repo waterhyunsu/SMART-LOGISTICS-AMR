@@ -2,6 +2,7 @@
 // Waffle callbacks. No sockets, devices, real clock or automatic reapproval.
 #include "../continuous/approval.hpp"
 #include "../continuous/driver_cycle.hpp"
+#include "../continuous/board_grant.hpp"
 
 namespace host69 {
 using namespace moveit_guard::continuous;
@@ -46,8 +47,13 @@ struct Trial {
   LegApproval approval{plan};
   DriverCycle driver{sources, plan};
 
-  bool tick(unsigned seq, bool move = false) {
-    now = seq * 40;
+  BoardGrant grant;
+  bool guarded = false, beat_sent = false;
+  std::optional<WheelStatus> injected;
+  WheelStatus observed{};
+  int64_t old_stamp = 0;
+
+  Input inputs() {
     const auto t = clock();
     const auto stamp = t.wall - ms;
     Input in;
@@ -60,17 +66,86 @@ struct Trial {
     in.plan = PlanSample{plan.goal_id, plan.plan_id, plan.revision, t.mono - ms, plan.planned_m};
     in.sample = Sample{t.mono - ms, now, stamp, stamp, stamp};
     in.scan = Scan{stamp, true, 0};
-    in.command = Twist{sources.goal, sources.sender, sources.navigator, stamp, move ? .03 : 0., 0.};
+    return in;
+  }
+
+  bool tick(unsigned seq, bool move = false) {
+    now = seq * 40;
+    auto in = inputs();
+    const auto t = clock();
+    in.command = Twist{sources.goal, sources.sender, sources.navigator, t.wall-ms, move ? .03 : 0., 0.};
     if (seq == 6) in.manual = Approval{plan.goal_id, t.mono - ms, plan.plan_id};
     approval.check(in, t.mono, false);
+    if (guarded) {
+      publish_wheel_status();
+      read_status();
+      if (old_stamp) in.command->stamp = old_stamp;
+      try {
+        observed = injected.value_or(wheel_status);
+        grant.check(observed, beat_sent, in, t.mono, false, false);
+      } catch (const std::invalid_argument &) {
+        driver.abort(board, Reason::interlock);
+        return false;
+      }
+    }
     if (!driver.poll(board, [&] {return in;}, clock)) return false;
     assert(driver.written().linear == (move ? 3 : 0));
     if (approval.granted()) {
       assert(driver.can_heartbeat(clock()));
-      ++control_items.heart_beat;
-      step(now);
+      // The real loop checks the link BEFORE processPacket changes the
+      // heartbeat. The first change while disconnected is not a grant.
+      step(now, [] { ++control_items.heart_beat; });
+      if (!beat_sent) assert(!control_items.is_connect_ros2_node && !stopped.linked);
+      step(now + 1);  // Next board loop recognizes the new counter.
+      beat_sent = true;
+      if (guarded) grant.acknowledged(clock().wall);
     }
     return true;
+  }
+
+  void stop(bool moved, bool stuck) {
+    const auto start = now;
+    driver.revoke();
+    const auto before = control_items.heart_beat;
+    const auto prior = wheel_status;
+    bool confirmed = false;
+    for (unsigned i = 0; i <= 10; ++i) {
+      now = start + 4 + 10*i;
+      auto in = inputs();
+      in.active = false;
+      in.plan.reset();
+      approval.check(in, clock().mono, true);
+      publish_wheel_status();
+      read_status();
+      if (!i) assert(wheel_status.phase == (moved ? WheelStatus::commanded : WheelStatus::ready));
+      try {
+        grant.check(stuck ? prior : wheel_status, beat_sent, in, clock().mono, true, confirmed);
+      } catch (const std::invalid_argument &) {
+        assert(stuck && confirmed && i == (moved ? 5u : 10u));
+        return;
+      }
+      assert(!driver.poll(board, [&] { return in; }, clock));
+      assert(!Board::linear && !Board::angular && driver.reason() == Reason::stop);
+      assert(control_items.heart_beat == before);
+      confirmed = driver.stop_report(clock()).state == StopState::confirmed;
+      assert(confirmed == (i >= 4));
+      if (!moved && i == 5) assert(wheel_status.phase == WheelStatus::ready);
+    }
+    assert(!stuck && !motor_driver.moving && !board.guard_fault.load());
+    assert_locked();
+  }
+
+  void expect_veto(unsigned seq, bool motion = true) {
+    const auto before = control_items.heart_beat;
+    const auto attempts = motor_driver.motion_attempts;
+    assert(!tick(seq, motion));
+    assert(board.denials == 0 && board.guard_fault.load());  // Host veto, not board rejection.
+    assert(control_items.heart_beat == before);
+    assert(motor_driver.motion_attempts == attempts);
+    assert(!Board::linear && !Board::angular);
+    step(now + 100);
+    assert_locked();
+    assert(!motor_driver.moving);
   }
 
   void expect_denial(unsigned seq) {
@@ -85,84 +160,182 @@ struct Trial {
 
 void check(const std::string &test) {
   Trial trial;
+  trial.guarded = test.find("gate_") == 0;
   for (unsigned seq = 1; seq <= 5; ++seq) {
     assert(trial.tick(seq));
     assert(!control_items.heart_beat && !control_items.is_connect_ros2_node);
     assert_locked();
   }
+  if (test == "gate_stock" || test == "gate_foreign") {
+    trial.injected = test == "gate_stock" ? WheelStatus{} : WheelStatus{WheelStatus::approved, 1};
+    trial.expect_veto(6, false);
+    return;
+  }
   assert(trial.tick(6));  // Host approval; this zero preceded the first heartbeat.
-  assert(control_items.heart_beat == 1 && !stopped.sent);
-  assert(trial.tick(7));  // First zero on the live link.
-  assert(stopped.sent && !stopped.samples && trial.driver.state() == State::ready);
+  assert(control_items.heart_beat == 1 && control_items.is_connect_ros2_node);
+  assert(!stopped.linked && !stopped.sent);
+  if (test == "gate_before_linked_zero") {
+    trial.injected = WheelStatus{WheelStatus::approved, 1};
+    trial.expect_veto(7, false);
+    return;
+  }
+  assert(trial.tick(7));  // The second heartbeat follows this zero.
+  assert(stopped.linked && !stopped.sent && trial.driver.state() == State::ready);
   assert_locked();
   sample(300);
-  assert(!request_wheel_review());
+  assert(!stopped.samples && !request_wheel_review());
+  if (test == "gate_short") {
+    trial.expect_veto(8);
+    return;
+  }
   if (test == "short") {
     trial.expect_denial(8);
     return;
   }
 
-  assert(trial.tick(8));
-  const WheelReading wheel{true, 0, 0, 0};
-  observe_wheels(now, wheel, wheel);
+  assert(trial.tick(8));  // First zero accepted after a heartbeat on the live link.
+  assert(stopped.sent && !stopped.samples && !request_wheel_review());
   sample(340);
-  assert(!request_wheel_review());
+  assert(stopped.samples == 1 && !request_wheel_review());
+  if (test == "gate_first_link") {
+    // A connected bit followed by four reads does not imply four
+    // independent samples after a qualifying motor zero.
+    sample(360);
+    sample(380);
+    assert(stopped.samples == 3 && !request_wheel_review());
+    sample(400);
+    assert(stopped.samples == 4 && request_wheel_review());
+    assert_locked();
+    return;
+  }
   assert(trial.tick(9));
-  observe_wheels(now, wheel, {test != "lost_sample", 0, 0, 0});
+  sample(380);
+  assert(!request_wheel_review());
+  if (test == "lost_sample") motor_driver.fault = "loop_one_reply";
+  assert(trial.tick(10));
   const auto review = request_wheel_review();
   assert_locked();
   if (test == "lost_sample") {
     assert(!review);
-    trial.expect_denial(10);
+    trial.expect_denial(11);
     return;
   }
   assert(review && !motor_driver.motion_attempts);
+  if (test == "gate_no_local_event") {
+    trial.expect_veto(11);
+    return;
+  }
   if (test == "no_local_event") {
-    trial.expect_denial(10);
+    trial.expect_denial(11);
     return;
   }
   if (test == "no_independent_stop") {
     assert(!approve_wheels_locally(review, false));
-    trial.expect_denial(10);
+    trial.expect_denial(11);
     return;
   }
   if (test == "expired_review") {
-    assert(trial.tick(10));
-    sample(420);
     assert(trial.tick(11));
-    step(461);  // Exactly 100 ms after the review, still sending fresh zeros.
+    sample(460);
+    assert(trial.tick(12));
+    step(502);  // Exactly 100 ms after the review, still sending fresh zeros.
     assert(!approve_wheels_locally(review, true));
-    trial.expect_denial(12);
+    trial.expect_denial(13);
     return;
   }
 
   // A single, separate simulated local event. Never derive it from host state.
-  assert(approve_wheels_locally(review, true));
+  approval_signal = true;
+  step(now);
+  assert(wheels_armed && active_wheel_event == review);
+  if (!trial.guarded) step(now, read_status);
   assert(!motor_driver.moving && !stopped.post_approval_zero);
   if (test == "missing_post_zero") {
-    trial.expect_denial(10);
+    trial.expect_denial(11);
+    return;
+  }
+  if (test == "gate_write_phase" || test == "gate_write_event") {
+    const uint16_t address = test == "gate_write_phase" ?
+      WheelStatus::phase_addr : WheelStatus::event_addr;
+    wheel_status = {WheelStatus::ready, 42};
+    uint8_t error = 0;
+    dxl_slave_write_callback_func(address, error, nullptr);
+    assert(error == DXL_ERR_ACCESS);
+    assert_locked();
+    trial.expect_veto(11);
+    return;
+  }
+  if (test == "gate_skipped_approval" || test == "gate_without_zero") {
+    if (test == "gate_skipped_approval") trial.injected = WheelStatus{WheelStatus::ready, 1};
+    trial.expect_veto(11, test == "gate_without_zero");
+    return;
+  }
+  if (trial.guarded) {
+    assert(trial.tick(11) && stopped.post_approval_zero);
+    assert(trial.observed.phase == WheelStatus::approved && trial.observed.event == review);
+    if (test == "gate_stop_before_motion" || test == "gate_stuck_ready") {
+      trial.stop(false, test == "gate_stuck_ready");
+      return;
+    }
+    if (test == "gate_ready_timeout" || test == "gate_approval_timeout") {
+      trial.injected = WheelStatus{test == "gate_ready_timeout" ?
+        WheelStatus::ready : WheelStatus::approved, 1};
+      assert(trial.tick(12) && trial.tick(13));
+      trial.expect_veto(14, test == "gate_ready_timeout");
+      return;
+    }
+    if (test == "gate_event_change") trial.injected = WheelStatus{WheelStatus::ready, 2};
+    if (test == "gate_old_command") trial.old_stamp = clock().wall;
+    if (test == "gate_premature_active") trial.injected = WheelStatus{WheelStatus::commanded, 1};
+    if (test == "gate_expired") lock_wheels();
+    if (test == "gate_event_change" || test == "gate_old_command" ||
+        test == "gate_premature_active" || test == "gate_expired") {
+      trial.expect_veto(12);
+      return;
+    }
+    assert(trial.tick(12, true));
+    assert(motor_driver.moving && motor_driver.motion_attempts == 1);
+    assert(trial.observed.phase == WheelStatus::ready && trial.observed.event == review);
+    if (test == "gate_stop_in_motion" || test == "gate_stuck_commanded") {
+      trial.stop(true, test == "gate_stuck_commanded");
+      return;
+    }
+    if (test == "gate_replayed_ready") {
+      trial.injected = trial.observed;
+      trial.expect_veto(13);
+      return;
+    }
+    assert(test == "gate_motion_then_loss" && trial.tick(13, true));
+    assert(trial.observed.phase == WheelStatus::commanded && trial.observed.event == review);
+    step(619);
+    assert(motor_driver.moving);
+    step(620);
+    assert_locked();
+    assert(!motor_driver.moving && motor_driver.attempted_at == 620);
+    assert(wheel_status.phase == WheelStatus::stopping && !wheel_status.event);
+    step(639);
+    assert(BoardGrant::locked(wheel_status));
     return;
   }
   assert(test == "motion_then_loss");
-  assert(trial.tick(10) && stopped.post_approval_zero && !motor_driver.moving);
-  assert(trial.tick(11, true));
+  assert(trial.tick(11) && stopped.post_approval_zero && !motor_driver.moving);
+  assert(trial.tick(12, true));
   assert(motor_driver.moving && motor_driver.motion_attempts == 1);
   // Complete host loss. The board loop keeps running without new packets.
-  for (uint32_t time = 460; time < 540; time += 20) step(time);
-  step(539);
+  for (uint32_t time = 500; time < 580; time += 20) step(time);
+  step(579);
   assert(motor_driver.moving);
-  step(540);
+  step(580);
   assert_locked();
-  assert(!motor_driver.moving && motor_driver.attempted_at == 540);
-  step(941);
+  assert(!motor_driver.moving && motor_driver.attempted_at == 580);
+  step(982);
   assert(!control_items.is_connect_ros2_node);
-  step(942);
-  ++control_items.heart_beat;
-  step(943);
-  step(944, zero);
+  step(983);
+  step(984, [] { ++control_items.heart_beat; });
+  step(985, zero);
   assert(control_items.is_connect_ros2_node);
   assert(!approve_wheels_locally(review, true));
-  step(960, reject_motion);
+  step(1000, reject_motion);
   assert_locked();
   assert(!motor_driver.moving);
 }

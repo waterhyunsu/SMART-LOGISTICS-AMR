@@ -165,6 +165,43 @@ def planar(p, q):
     return p.x, p.y, math.remainder(2*math.atan2(q.z, q.w), math.tau)
 
 
+def _triple(row):
+    from .budget_bench import _number
+    if type(row) not in (tuple, list) or len(row) != 3 or not all(map(_number, row)):
+        raise ValueError('invalid pose or variance')
+    return tuple(row)
+
+
+def convergence(seed, poses):
+    """D's five latest estimates vs the initial pose, not physical stop error."""
+    x, y, yaw = _triple(seed)
+    if len(poses) < 5:
+        raise ValueError('need five AMCL estimates')
+    error = angle = variance = 0.
+    last = 0
+    for row in poses[-5:]:
+        stamp = row['stamp_ns']
+        if type(stamp) is not int or stamp <= last:
+            raise ValueError('out-of-order AMCL estimate')
+        last = stamp
+        a, b, heading = _triple(row['pose'])
+        vx, vy, va = _triple(row['variance'])
+        if min(vx, vy, va) < 0:
+            raise ValueError('negative AMCL variance')
+        error = max(error, math.hypot(x-a, y-b))
+        angle = max(angle, abs(math.remainder(heading-yaw, math.tau)))
+        variance = max(variance, vx, vy)
+    problems = []
+    if error > .02:
+        problems.append('seed_position')
+    if angle > .03:
+        problems.append('seed_heading')
+    if variance > .0025:
+        problems.append('xy_variance')
+    return dict(position_max_m=error, heading_max_rad=angle,
+                xy_variance_max_m2=variance, problems=problems)
+
+
 def diagnostics(odom, poses, fit, tf_pose, timing):
     """Describe consistency without inferring absolute accuracy or motion safety."""
     last = poses[-1]
@@ -182,7 +219,24 @@ def diagnostics(odom, poses, fit, tf_pose, timing):
                 motion_authorized=False)
 
 
+def replay_cell_centres(msg):
+    """Match scan_seed's cell centres for the Jazzy 1.3.14 replay comparison.
+
+    AMCL's MAP_GXWX/MAP_WXGX use the integer cell index as a reference.
+    The original occupancy grid and coordinate frame stay unchanged.
+    """
+    from copy import deepcopy
+    out = deepcopy(msg)
+    half = out.info.resolution / 2
+    out.info.origin.position.x += half
+    out.info.origin.position.y += half
+    return out
+
+
 class Localization(Capture):
+    replay_model = None
+    centered = False
+    CENTER_MAP = '/moveit/parked_center_map'
     localizing = True
     # Predeclare the finite observation interval; do not discover it by
     # discarding a frame that failed TF lookup at shutdown. Keep recording
@@ -213,6 +267,16 @@ class Localization(Capture):
                         save_pose_rate=-1., base_frame_id='base_footprint', scan_topic=self.SCAN,
                         tf_broadcast=True, global_frame_id='map', odom_frame_id='odom',
                         sigma_hit=.075, max_beams=120)
+        if self.centered or self.replay_model:
+            if not self.replay:
+                raise ValueError('localization variants require offline replay')
+            if self.centered:
+                settings['map_topic'] = self.CENTER_MAP
+            if self.replay_model:
+                beams = {'likelihood_field_prob': 120, 'beam': 90}
+                settings.update(laser_model_type=self.replay_model,
+                                max_beams=beams[self.replay_model],
+                                min_particles=1500, max_particles=4000)
         return {'map_server': {'ros__parameters': {'use_sim_time': False,
                                                     'yaml_filename': str(self.path)}},
                 'amcl': {'ros__parameters': settings}}
@@ -228,6 +292,10 @@ class Localization(Capture):
         from std_srvs.srv import Empty
         self.node, self.tf = node, tf
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        if self.centered:
+            if not self.replay or node.resolve_topic_name(self.CENTER_MAP) != self.CENTER_MAP:
+                raise ValueError('expected a dedicated replay grid')
+            self.centres = node.create_publisher(OccupancyGrid, self.CENTER_MAP, qos)
         node.create_subscription(OccupancyGrid, '/map', self.grid, qos)
         node.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self.pose, 10)
         self.initial = node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
@@ -259,16 +327,22 @@ class Localization(Capture):
     def grid(self, msg):
         self.source('/map', 'map_server')
         check_grid(msg, self.geometry, self.cells)
+        if self.centered:
+            if not self.replay:
+                raise ValueError('offline map only')
+            self.centres.publish(replay_cell_centres(msg))
         self.map_seen = True
 
     def pose(self, msg):
         self.source('/amcl_pose', 'amcl')
+        if self.centered:
+            self.source(self.CENTER_MAP, self.node.get_name())
         stamp = msg.header.stamp.sec*10**9 + msg.header.stamp.nanosec
         if (not self.seed_sent or msg.header.frame_id != 'map' or stamp <= self.prior_end
                 or (self.poses and stamp <= self.poses[-1]['stamp_ns'])):
             raise ValueError('unrequested or out-of-order AMCL pose')
         p = msg.pose.pose
-        cov = [msg.pose.covariance[i] for i in (0, 7, 35)]
+        cov = [float(msg.pose.covariance[i]) for i in (0, 7, 35)]
         if not all(math.isfinite(v) and v >= 0 for v in cov):
             raise ValueError('invalid AMCL covariance')
         self.poses.append(dict(stamp_ns=stamp, pose=planar(p.position, p.orientation), variance=cov))
@@ -373,6 +447,8 @@ class Localization(Capture):
         tf_pose = planar(link.translation, link.rotation)
         fit = evaluate(self.path, self.scans, latest['pose'])
         metrics = diagnostics(self.odometry, self.poses, fit, tf_pose, timing)
+        # A passing transport clock says nothing about localization precision.
+        metrics['amcl_window'] = convergence(self.seed, self.poses)
         metrics['scan_window'] = self.window.summary()
         metrics['scan_window']['drained'] = self._drained()
         if (not metrics['scan_window']['drained'] or not self.window.sent or self.window.rejected
@@ -381,6 +457,9 @@ class Localization(Capture):
         observed = dict(hashes=self.hashes, seed=self.seed, hypotheses=self.hypotheses,
                         poses=self.poses, fit=fit, tf_pose=tf_pose, diagnostics=metrics,
                         motion_authorized=False)
+        if self.replay:
+            observed['replay_settings'] = dict(cell_centres=self.centered,
+                                               model=self.replay_model or 'default')
         self.label(observed)
         with (self.directory/'localization.json').open('x') as out:
             json.dump(observed, out, allow_nan=False)

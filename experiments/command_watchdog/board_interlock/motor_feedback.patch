@@ -1,0 +1,43 @@
+--- a/include/turtlebot3/turtlebot3_motor_driver.h
++++ b/include/turtlebot3/turtlebot3_motor_driver.h
+@@ -58,3 +58,4 @@
+
+-  bool control_motors(const float wheel_separation, float linear_value, float angular_value);
++  bool control_motors(const float wheel_separation, float linear_value, float angular_value,
++                      int32_t *sent = nullptr);
+
+--- a/src/turtlebot3/turtlebot3_motor_driver.cpp
++++ b/src/turtlebot3/turtlebot3_motor_driver.cpp
+@@ -73,6 +73,7 @@
+
+-  // Enable Dynamixel Torque
+-  set_torque(true);
+-
+-  return true;
++  // No torque-on before the Waffle boot interlock. Try both writes even
++  // if one fails: the motor power supply may have survived a board reset.
++  const bool disabled = set_torque(false);
++  const bool cleared = write_velocity(0, 0);
++  return disabled && cleared;
+ }
+@@ -221,3 +222,4 @@
+
+-bool Turtlebot3MotorDriver::control_motors(const float wheel_separation, float linear_value, float angular_value)
++bool Turtlebot3MotorDriver::control_motors(const float wheel_separation, float linear_value, float angular_value,
++                      int32_t *sent)
+ {
+@@ -235,3 +237,5 @@
+
+-  dxl_comm_result = write_velocity((int32_t)wheel_velocity[LEFT], (int32_t)wheel_velocity[RIGHT]);
++  const int32_t left = static_cast<int32_t>(wheel_velocity[LEFT]);
++  const int32_t right = static_cast<int32_t>(wheel_velocity[RIGHT]);
++  dxl_comm_result = write_velocity(left, right);
+   if (dxl_comm_result == false)
+@@ -239,2 +243,7 @@
+
++  // Report the exact pair passed to syncWrite, not a second conversion.
++  if (sent) {
++    sent[LEFT] = left;
++    sent[RIGHT] = right;
++  }
+   return true;

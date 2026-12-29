@@ -29,6 +29,15 @@ def capture_trace(path, kind):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as stream:
         data = dict(kind=kind, rows=[], complete=False, diagnostic_only=True, motion_authorized=False)
+        # Both PC processes must use this boot and separate test domains.
+        domain = os.environ.get('ROS_DOMAIN_ID', '')
+        try:
+            boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        except OSError:
+            boot_id = None
+        data.update(boot_id=boot_id,
+                    domain=int(domain) if domain.isdecimal() and len(domain) <= 3 else None,
+                    peer=os.environ.get('ROS_STATIC_PEERS'))
         try:
             yield data
             data['complete'] = True
@@ -55,7 +64,8 @@ class _Probes:
         sent = clock['sent']
         if type(sent) is not int or not 0 <= sent <= 4000:
             raise ValueError('invalid probe count')
-        faults = report(sent, self.rows)['faults']
+        self.report = report(sent, self.rows)
+        faults = self.report['faults']
         self.usable = (not clock['unmatched'] and
                        not any(faults[key] for key in ('duplicate', 'reversed', 'invalid')))
         self.times = [r[6] for r in self.rows] if self.usable else []
@@ -82,18 +92,34 @@ class _Probes:
         return result['common_offset_ms']
 
 
-def analyze(sensors, clock):
+def analyze(sensors, clock, *, coverage=False):
     """Find raw timing exceptions. Missing local clock evidence stays unknown."""
     for trace, kind in ((sensors, 'sensors'), (clock, 'clock')):
         if trace.get('kind') != kind or trace.get('complete') is not True:
             raise ValueError('expected completed sensors and clock traces')
     probes = _Probes(clock)
     events, last, counts, faults = [], {}, Counter(), Counter()
+    held = {}
+    previous_wall = previous_mono = unpaired = 0
     for topic, stamp, wall, mono, source, receive in sensors['rows']:
         if topic not in ('/scan', '/odom') or not _valid(wall) or not _valid(mono):
             raise ValueError('bad sensor trace')
         counts[topic] += 1
         issues = []
+        if wall < previous_wall or mono < previous_mono:
+            issues.append('callback_regression')
+        previous_wall, previous_mono = wall, mono
+        # Match SensorWindow._advance: check all held inputs *before*
+        # replacing the current topic. Count a silent stream's expiry once.
+        expired = [name for name, (header, received) in held.items()
+                   if max(wall - header, mono - received) >= DEADLINE_NS]
+        if expired:
+            issues.append('held_expired')
+            for name in expired:
+                del held[name]
+        # Compare consecutive raw receipts, never a filtered subsequence.
+        # A future stamp remains a fault even though the callback occurred.
+        held.pop(topic, None)
         age = None
         if not _valid(stamp):
             issues.append('invalid')
@@ -108,19 +134,28 @@ def analyze(sensors, clock):
                     issues.append('regression')
                 if stamp-last[topic] >= DEADLINE_NS:
                     issues.append('gap')
+            if age < DEADLINE_NS:
+                held[topic] = stamp, mono
             last[topic] = max(stamp, last.get(topic, 0))
+        if not issues and not coverage:
+            continue
+        bounds = probes.bounds(wall, mono)
+        unpaired += bounds is None
         if not issues:
             continue
         faults.update(issues)
         event = dict(topic=topic, sample=counts[topic], issues=issues,
                      age_ms=age/1e6 if age is not None else None,
-                     pi_minus_pc_ms=probes.bounds(wall, mono))
+                     pi_minus_pc_ms=bounds)
+        if expired:
+            event['expired_topics'] = expired
         if all(_valid(v) for v in (stamp, source, receive)):
             event.update(header_to_publish_ms=(source-stamp)/1e6,
                          publish_to_receive_ms=(receive-source)/1e6,
                          receive_to_callback_ms=(wall-receive)/1e6)
         events.append(event)
-    return dict(diagnostic_only=True, motion_authorized=False, counts=dict(counts),
+    extra = dict(clock_report=probes.report, unpaired=unpaired) if coverage else {}
+    return dict(diagnostic_only=True, motion_authorized=False, counts=dict(counts), **extra,
                 synthetic_transport_only=sensors.get('synthetic_transport_only') is True,
                 faults=dict(faults), exceptions=len(events),
                 bounded=sum(e['pi_minus_pc_ms'] is not None for e in events), events=events)

@@ -53,6 +53,12 @@ struct Parked {
   void sample() {
     const auto t=local_time();
     sdk.read_data_set();
+    if (!sdk.guard_fault.load() && !sdk.get_data_from_device<uint8_t>(149,1)) {
+      const auto status=BoardGrant::read(sdk);
+      check(status.phase!=WheelStatus::inhibited || status.event,
+            "torque off; independent stop input unavailable; authorized=false");
+      throw std::runtime_error("torque off; authorized=false");
+    }
     const ros_input::OpenCRFrame frame(sdk,t.mono,t.wall);
     const auto &b=frame.board();
     auto byte=[this](int a){return sdk.get_data_from_device<uint8_t>(a,1);};
@@ -87,10 +93,20 @@ struct Parked {
   }
   void await_reservation(bool inspect,int proof_fd) {
     bool initial_report=false;
+    uint32_t reports=0, locked_reports=0, inhibited_reports=0;
     const auto until=local_time().mono+(inspect?26000000000LL:120000000000LL);
     while (local_time().mono<until) {
       if (peer) check(peer->ready(node),"lost pinned Nav2 endpoints");
       sample();
+      // Reuse the same read. A parked legacy board remains inspectable.
+      const auto status=BoardGrant::read(sdk);
+      const bool locked=BoardGrant::locked(status);
+      const bool inhibited=status.phase==WheelStatus::inhibited && !status.event;
+      if (inhibited) ++inhibited_reports;
+      if (!inspect) check(!inhibited,"independent stop input unavailable");
+      ++reports;
+      if (locked) ++locked_reports;
+      if (!inspect) check(locked,"missing board lock report");
       do {
         spin();
         if (!inspect) {
@@ -125,6 +141,8 @@ struct Parked {
              <<" boundary_points="<<intake.post_boundary_points
              <<" unknown_points="<<intake.other_points
              <<" peak_ms="<<peak<<" min_cv="<<min_cv
+             <<" lock_reports="<<locked_reports<<"/"<<reports
+             <<" inhibited_reports="<<inhibited_reports
              <<" blocked="<<intake.blocked()<<" authorized=false\n";
     check(intake.streams()==6 && intake.groups && intake.scans,"incomplete inspection");
   }
@@ -142,6 +160,7 @@ struct Supervisor {
     auto value=proof.take(op,seq);
     if (op=="preflight") {
       p.sample();
+      check(BoardGrant::locked(BoardGrant::read(p.sdk)),"board not locked in preflight");
       do {
         p.spin();
         check(!p.intake.blocked() && local_time().mono-p.start<50000000,"preflight timeout");

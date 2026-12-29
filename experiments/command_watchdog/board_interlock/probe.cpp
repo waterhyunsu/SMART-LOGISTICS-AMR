@@ -6,7 +6,7 @@
 static uint32_t now;
 uint32_t millis() { return now; }
 enum VelocityType { LINEAR, ANGULAR };
-enum MortorLocation { LEFT, RIGHT };  // Spelling from the pinned core.
+enum MortorLocation { LEFT, RIGHT, MOTOR_NUM_MAX };  // Spelling from the pinned core.
 float goal_velocity[2]{}, goal_velocity_from_cmd[2]{};
 float goal_velocity_from_button[2]{}, goal_velocity_from_rc100[2]{};
 struct ControlItemVariables {
@@ -14,11 +14,20 @@ struct ControlItemVariables {
   bool debug_mode, is_connect_ros2_node;
   int32_t cmd_vel_linear[3], cmd_vel_angular[3];
   int32_t present_position[2], present_velocity[2], present_current[2];
-  bool motor_torque_enable_state;
+  bool motor_torque_enable_state, is_connect_motors;
+  uint8_t device_status;
 };
 const uint8_t DXL_ERR_ACCESS = 7;
 bool motors_connected = true;
 bool get_connection_state_with_motors() { return motors_connected; }
+
+bool stop_signal = true, approval_signal;
+uint8_t buttons;
+uint8_t getPushButton() { return buttons; }
+void delay(uint32_t ms) { now += ms; }
+#ifndef UNWIRED
+#define MOVEIT_WHEEL_INPUT_HEADER "mock_wheel_input.inc"
+#endif
 
 #ifdef GUARD_ONLY
 static ControlItemVariables control_items;
@@ -27,6 +36,7 @@ bool get_connection_state_with_ros2_node() { return control_items.is_connect_ros
 #include "wheel_guard.hpp"
 
 int main() {
+  wheel_torque_authorized = true;
   uint8_t error = 0;
   assert(!accept_axis_write(WheelAxis::Linear, 2, error) && error == DXL_ERR_ACCESS);
   control_items.is_connect_ros2_node = true;
@@ -43,8 +53,13 @@ int main() {
     observe_wheels(now, wheel, wheel);
     if (i < 3) assert(!request_wheel_review());
   }
+  poll_wheel_review();
   const auto review = request_wheel_review();
   assert(review && approve_wheels_locally(review, true));
+  publish_wheel_status();
+  error = 0;
+  wheel_status_read(112, error, nullptr);
+  wheel_status_read(116, error, nullptr);
   ++now;
   assert(accept_axis_write(WheelAxis::Linear, 0, error));
   assert(accept_axis_write(WheelAxis::Angular, 0, error));
@@ -54,16 +69,25 @@ int main() {
   assert(accept_axis_write(WheelAxis::Angular, 0, error));
   goal_velocity[0] = goal_velocity_from_cmd[0] = .02f;
   finish_wheel_packet();
+  observe_wheels(now, wheel, wheel);
+  record_wheel_output(true);
   assert(enforce_wheel_guard(now + 99));
   now += 100;
   assert(!accept_axis_write(WheelAxis::Angular, 3, error));
   assert(!wheels_armed && goal_velocity_from_cmd[0] == 0 && goal_velocity[0] == 0);
+  publish_wheel_status();
+  assert(wheel_status.phase == WheelStatus::locked && !wheel_status.event);
 }
 #else
 #include <algorithm>
 #include <string>
 
-const uint16_t ADDR_CMD_VEL_LINEAR_X = 150, ADDR_CMD_VEL_ANGULAR_Z = 170;
+const uint16_t ADDR_HEARTBEAT = 19, ADDR_MOTOR_TORQUE = 149;
+const uint16_t ADDR_CMD_VEL_LINEAR_X = 150, ADDR_CMD_VEL_LINEAR_Y = 154, ADDR_CMD_VEL_LINEAR_Z = 158;
+const uint16_t ADDR_CMD_VEL_ANGULAR_X = 162, ADDR_CMD_VEL_ANGULAR_Y = 166, ADDR_CMD_VEL_ANGULAR_Z = 170;
+const uint8_t STATUS_RUNNING = 1, STATUS_NOT_CONNECTED_MOTORS = 0;
+void set_connection_state_with_motors(bool value) { motors_connected = value; }
+#define DEBUG_PRINTLN(...)
 const float min_linear_velocity = -.26f, max_linear_velocity = .26f;
 const float min_angular_velocity = -1.82f, max_angular_velocity = 1.82f;
 float constrain(float value, float lo, float hi) { return std::max(lo, std::min(value, hi)); }
@@ -76,6 +100,8 @@ struct {
 void test_motors_with_buttons(int) {}
 struct { void getRCdata(float *) {} } controllers;
 struct {
+  void initIMU() {}
+  void calibrationGyro() { delay(5000); }
   void updateIMU() {}
   void onMelody() {}
   void setLedPattern(float, float) {}
@@ -88,11 +114,126 @@ void update_analog_sensors(uint32_t) {}
 void update_joint_status(uint32_t) {}
 struct {
   void (*packet)() = nullptr;
-  void processPacket() { if (packet) packet(); }
+  using Callback = void (*)(uint16_t, uint8_t &, void *);
+  Callback read = nullptr;
+  void setWriteCallbackFunc(Callback) {}
+  void setReadCallbackFunc(Callback callback) { read = callback; }
+  bool deliver = true;
+  bool processPacket() { if (packet) packet(); return deliver; }
 } dxl_slave;
+#if defined(CANDIDATE)
+struct {
+  bool tx_ok = true;
+  bool take_tx_ok() {bool ok=tx_ok; tx_ok=true; return ok;}
+} port_dxl_slave;
+#endif
 struct Model { float wheel_separation = .287f; } model;
 const Model *p_tb3_model_info = &model;
-struct {
+struct ParamForSyncReadInst_t {
+  uint16_t addr, length;
+  uint8_t id_count;
+  struct { uint8_t id; } xel[2];
+};
+struct RecvInfoFromStatusInst_t {
+  uint8_t id_count;
+  struct { uint8_t id; uint16_t length; uint8_t error; uint8_t data[32]; } xel[2];
+};
+#ifdef PINNED_MOTOR
+struct Dynamixel2Arduino;
+#include "motor_decl.inc"
+Turtlebot3MotorDriver::Turtlebot3MotorDriver()
+  : left_wheel_id_(1), right_wheel_id_(2), torque_(false) {}
+const int BDPIN_DXL_PWR_EN = 32, OUTPUT = 1, HIGH = 1;
+const int DXL_PORT_BAUDRATE = 1000000, DXL_PORT_PROTOCOL_VERSION = 2;
+void pinMode(int, int) {}
+void digitalWrite(int, int) {}
+void drv_dxl_init() {}
+ParamForSyncReadInst_t sync_read_param;
+Turtlebot3MotorDriver::~Turtlebot3MotorDriver() {}
+struct MotorWrite {
+  uint16_t addr, length;
+  uint8_t id_count;
+  struct { uint8_t id; uint8_t data[4]; } xel[2];
+} sync_write_param;
+struct Motor : Turtlebot3MotorDriver {
+#else
+struct Motor {
+#endif
+  std::string fault;
+  void begin(int) {}
+  void setPortProtocolVersion(int) {}
+  bool is_connected() { return true; }
+  bool torque = true;
+  unsigned torque_ons = 0, torque_reads = 0, legacy_torque_reads = 0;
+  uint32_t enabled_at = 0;
+  bool torque_write(bool on) {
+    if (on) {
+      ++torque_ons;
+      enabled_at = now;
+      if (fault == "boot_failure_enable") return false;
+      if (fault == "boot_monitor_drop") stop_signal = false;
+    }
+    if (fault != "boot_torque_stuck") torque = on;
+    return true;
+  }
+#ifndef PINNED_MOTOR
+  bool set_torque(bool on) { return torque_write(on); }
+#endif
+  int32_t goal[2]{}, speed[2]{};
+  int16_t current = 0;
+  bool lose_stop_on_read = false, lose_stop_on_send = false;
+  Motor &getDxl() { return *this; }
+  bool syncRead(const ParamForSyncReadInst_t &request, RecvInfoFromStatusInst_t &result,
+                uint32_t timeout) {
+    assert(request.id_count == 2 && request.xel[0].id == 1 && request.xel[1].id == 2);
+    assert(timeout <= 10);
+    if (request.addr == 64) {
+      assert(request.length == 1);
+      ++torque_reads;
+      if (fault == "boot_missing_torque" || fault == "loop_torque_missing") return false;
+      result.id_count = 2;
+      for (unsigned i = 0; i < 2; ++i) {
+        result.xel[i].id = i + 1;
+        result.xel[i].length = 1;
+        result.xel[i].error = 0;
+        result.xel[i].data[0] = torque;
+      }
+      if (fault == "loop_torque_short") result.xel[0].length = 0;
+      if (fault == "loop_torque_alert") result.xel[1].error = 0x80;
+      if (fault == "loop_torque_wrong_id") result.xel[0].id = 2;
+      if (fault == "loop_torque_lost") result.xel[1].data[0] = 0;
+      return true;
+    }
+    assert(request.addr == 104 && request.length == 32);
+    if (fault == "boot_drift") ++position;
+    if (fault == "boot_incomplete") return false;
+    ++position_reads;
+    ++velocity_reads;
+    now += read_delay;
+    read_delay = 0;
+    if (lose_stop_on_read) stop_signal = false;
+    if (fault == "loop_failed_read") return false;
+    result.id_count = fault == "loop_one_reply" ? 1 : 2;
+    for (int i = 0; i < result.id_count; ++i) {
+      auto &wheel = result.xel[i];
+      wheel.id = i + 1;
+      wheel.length = !velocity_ok ? 24 : !position_ok ? 28 : 32;
+      wheel.error = 0;
+      const int32_t measured = speed[i] + (i ? -velocity : velocity);
+      const int32_t ticks = i ? -position : position;
+      const int16_t amps = i ? -current : current;
+      std::memcpy(wheel.data, &goal[i], 4);
+      std::memcpy(wheel.data + 22, &amps, 2);
+      std::memcpy(wheel.data + 24, &measured, 4);
+      std::memcpy(wheel.data + 28, &ticks, 4);
+    }
+    if (fault == "loop_wrong_id") result.xel[1].id = 1;
+    if (fault == "loop_short") result.xel[0].length = 31;
+    if (fault == "loop_long") result.xel[1].length = 33;
+    if (fault == "loop_left_error") result.xel[0].error = 2;
+    if (fault == "loop_right_alert") result.xel[1].error = 0x80;
+    return true;  // The real legacy API succeeds after only one reply.
+  }
   // Failure leaves the preceding control-table values intact.
   bool position_ok = true, velocity_ok = true;
   int32_t position = 0, velocity = 0;
@@ -118,26 +259,56 @@ struct {
     left = right = 0;
     return true;
   }
-  bool get_torque() { return true; }
+  bool get_torque() { ++legacy_torque_reads; return torque && fault != "loop_torque_lost"; }
   bool deliver = true, fail_once = false, ignore_zero = false;
   uint32_t send_delay = 0;
   unsigned attempts = 0, motion_attempts = 0;
   uint32_t attempted_at = 0;
   bool tried_motion = false, moving = false;
-  bool control_motors(float, float linear, float angular) {
+#ifdef PINNED_MOTOR
+  bool syncWrite(const MotorWrite &packet) {
+    if (packet.addr == 64) {
+      assert(packet.length == 1 && packet.xel[0].data[0] == packet.xel[1].data[0]);
+      return torque_write(packet.xel[0].data[0]);
+    }
+    assert(packet.addr == 104 && packet.length == 4);
+    int32_t left, right;
+    std::memcpy(&left, packet.xel[0].data, 4);
+    std::memcpy(&right, packet.xel[1].data, 4);
+    return transmit(left, right);
+  }
+#else
+  bool control_motors(float, float linear, float angular, int32_t *sent = nullptr) {
+    const int32_t left = linear ? 10 : (angular ? -5 : 0);
+    const int32_t right = linear ? 8 : (angular ? 5 : 0);
+    const bool success = transmit(left, right);
+    if (success && sent) { sent[0] = left; sent[1] = right; }
+    return success;
+  }
+#endif
+  bool transmit(int32_t left, int32_t right) {
     attempted_at = now;
-    tried_motion = linear != 0 || angular != 0;
+    tried_motion = left != 0 || right != 0;
     ++attempts;
     if (tried_motion) ++motion_attempts;
+    if (lose_stop_on_send) stop_signal = false;
     now += send_delay;
     send_delay = 0;
-    const bool success = deliver && !fail_once;
+    const bool success = deliver && !fail_once && fault != "boot_failure_zero";
     fail_once = false;
-    if (success && (tried_motion || !ignore_zero)) moving = tried_motion;
+    if (success && (tried_motion || !ignore_zero)) {
+      moving = tried_motion;
+      goal[0] = left;
+      goal[1] = right;
+    }
     return success;
   }
 } motor_driver;
 
+#ifdef PINNED_MOTOR
+auto &dxl = motor_driver;
+#include "motor_output.inc"
+#endif
 #include "upstream.inc"
 
 bool write_axis(uint16_t address, int32_t value) {
@@ -163,6 +334,21 @@ void step(uint32_t time, void (*packet)() = nullptr) {
 }
 
 #ifdef CANDIDATE
+void read_item(uint16_t address) {
+  uint8_t error = 0;
+  if (dxl_slave.read) dxl_slave.read(address, error, nullptr);
+  assert(!error);
+}
+void read_status() {
+  read_item(112);
+  read_item(116);
+}
+bool approve_then_read(uint64_t review) {
+  if (!approve_wheels_locally(review, true)) return false;
+  publish_wheel_status();
+  read_status();
+  return true;
+}
 void reject_motion() {
   assert(!write_axis(ADDR_CMD_VEL_LINEAR_X, 2));
   assert(!write_axis(ADDR_CMD_VEL_ANGULAR_Z, 3));
@@ -172,6 +358,7 @@ void assert_locked() {
   for (const auto value : goal_velocity_from_cmd) assert(value == 0);
   for (const auto value : goal_velocity) assert(value == 0);
 }
+#include "loop_cases.inc"
 #include "rearm_cases.inc"
 #ifdef HOST69
 #include "host69_cases.inc"
@@ -179,6 +366,7 @@ void assert_locked() {
 #endif
 
 int main(int argc, char **argv) {
+  register_callbacks();
   assert(argc == 2 || argc == 3);
   const std::string test(argv[1]);
   const uint32_t phase = argc == 3 ? std::stoul(argv[2]) : 0;
@@ -186,9 +374,16 @@ int main(int argc, char **argv) {
   const uint32_t start = test == "wrap" ? UINT32_MAX - 60 : 3;
 #ifdef CANDIDATE
 #ifdef HOST69
+  wheel_torque_authorized = true;
   host69::check(test);
   return 0;
 #endif
+#ifdef PINNED_MOTOR
+  if (test.find("boot_") == 0) { check_boot(test); return 0; }
+#endif
+  (void)&begin_wheel_torque;
+  wheel_torque_authorized = true;  // Boot path tested separately.
+  if (test.find("loop_") == 0) { check_loop(test); return 0; }
   const bool rearm_case = test.find("rearm_") == 0;
   if (test != "boot" && !rearm_case) {
     // Qualify the legacy 3 ms traces before rollover, without starting the
@@ -202,8 +397,9 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < 4; ++i) {
       now += 20;
       observe_wheels(now, stopped_wheel, stopped_wheel);
+      record_wheel_output(true);
     }
-    assert(approve_wheels_locally(request_wheel_review(), true));
+    assert(approve_then_read(request_wheel_review()));
   }
 #endif
   control_items.heart_beat = 1;

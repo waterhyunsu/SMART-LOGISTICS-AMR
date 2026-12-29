@@ -124,3 +124,17 @@ def test_75cm_return_rejects_expired_fit_even_with_continuous_samples(prefix):
         _run_schedule(state, prefix + _BACK)
     assert state.previous[0] - state.epoch == 89_960_000_000
     assert state.fault == "travel trial expired"
+
+
+@pytest.mark.parametrize('delay_ms', [0, 1600, 30000, 33000])
+def test_turn_at_each_stop_uses_separate_fits(delay_ms):
+    # Each leg ends with a half-turn. The additional hold is charged after
+    # the fit. It does not renew either the IMU fit or the driver's grant.
+    for _ in range(2):
+        state = TravelBias()
+        phases = ((delay_ms, 0., 0.), _START, _FORWARD, _TURN, _RELEASE)
+        if delay_ms == 33000:
+            with pytest.raises(ValueError, match='travel trial expired'):
+                _run_schedule(state, phases)
+        else:
+            assert _run_schedule(state, phases) == pytest.approx((57120+delay_ms, .75, 3.14))

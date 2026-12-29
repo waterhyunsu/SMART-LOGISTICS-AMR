@@ -394,9 +394,15 @@ def main():
                         help='stationary map server and AMCL only, requires model and new capture')
     parser.add_argument('--offline-replay', action='store_true',
                         help='isolated PC, replay publisher only, never a field result')
+    parser.add_argument('--replay-cell-centres', action='store_true',
+                        help='Jazzy 1.3.14: compare AMCL cell centres on a private replay topic')
+    parser.add_argument('--replay-model', choices=['beam', 'likelihood_field_prob'],
+                        help='offline AMCL comparison only, leave unset for the original model')
     parser.add_argument('--timing-file', type=Path, metavar='NEW_ABSOLUTE_FILE',
                         help='PC timing trace in an existing private directory (0700)')
     args = parser.parse_args()
+    if (args.replay_cell_centres or args.replay_model) and not args.offline_replay:
+        parser.error('map and sensor-model comparisons require offline replay')
     if args.offline_replay:
         if args.timing_file is not None:
             parser.error('live paired timing is unavailable in offline replay')
@@ -417,6 +423,9 @@ def main():
         capture = (Localization(args.capture, *args.localize) if args.localize
                    else Capture(args.capture))
         capture.replay = args.offline_replay
+        if args.offline_replay:
+            capture.centered = args.replay_cell_centres
+            capture.replay_model = args.replay_model
     import rclpy
     import yaml
     from ament_index_python.packages import get_package_share_directory

@@ -103,7 +103,9 @@ def test_invalid_stamps_order_and_gaps():
     s['rows'] = [sensor_row('/scan', t+d*MS, t+d*MS, mono+d*MS, None)
                  for d in (0, 0, 180)]
     s['rows'].append(sensor_row('/odom', 0, t+200*MS, mono+200*MS, {}))
-    assert analyze(s, c)['faults'] == {'invalid': 1, 'regression': 1, 'gap': 1}
+    result = analyze(s, c)
+    assert result['faults'] == {'invalid': 1, 'regression': 1, 'gap': 1, 'held_expired': 1}
+    assert result['events'][1]['expired_topics'] == ['/scan']
     c['complete'] = False
     with pytest.raises(ValueError):
         analyze(s, c)
@@ -188,3 +190,12 @@ def test_synthetic_transport_is_identified_in_report():
     s['synthetic_transport_only'] = True
     result = analyze(s, c)
     assert result['synthetic_transport_only'] and not result['motion_authorized']
+
+
+def test_future_row_is_a_fault_but_does_not_create_a_fictitious_receipt_gap():
+    sensors, clock = fixtures()
+    wall, mono = sensors['rows'][0][2:4]
+    sensors['rows'] = [sensor_row('/scan', wall + stamp*MS, wall + delay*MS,
+                                  mono + delay*MS, {}) for stamp, delay in
+                       ((0, 0), (101, 100), (200, 200))]
+    assert analyze(sensors, clock)['faults'] == {'future': 1}

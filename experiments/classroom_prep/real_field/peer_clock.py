@@ -112,9 +112,10 @@ def run(mode, seconds, *, trace=None):
     session = secrets.randbits(60) + 1
     replies, sent = [], {}
     received = rejected = 0
+    echo_session = None
 
     def receive(msg):
-        nonlocal received, rejected
+        nonlocal received, rejected, echo_session
         wall, mono = time.time_ns(), time.monotonic_ns()
         data = tuple(msg.data)
         if source:
@@ -124,6 +125,10 @@ def run(mode, seconds, *, trace=None):
             _, n, t1, m1, t2, m2, t3, m3 = data
             replies.append((n, t1, t2, t3, wall, m1, mono, m2, m3))
         elif len(data) == 4:
+            if echo_session is None:
+                echo_session = data[0]
+            elif echo_session != data[0]:
+                rejected += 1
             received += 1
             pub.publish(Msg(data=[*data, wall, mono, time.time_ns(), time.monotonic_ns()]))
         else:
@@ -161,11 +166,13 @@ def run(mode, seconds, *, trace=None):
             while time.monotonic() < until:
                 step(.02)
             if trace is not None:
-                trace.update(sent=len(sent), rows=replies, unmatched=rejected)
+                trace.update(sent=len(sent), rows=replies, unmatched=rejected, session=session)
             result = report(len(sent), replies)
             if rejected:
                 result['issues'].append('unmatched_echo')
         else:
+            if trace is not None:
+                trace.update(session=echo_session, received=received, unmatched=rejected)
             result = dict(received=received, motion_authorized=False)
         print('CLOCK_REPORT', json.dumps(dict(result, unmatched=rejected)), flush=True)
     finally:
@@ -179,7 +186,19 @@ def main():
     parser.add_argument('--seconds', type=int, default=20, choices=range(2, 181), metavar='2..180')
     parser.add_argument('--timing-file', metavar='NEW_ABSOLUTE_FILE',
                         help='PC probe trace in an existing private directory (0700), source only')
+    parser.add_argument('--source-file', metavar='NEW_ABSOLUTE_FILE',
+                        help='Pi only: record local chrony selection around the echo session')
     args = parser.parse_args()
+    if args.source_file is not None:
+        if args.mode != 'echo' or args.timing_file is not None:
+            parser.error('--source-file needs the Pi echo role alone')
+        from .clock_restart import source_selected
+        from .pair_timing import capture_trace
+        with capture_trace(args.source_file, 'echo') as trace:
+            trace['selected_before'] = source_selected(trace['peer'])
+            run(args.mode, args.seconds, trace=trace)
+            trace['selected_after'] = source_selected(trace['peer'])
+        return
     if args.timing_file is None:
         run(args.mode, args.seconds)
         return

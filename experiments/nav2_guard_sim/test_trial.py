@@ -225,3 +225,55 @@ def test_mixed_cancellation_is_not_a_missing_response():
     paths.record(path_state(b'second', 6))
     assert paths.mismatch(5, required) == 'required_terminal_mismatch'
     assert not paths.finished(5, required)
+
+
+def test_only_f75_matches_controller_and_smoother_to_odometry(simulation, monkeypatch, tmp_path):
+    """Build the actual Jazzy launch settings without starting any ROS processes."""
+    from runpy import run_path
+    import tempfile
+    from xml.etree import ElementTree as ET
+
+    pytest.importorskip('launch_ros')
+    pytest.importorskip('xacro')
+    import yaml
+    from ament_index_python.packages import get_packages_with_prefixes
+    from .trial import WORLD
+
+    required = {'nav2_minimal_tb3_sim', 'nav2_bringup', 'nav2_bt_navigator'}
+    if not required.issubset(get_packages_with_prefixes()):
+        pytest.skip('Jazzy Nav2 simulation packages unavailable')
+    launch = run_path(str(WORLD))['generate_launch_description']
+    monkeypatch.delenv('MOVEIT_CIRCUIT_CONFIG', raising=False)
+    monkeypatch.delenv('MOVEIT_GUARD_WORLD_DIR', raising=False)
+
+    def config(round_trip, near_trip):
+        monkeypatch.setenv('MOVEIT_GUARD_ROUND_TRIP', str(int(round_trip)))
+        monkeypatch.setenv('MOVEIT_GUARD_F75', str(int(near_trip)))
+        root = tmp_path / f'{round_trip}-{near_trip}'
+        root.mkdir()
+        monkeypatch.setattr(tempfile, 'tempdir', str(root))
+        description = launch()  # Keep the temporary parameter file alive.
+        assert description.entities
+        folder = next(root.glob('guard-gazebo-*'))
+        world = ET.parse(folder / 'trial.sdf')
+        drive = world.find(".//plugin[@name='gz::sim::systems::DiffDrive']")
+        assert float(drive.findtext('odom_publish_frequency')) == 50.
+        return yaml.safe_load((folder / 'trial.yaml').read_text())
+
+    single = config(False, False)
+    short = config(True, False)
+    near = config(True, True)
+    # Nominal 50 Hz odometry. Every second tick should carry a new source
+    # command and every tick should allow a smoother update.
+    control = near['controller_server']['ros__parameters']
+    smooth = near['velocity_smoother']['ros__parameters']
+    assert control['controller_frequency'] == 25.
+    assert smooth['smoothing_frequency'] == 50.
+    assert single['controller_server']['ros__parameters']['controller_frequency'] == 20.
+    assert single['velocity_smoother']['ros__parameters']['smoothing_frequency'] == 20.
+    # No changes to speeds, collision checks, alignment or timeouts.
+    control['controller_frequency'] = 20.
+    smooth['smoothing_frequency'] = 40.
+    for params in (near, short):
+        params['bt_navigator']['ros__parameters'].pop('default_nav_to_pose_bt_xml')
+    assert near == short

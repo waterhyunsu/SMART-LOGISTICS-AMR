@@ -34,7 +34,7 @@ def _scene(angle, pose=None, *, target=True, backdrop=2.):
                 ranges.append(along - sqrt(.005**2-lateral**2))
                 hit = True
             else:
-                ranges.append(backdrop)
+                ranges.append(backdrop(x, y, direction) if callable(backdrop) else backdrop)
         rows.append(dict(stamp_ns=(i+(40 if pose else 1))*100_000_000,
                          angle_min=start, angle_increment=step, range_min=.16,
                          range_max=8., ranges=ranges))
@@ -79,3 +79,102 @@ def test_target_at_a_rotated_second_view_counts_frames_not_beams():
     second, seen = _scene(-56, pose)
     side = report(base, second=second, relative_pose=pose)['forward']
     assert seen > 0 and side['second_return_frames']['-56'] == seen
+
+
+def _room(x, y, angle):
+    # Four fixed walls, independent of the sensor motion.
+    u, v = cos(angle), sin(angle)
+    return min(((1.5 if u > 0 else -1.8)-x)/u, ((2.4 if v > 0 else -1.2)-y)/v)
+
+
+@pytest.mark.parametrize('target', [False, True])
+@pytest.mark.parametrize('yaw', [0., -15., 15.])
+def test_both_static_room_views_and_projected_target_matter(target, yaw):
+    pose = (-.25, .05, yaw)
+    base, _ = _scene(-56, backdrop=_room)
+    other, _ = _scene(-56, pose, target=target, backdrop=_room)
+    result = report(base, second=other, relative_pose=pose)
+    assert result['second_parallax']['consistent']
+    # At +15 degrees a post clips the required angular envelope even in an
+    # empty room. Good registration does not compensate for poor visibility.
+    assert (-56 in result['forward']['second_unresolved_deg']) == (target or yaw == 15.)
+    assert bool(result['forward']['second_return_frames']['-56']) == target
+    assert not result['real_evidence'] and not result['motion_authorized']
+
+
+@pytest.mark.parametrize('fault', ['same', 'yaw_only', 'wrong_sign', 'one_wall'])
+def test_unsupported_laser_translation_cannot_reduce_unknown_directions(fault):
+    pose = (-.25, .05, 0.)
+    measured = dict(same=(0., 0., 0.), yaw_only=(0., 0., 15.),
+                    wrong_sign=(.25, -.05, 0.), one_wall=pose)[fault]
+    base, _ = _scene(-56, backdrop=_room)
+    other, _ = _scene(-56, measured, target=False, backdrop=_room)
+    if fault == 'one_wall':
+        for row in other['scans']:
+            row['ranges'][45:] = [None]*(len(row['ranges'])-45)
+    result = report(base, second=other, relative_pose=(*pose[:2], measured[2]))
+    assert not result['second_parallax']['consistent']
+    for side in ('forward', 'reverse'):
+        assert result[side]['second_unresolved_deg'] == result[side]['target_deg']
+
+
+def test_turn_about_chassis_centre_is_not_independent_translation():
+    # A laser 64 mm behind the chassis centre moves on a quarter-circle.
+    pivot = (.064, -.064, 90.)
+    base, _ = _scene(-56, backdrop=_room)
+    other, _ = _scene(-56, pivot, backdrop=_room)
+    check = report(base, second=other, relative_pose=pivot)['second_parallax']
+    assert not check['consistent']
+    assert all(row['best_stationary'] >= row['matches'] for row in check['checks'])
+
+
+def test_each_reference_must_independently_support_the_second_pose():
+    pose = (-.25, .05, 0.)
+    base, _ = _scene(-56, backdrop=_room)
+    repeat, _ = _scene(-56, pose, backdrop=_room)
+    other, _ = _scene(-56, pose, backdrop=_room)
+    for row in other['scans']:
+        row['stamp_ns'] += 4_000_000_000
+    result = report(base, repeat=[repeat], second=other, relative_pose=pose)
+    assert [row['consistent'] for row in result['second_parallax']['checks']] == [
+        True, True, False, False]
+    assert not result['second_parallax']['consistent']
+    assert result['forward']['second_unresolved_deg'] == result['forward']['target_deg']
+
+
+@pytest.mark.parametrize('changed', ['reference', 'second'])
+@pytest.mark.parametrize('start, end', [(0, 12), (12, 24), (3, 24)])
+def test_transient_minimum_does_not_establish_a_static_background(changed, start, end):
+    pose = (-.25, .05, 0.)
+    base, _ = _scene(-56, backdrop=_room)
+    other, _ = _scene(-56, pose, target=False, backdrop=_room)
+    rows = (base if changed == 'reference' else other)['scans']
+    # The closest ranges still fit perfectly. The other half of this
+    # stationary window sees a completely different set of surfaces.
+    for row in rows[start:end]:
+        row['ranges'] = [r if r <= .30 else r + .5 for r in row['ranges']]
+    result = report(base, second=other, relative_pose=pose)
+    assert not result['second_parallax']['consistent']
+    assert -56 in result['forward']['second_unresolved_deg']
+    for side in ('forward', 'reverse'):
+        assert result[side]['second_unresolved_deg'] == result[side]['target_deg']
+    assert not result['real_evidence'] and not result['motion_authorized']
+
+
+def test_local_change_leaves_that_target_unresolved_even_when_room_matches():
+    pose = (-.25, .05, 0.)
+    base, _ = _scene(-56, backdrop=_room)
+    other, _ = _scene(-56, pose, target=False, backdrop=_room)
+    for row in other['scans'][12:]:
+        for i, depth in enumerate(row['ranges']):
+            a = degrees(row['angle_min'] + i*row['angle_increment'])
+            if 325 < a < 335 and depth > .30:
+                row['ranges'][i] = depth + .5
+    result = report(base, second=other, relative_pose=pose)
+    assert result['second_parallax']['consistent']
+    side = result['forward']
+    assert -56 not in side['second_unsupported_deg']
+    assert -56 in side['second_unresolved_deg']
+    assert -56 in side['second_unstable_deg']
+    assert 57 not in side['second_unstable_deg']
+    assert not result['motion_authorized']

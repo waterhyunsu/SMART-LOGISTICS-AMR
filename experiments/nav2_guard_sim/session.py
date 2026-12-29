@@ -59,6 +59,8 @@ class Session:
         self.reason = None
         self.timing = {}
         self.clock_observed = None
+        self.clock_dds = {}
+        self.clock_spins = 0
 
     def stop(self, reason, **details):
         if not self.reason:
@@ -205,6 +207,15 @@ class Session:
         self._observe_dds(epoch_ns, info, topic + '_')
 
     def _observe_dds(self, epoch_ns, info, prefix):
+        window = self.clock_dds.setdefault(prefix.rstrip('_') or 'command', {})
+        window['callbacks'] = window.get('callbacks', 0) + 1
+
+        def elapsed(stage, ns):
+            if ns < 0:
+                return
+            self._peak(prefix + 'max_' + stage, ns * 1e-9)
+            window[stage] = max(window.get(stage, 0.), milliseconds(ns * 1e-9))
+
         # MessageInfo can be a mapping or an object depending on the binding.
         if isinstance(info, dict):
             received = info.get('received_timestamp', 0)
@@ -213,9 +224,9 @@ class Session:
             received = getattr(info, 'received_timestamp', 0)
             source = getattr(info, 'source_timestamp', 0)
         if type(received) is int and 0 < received < 2**64:
-            self._peak(prefix + 'max_receive_to_callback_ms', (epoch_ns - received) * 1e-9)
+            elapsed('receive_to_callback_ms', epoch_ns - received)
             if type(source) is int and 0 < source < 2**64:
-                self._peak(prefix + 'max_source_to_receive_ms', (received - source) * 1e-9)
+                elapsed('source_to_receive_ms', received - source)
 
 
 class CircuitSession(Session):
