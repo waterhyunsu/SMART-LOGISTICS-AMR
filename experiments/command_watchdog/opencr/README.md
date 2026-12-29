@@ -52,7 +52,9 @@ make -C "$DXL_CPP/build/linux64" FORMAT=-std=c++17
 python3 -m pytest -q experiments/command_watchdog/opencr
 ```
 
-경로가 없으면 PTY 시험은 건너뛴다. 현재 묶음은 24건이다. 누락 시험은 첫 주행 직전
+설치된 Jazzy SDK를 쓸 때는 Jazzy 환경을 불러온 뒤 `TB3_SOURCE`만 지정하고
+`MOVEIT_TEST_JAZZY_SDK=1 python3 -m pytest -q experiments/command_watchdog/opencr`를 실행한다.
+이 옵션은 `DXL_CPP`보다 우선하며 필수 파일이 없으면 실패한다. 기본 모드에서 소스 경로 변수가 없으면 PTY 시험은 건너뛴다. 현재 묶음은 24건이다. 누락 시험은 첫 주행 직전
 표본을 제거하고 가상 보드가 받은 비영 명령이 처음부터 0건인지 확인한다. 정상 시험은
 주행 관측 33개에 속도 전송도 33건이어야 한다. 철회 시험은 새 읽기보다 먼저 0 명령을
 받고 후속 정지 확인까지 정상으로 끝내야 한다.

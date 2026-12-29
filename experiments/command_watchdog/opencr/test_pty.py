@@ -16,10 +16,16 @@ HERE = Path(__file__).resolve().parent
 
 @pytest.fixture(scope="module")
 def trial(tmp_path_factory):
-    if not os.environ.get("TB3_SOURCE") or not os.environ.get("DXL_CPP"):
-        pytest.skip("Set TB3_SOURCE and DXL_CPP to run the staged SDK PTY tests")
+    if os.getenv("MOVEIT_TEST_JAZZY_SDK") == "1":
+        sdk = Path("/opt/ros/jazzy")
+        library = [sdk / "lib/libdynamixel_sdk.so"]
+    elif os.getenv("DXL_CPP") and os.getenv("TB3_SOURCE"):
+        sdk = Path(os.environ["DXL_CPP"]).resolve()
+        lib = sdk / "build/linux64"
+        library = [f"-L{lib}", f"-Wl,-rpath,{lib}", "-ldxl_x64_cpp"]
+    else:
+        pytest.skip("Set TB3_SOURCE and DXL_CPP or opt in to the installed Jazzy SDK")
     tmp = tmp_path_factory.mktemp("opencr")
-    sdk = Path(os.environ["DXL_CPP"]).resolve()
     driver = tmp / "node"
     stage(Path(os.environ["TB3_SOURCE"]), driver)
     # No ROS logging library needed for this standalone SDK translation unit.
@@ -29,14 +35,13 @@ def trial(tmp_path_factory):
         '#define RCUTILS_LOG_ERROR_NAMED(logger, ...) std::fprintf(stderr, __VA_ARGS__)\n'
         + "".join(f"#define RCUTILS_LOG_{level}_NAMED(...) ((void)0)\n"
                   for level in ("INFO", "WARN", "DEBUG")))
-    lib = sdk / "build/linux64"
     binary = tmp / "trial"
     subprocess.run([
         "g++", "-std=c++17", "-pthread", "-Wall", "-Wextra", "-Werror",
         "-fsanitize=undefined", "-fno-sanitize-recover=all",
         f"-I{tmp}", f"-I{driver}/include", f"-isystem{sdk}/include",
         HERE / "pty_trial.cpp", driver / "src/dynamixel_sdk_wrapper.cpp",
-        f"-L{lib}", f"-Wl,-rpath,{lib}", "-ldxl_x64_cpp", "-o", binary,
+        *library, "-o", binary,
     ], check=True)
     return binary
 
