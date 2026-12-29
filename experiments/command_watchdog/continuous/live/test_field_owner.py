@@ -2,6 +2,7 @@
 from dataclasses import replace
 import math
 import os
+import struct
 import subprocess
 import threading
 import time
@@ -14,7 +15,14 @@ BINARY = os.environ.get('MOVEIT_FIELD_OWNER_PTY')
 pytestmark = pytest.mark.skipif(not BINARY, reason='requires separate field_owner_pty target')
 
 
-@pytest.mark.parametrize('case', ['release', 'no_grant', 'host_loss', 'near'])
+def board_report(board, phase=0, event=0):
+    """Inject only board telemetry. The separate C++ probe runs the Waffle guard."""
+    struct.pack_into('<II', board._memory, 112, 0x4d570100 + phase, event)
+
+
+@pytest.mark.parametrize('case', [
+    'release', 'no_grant', 'no_board_grant', 'host_loss', 'near', 'legacy',
+])
 def test_supervised_leg(case):
     grant = case != 'no_grant'
     import rclpy
@@ -66,12 +74,21 @@ def test_supervised_leg(case):
         session = Session()
         port = session.port
         try:
-            with MockOpenCR(waffle_geometry=True, model_heartbeat=True) as board, subprocess.Popen(
+            virtual = MockOpenCR(waffle_geometry=True, model_heartbeat=True)
+            if case != 'legacy':
+                board_report(virtual)
+            with virtual as board, subprocess.Popen(
                     [BINARY, '--virtual-supervised'], stdin=session.c, stdout=session.p,
+                    stderr=subprocess.PIPE if case == 'legacy' else None,
                     env=dict(os.environ, MOVEIT_FIELD_PTY=board.port)) as child:
                 session.c.close()
                 session.p.close()
                 try:
+                    if case == 'legacy':
+                        _, error = child.communicate(timeout=6)
+                        assert child.returncode == 4 and b'missing board lock report' in error
+                        assert not board.heartbeats and not board.commands
+                        return
                     time.sleep(3.3)
                     assert child.poll() is None and len(batteries) >= 4
                     assert sensor_value('/battery_state', batteries[-1]) == pytest.approx(12.2)
@@ -117,23 +134,40 @@ def test_supervised_leg(case):
                         assert port.preflight(session.beat(seq)), seq
                     assert not board.commands and not board.heartbeats
                     assert cmd.get_subscription_count() == 1
-                    for seq in range(7, 75):
+                    independent = case not in ('no_grant', 'no_board_grant')
+                    first_motion = 78 if independent else 72
+                    for seq in range(7, 80):
                         time.sleep(.030)
                         drain()
                         assert session.observe()
                         if grant and seq == 70:
                             assert port.approve_motor(GOAL, PLAN)
+                        if independent and seq == 77:
+                            # The first heartbeat is consumed while disconnected.
+                            # Only the zero following the second pulse qualifies.
+                            assert len(board.heartbeats) == 7
+                            zeros = [t for t, x, w in board.commands
+                                     if t > board.heartbeats[1] and not (x or w)]
+                            assert sum(t > zeros[0] and not (l or r)
+                                       for t, l, r in board.wheels) >= 4
+                            board_report(board, 1, 42)
+                        elif independent and seq == 78:
+                            assert board.commands[-1][1:] == (0, 0)
+                            board_report(board, 2, 42)
+                        elif independent and seq == 79:
+                            assert board.commands[-1][1:] == (3, 0)
+                            board_report(board, 3, 42)
                         v = TwistStamped()
                         v.header.frame_id = 'base_link'
                         v.header.stamp = node.get_clock().now().to_msg()
-                        v.twist.linear.x = .03 if seq >= 72 else 0.
+                        v.twist.linear.x = .03 if seq >= first_motion else 0.
                         cmd.publish(v)
                         time.sleep(.003)
                         report = port.exchange(session.beat(seq))
                         if not grant or seq < 70:
                             assert not board.heartbeats
-                        if not grant and (not report or child.poll() is not None):
-                            assert seq >= 72
+                        if not independent and (not report or child.poll() is not None):
+                            assert seq == first_motion
                             assert child.wait(timeout=2) != 0
                             assert board.commands and not any(x or w for _, x, w in board.commands)
                             return
@@ -154,7 +188,8 @@ def test_supervised_leg(case):
                         return
                     port.revoke(GOAL)
                     last = len(board.heartbeats)
-                    for seq in range(75, 144):
+                    board_report(board)
+                    for seq in range(80, 149):
                         time.sleep(.03)
                         drain()
                         assert session.observe(goal=None)

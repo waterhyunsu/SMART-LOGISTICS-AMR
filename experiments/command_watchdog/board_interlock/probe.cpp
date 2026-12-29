@@ -58,6 +58,8 @@ int main() {
   now += 100;
   assert(!accept_axis_write(WheelAxis::Angular, 3, error));
   assert(!wheels_armed && goal_velocity_from_cmd[0] == 0 && goal_velocity[0] == 0);
+  publish_wheel_status();
+  assert(wheel_status.phase == WheelStatus::locked && !wheel_status.event);
 }
 #else
 #include <algorithm>

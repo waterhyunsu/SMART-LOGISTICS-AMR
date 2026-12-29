@@ -1,11 +1,13 @@
 // Review candidate for the Waffle ROS 2 core. Include after "control_items".
 // All hooks run serially in the board loop. No DXL register grants permission.
 #pragma once
+#include "wheel_status.hpp"
 
 static bool wheels_armed = false;
+static uint32_t active_wheel_event;
 static uint32_t linear_at_ms, angular_at_ms, heartbeat_at_ms;
 static uint8_t observed_heartbeat;
-static const uint32_t WHEEL_COMMAND_TIMEOUT_MS = 100;
+static const uint32_t WHEEL_COMMAND_TIMEOUT_MS = WheelStatus::timeout_ms;
 
 // A valid reading requires this wheel's complete, healthy response including
 // actual goal readback. Neither cached control items nor a successful syncWrite
@@ -43,6 +45,7 @@ static void clear_wheel_goals()
 static void lock_wheels()
 {
   wheels_armed = false;
+  active_wheel_event = 0;
   observed_heartbeat = control_items.heart_beat;
   pending_axes = WheelPacket{};
   stopped = WheelStop{};
@@ -198,7 +201,7 @@ static uint64_t request_wheel_review()
   const uint32_t now = millis();
   if (enforce_wheel_guard(now) || stopped.samples < 4) return 0;
   if (!stopped.review) {
-    if (last_review == UINT64_MAX) return 0;
+    if (last_review == UINT32_MAX) return 0;
     stopped.review = ++last_review;
     stopped.requested_at = now;
   }
@@ -218,6 +221,21 @@ static bool approve_wheels_locally(uint64_t review, bool independent_stop_ready)
   }
   stopped.review = 0;
   stopped.approved_at = now;
+  active_wheel_event = static_cast<uint32_t>(review);
   wheels_armed = true;
   return true;  // Both goals stay zero. The old motion is never restored.
+}
+
+// Publish a copy, never the grant itself. A write to these two table items
+// invalidates the current stop and cannot set wheels_armed.
+static WheelStatus wheel_status;
+static void publish_wheel_status()
+{
+  if (!enforce_wheel_guard(millis())) {
+    wheel_status = {WheelStatus::locked, 0};
+    return;
+  }
+  wheel_status = {!stopped.sent ? WheelStatus::commanded :
+      stopped.post_approval_zero ? WheelStatus::ready : WheelStatus::approved,
+      active_wheel_event};
 }

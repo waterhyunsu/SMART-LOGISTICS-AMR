@@ -137,6 +137,12 @@ def host69(probes):
 @pytest.mark.parametrize('case', [
     'short', 'lost_sample', 'no_local_event', 'no_independent_stop',
     'missing_post_zero', 'expired_review', 'motion_then_loss',
+    'gate_first_link', 'gate_stock', 'gate_foreign', 'gate_before_linked_zero', 'gate_short',
+    'gate_no_local_event', 'gate_without_zero', 'gate_skipped_approval',
+    'gate_write_phase', 'gate_write_event', 'gate_event_change', 'gate_old_command',
+    'gate_premature_active', 'gate_expired', 'gate_replayed_ready', 'gate_motion_then_loss',
+    'gate_stop_before_motion', 'gate_stuck_ready', 'gate_stop_in_motion', 'gate_stuck_commanded',
+    'gate_ready_timeout', 'gate_approval_timeout',
 ])
 def test_host69_board_approval(host69, case):
     subprocess.run([host69, case], timeout=3, check=True)

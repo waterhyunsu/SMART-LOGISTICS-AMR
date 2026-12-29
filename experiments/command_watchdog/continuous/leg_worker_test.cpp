@@ -108,6 +108,8 @@ struct LeaseSDK : TestSDK {
     const int32_t voltage=1220;
     std::memcpy(image.data()+42,&voltage,sizeof(voltage));
     image[148]=image[149]=1;
+    const uint32_t phase=WheelStatus::locked;
+    std::memcpy(image.data()+WheelStatus::phase_addr,&phase,sizeof(phase));
   }
   void read_data_set() {
     const uint32_t stamp=20*++reads;
@@ -160,14 +162,16 @@ Input synthetic(ros_input::NavFrame & receiver, const ros_input::BoardRead & boa
   imu.orientation.w = odom.pose.pose.orientation.w = 1;
   odom.pose.pose.position.x = .033 * (joints.position[0] + joints.position[1]) / 2;
 
-  // PTY-only reverse leg. Integrate both wheel positions in the same
-  // synthetic world as the outbound leg, starting at its nominal target.
+  // PTY only. One process per leg, starting at its nominal pose.
+  // In the split case the outbound leg finishes facing the original HOME.
+  const bool split_out = leg.goal_id == Goal{5};
+  const bool split_back = leg.goal_id == Goal{7};
   const bool returning = leg.goal_id == Goal{3};
   const double pi = std::acos(-1.);
   const double travel = odom.pose.pose.position.x;
-  const double yaw = .033 * (joints.position[1] - joints.position[0]) / .287;
-  if (returning) {
-    static double previous = 0, x = .75, y = 0;
+  const double yaw = (split_back ? pi : 0.) + .033 * (joints.position[1] - joints.position[0]) / .287;
+  if (returning || split_out || split_back) {
+    static double previous = 0, x = split_out ? 0. : .75, y = 0;
     x += (travel-previous)*std::cos(yaw);
     y += (travel-previous)*std::sin(yaw);
     previous = travel;
@@ -219,8 +223,8 @@ Input synthetic(ros_input::NavFrame & receiver, const ros_input::BoardRead & boa
     cmd.twist.angular.z = seq < 8 ? 0. : (seq%20 < 10 ? .04 : -.04);
     if (leg.planned_m == .75) cmd.twist.angular.z = 0;
     static bool aligning = false;
-    if (returning && travel >= .75) aligning = true;
-    if (returning && seq >= 8 && (yaw < pi || aligning)) {
+    if ((returning || split_out || split_back) && travel >= .75) aligning = true;
+    if (seq >= 8 && ((returning && yaw < pi) || aligning)) {
       cmd.twist.linear.x = 0;
       cmd.twist.angular.z = .10;
     }
@@ -311,6 +315,11 @@ void trial(TestSDK & sdk, const std::string & mode) {
   auto pending = [&] {
     if (!straight) return seq < moving_until;
     if (mode == "out75") return latest.sample->x < .75;
+    if (mode == "split-out75")
+      // The two encoder positions round separately during the half-turn.
+      // Do not demand exact X again after crossing into the alignment phase.
+      return std::hypot(latest.sample->x - .75, latest.sample->y) >= .005 ||
+             std::abs(latest.sample->yaw) < std::acos(-1.) - .005;
     return latest.sample->x > .002 || std::abs(latest.sample->yaw) > .005;
   };
   while (pending()) {
@@ -398,7 +407,10 @@ void trial(TestSDK & sdk, const std::string & mode) {
       }
       if (straight) {
         if (mode == "out75") CHECK(latest.sample->x >= .75 && latest.sample->x < .755);
-        else CHECK(std::hypot(latest.sample->x, latest.sample->y) < .01 &&
+        else if (mode == "split-out75") {
+          CHECK(std::hypot(latest.sample->x - .75, latest.sample->y) < .005);
+          CHECK(std::abs(latest.sample->yaw) >= std::acos(-1.) - .005);
+        } else CHECK(std::hypot(latest.sample->x, latest.sample->y) < .01 &&
                    std::abs(latest.sample->yaw) <= .005);
         return;
       }
@@ -465,8 +477,13 @@ int main(int argc, char **argv) {
           return synthetic(receiver, board, seq, !stopping);
       }) ? 0 : 3;
     }
-    if (std::string(argv[1]) == "out75" || std::string(argv[1]) == "back75") {
-      if (std::string(argv[1]) == "back75") {
+    const std::string route(argv[1]);
+    if (route == "out75" || route == "back75" || route == "split-out75" || route == "split-back75") {
+      if (route == "split-out75" || route == "split-back75") {
+        const bool out = route == "split-out75";
+        sources.goal = leg.goal_id = out ? Goal{5} : Goal{7};
+        leg.plan_id = out ? Goal{6} : Goal{8};
+      } else if (route == "back75") {
         sources.goal = leg.goal_id = Goal{3};
         leg.plan_id = Goal{4};
       }

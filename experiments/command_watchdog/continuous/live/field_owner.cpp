@@ -87,10 +87,16 @@ struct Parked {
   }
   void await_reservation(bool inspect,int proof_fd) {
     bool initial_report=false;
+    uint32_t reports=0, locked_reports=0;
     const auto until=local_time().mono+(inspect?26000000000LL:120000000000LL);
     while (local_time().mono<until) {
       if (peer) check(peer->ready(node),"lost pinned Nav2 endpoints");
       sample();
+      // Reuse the same read. A parked legacy board remains inspectable.
+      const bool locked=BoardGrant::locked(BoardGrant::read(sdk));
+      ++reports;
+      if (locked) ++locked_reports;
+      if (!inspect) check(locked,"missing board lock report");
       do {
         spin();
         if (!inspect) {
@@ -125,6 +131,7 @@ struct Parked {
              <<" boundary_points="<<intake.post_boundary_points
              <<" unknown_points="<<intake.other_points
              <<" peak_ms="<<peak<<" min_cv="<<min_cv
+             <<" lock_reports="<<locked_reports<<"/"<<reports
              <<" blocked="<<intake.blocked()<<" authorized=false\n";
     check(intake.streams()==6 && intake.groups && intake.scans,"incomplete inspection");
   }
@@ -142,6 +149,7 @@ struct Supervisor {
     auto value=proof.take(op,seq);
     if (op=="preflight") {
       p.sample();
+      check(BoardGrant::locked(BoardGrant::read(p.sdk)),"board not locked in preflight");
       do {
         p.spin();
         check(!p.intake.blocked() && local_time().mono-p.start<50000000,"preflight timeout");

@@ -4,7 +4,12 @@
  static ControlItemVariables control_items;
 +#include "wheel_guard.hpp"
 
-@@ -579,2 +580,15 @@
+@@ -435,2 +436,4 @@
+   dxl_slave.addControlItem(ADDR_ORIENTATION_Z, control_items.orientation[3]);
++  dxl_slave.addControlItem(WheelStatus::phase_addr, wheel_status.phase);
++  dxl_slave.addControlItem(WheelStatus::event_addr, wheel_status.event);
+   // Items to check status of motors
+@@ -579,2 +582,15 @@
    update_connection_state_with_ros2_node();
 +  // A failed or late nonzero send may still have reached one or both wheels.
 +  // Try a single zero on lock, without deferring to the next periodic call.
@@ -20,17 +25,19 @@
 +  enforce_wheel_guard(millis());
 +  stop_on_lock();
 
-@@ -606,2 +620,4 @@
+@@ -606,2 +622,4 @@
    update_motor_status(INTERVAL_MS_TO_UPDATE_CONTROL_ITEM);
 +  enforce_wheel_guard(millis());
 +  stop_on_lock();
    update_battery_status(INTERVAL_MS_TO_UPDATE_CONTROL_ITEM);
-@@ -612,2 +628,4 @@
+@@ -612,2 +630,6 @@
++  publish_wheel_status();
++  stop_on_lock();
    dxl_slave.processPacket();
 +  finish_wheel_packet();
 +  stop_on_lock();
 
-@@ -617,8 +635,14 @@
+@@ -617,8 +639,14 @@
      pre_time_to_control_motor = millis();
 -    if(get_connection_state_with_ros2_node() == false){
 -      memset(goal_velocity_from_cmd, 0, sizeof(goal_velocity_from_cmd));
@@ -49,7 +56,7 @@
 +          goal_velocity[VelocityType::LINEAR], goal_velocity[VelocityType::ANGULAR]));
 +      stop_on_lock();
      }
-@@ -747,4 +771,6 @@
+@@ -747,4 +775,6 @@
      if(get_connection_state_with_motors() == true){
 -      motor_driver.read_present_position(control_items.present_position[MortorLocation::LEFT], control_items.present_position[MortorLocation::RIGHT]);
 -      motor_driver.read_present_velocity(control_items.present_velocity[MortorLocation::LEFT], control_items.present_velocity[MortorLocation::RIGHT]);
@@ -58,11 +65,16 @@
 +      if (!motor_driver.read_present_velocity(control_items.present_velocity[MortorLocation::LEFT],
 +          control_items.present_velocity[MortorLocation::RIGHT])) lock_wheels();
        if(motor_driver.read_present_current(current_l, current_r) == true){
-@@ -815,2 +841,3 @@
+@@ -815,2 +845,3 @@
      case ADDR_CMD_VEL_LINEAR_X:
 +      if (!accept_axis_write(WheelAxis::Linear, control_items.cmd_vel_linear[0], dxl_err_code)) break;
        goal_velocity_from_cmd[VelocityType::LINEAR] = constrain((float)(control_items.cmd_vel_linear[0]*0.01f), min_linear_velocity, max_linear_velocity);
-@@ -819,2 +846,3 @@
+@@ -819,2 +850,8 @@
++    case WheelStatus::phase_addr:
++    case WheelStatus::event_addr:
++      lock_wheels();
++      dxl_err_code = DXL_ERR_ACCESS;
++      break;
      case ADDR_CMD_VEL_ANGULAR_Z:
 +      if (!accept_axis_write(WheelAxis::Angular, control_items.cmd_vel_angular[2], dxl_err_code)) break;
        goal_velocity_from_cmd[VelocityType::ANGULAR] = constrain((float)(control_items.cmd_vel_angular[2]*0.01f), min_angular_velocity, max_angular_velocity);

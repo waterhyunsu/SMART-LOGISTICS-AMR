@@ -439,8 +439,18 @@ def test_missing_wheel_samples():
 @pytest.mark.skipif(os.getenv('MOVEIT_TEST_TWO_LEGS') != '1', reason='~110s PTY endurance trial')
 def test_two_pty_legs(staged_worker):
     """Fresh PTY per leg, nominal turnaround pose. No localization or Nav2."""
+    _pty_pair(staged_worker, split=False)
+
+
+@pytest.mark.skipif(os.getenv('MOVEIT_TEST_TWO_LEGS') != '1', reason='~115s PTY endurance trial')
+def test_split_pty_legs(staged_worker):
+    """Two independent mock starts with a half-turn at the end of each."""
+    _pty_pair(staged_worker, split=True)
+
+
+def _pty_pair(staged_worker, *, split):
     from experiments.command_watchdog.mock_opencr import MockOpenCR
-    for direction in ('out75', 'back75'):
+    for direction in (('split-out75', 'split-back75') if split else ('out75', 'back75')):
         with MockOpenCR(waffle_geometry=True) as board:
             proc = subprocess.run([staged_worker, direction], stdin=board._slave,
                                   timeout=105, text=True, capture_output=True)
@@ -452,7 +462,11 @@ def test_two_pty_legs(staged_worker):
             from itertools import groupby
             phases = [key for key, _ in groupby((v, w) for _, v, w in
                                                 board.commands[moving[0]:moving[-1]+1])]
-            assert phases == ([(3, 0)] if direction == 'out75' else [(0, 10), (3, 0), (0, 10)])
+            if split:
+                assert phases == [(3, 0), (0, 10)]
+                assert 55 < board.commands[moving[-1]+1][0] - board.commands[0][0] < 90
+            else:
+                assert phases == ([(3, 0)] if direction == 'out75' else [(0, 10), (3, 0), (0, 10)])
             end = board.commands[moving[-1]+1][0]
             straight = sum(b[0] - a[0] for a, b in zip(board.commands, board.commands[1:])
                            if a[1] == 3)

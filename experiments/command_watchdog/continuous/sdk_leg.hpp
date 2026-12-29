@@ -4,6 +4,7 @@
 #include "local_link.hpp"
 #include "nav_frame.hpp"
 #include "approval.hpp"
+#include "board_grant.hpp"
 
 namespace moveit_guard::continuous {
 // Do not renew the heartbeat during the supervisor's two-second handoff.
@@ -48,6 +49,7 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
     std::optional<uint8_t> sent;
     uint8_t next=0;
     BoardLease lease;
+    BoardGrant grant;
     const bool field = mode=="REAL";
     return serve_leg(fd, mode, sdk, binding, plan, [&](uint64_t seq, bool stopping, bool confirmed) {
       if (sdk.guard_fault.load()) throw std::runtime_error("SDK fault");
@@ -56,6 +58,9 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
       const ros_input::OpenCRFrame frame(sdk, started.mono, started.wall);
       const auto byte=[&](int address){ return sdk.template get_data_from_device<uint8_t>(address,1); };
       lease.check(byte, sent, field && stopping && confirmed, frame.board().velocity);
+      const auto status = field ? BoardGrant::read(sdk) : WheelStatus{};
+      if (field && lease.expired() && !BoardGrant::locked(status))
+        throw std::invalid_argument("board still armed at lease expiry");
       next=static_cast<uint8_t>(byte(19)+1);
       receiver.feedback().capture(frame);
       auto metadata = collect(receiver, frame.board(), seq, stopping);
@@ -64,6 +69,7 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
           input.sample->board_ms != frame.board().board_ms)
         throw std::invalid_argument("unexpected feedback transaction");
       approval.check(input,local_time().mono,stopping);
+      if (field) grant.check(status, sent.has_value(), input, local_time().mono, stopping, confirmed);
       if (!sent && (input.sample->velocity[0] || input.sample->velocity[1] ||
                     (input.command && (input.command->linear || input.command->angular))))
         throw std::invalid_argument("board must start stationary");
@@ -81,6 +87,7 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
         return refreshed;
       },next);
       if (!refreshed || sdk.guard_fault.load()) return false;
+      if (field) grant.acknowledged(local_time().wall);
       sent=next;
       return true;
     }, std::move(verify), [&lease] {return lease.expired();});
