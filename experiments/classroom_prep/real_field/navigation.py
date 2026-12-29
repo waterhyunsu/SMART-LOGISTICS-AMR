@@ -3,7 +3,7 @@
 The driver boundary must independently enforce its stop deadline. No Web
 client can set observations, authorize a leg, release a hold or set poses.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import combinations
 import math
 import threading
@@ -17,6 +17,7 @@ from mission_manager.navigation_commands import (
 from mission_manager.stop_window import StopWindow
 from .budget_bench import BudgetBench, ROUTE, sample_current
 from .planned_driver import PlannedDriver, Progress
+from .stop_policy import DriveConfig, StopEvidence, stop_blockers
 
 
 def _valid_gid(gid):
@@ -42,8 +43,8 @@ class Observation:
     localized: bool
     navigation_ready: bool
     continuous_ready: bool
-    brake_verified: bool
-    comm_loss_verified: bool
+    brake_verified: bool | None
+    comm_loss_verified: bool | None
     supervised: bool
     logistics_idle: bool
     stopped: bool
@@ -54,16 +55,28 @@ class Observation:
     # Driver ownership from binding through the fresh post-stop report.
     goal_id: str | None = None
     odom_gid: bytes = b''
+    drive: DriveConfig | None = None
+    stop_evidence: StopEvidence | None = None
 
-    def valid(self, now, revision):
+    def live_valid(self, now, revision):
+        """Current operating conditions only. Idle and stop qualification are separate."""
         return (_valid_gid(self.odom_gid) and self.revision == revision and _valid_pose(self.pose)
                 and sample_current(now, self.stamp)
                 and type(self.voltage) in (float, int) and 11.20 <= self.voltage <= 13.
                 and type(self.raw_near_hits) is int and self.raw_near_hits == 0
                 and all(v is True for v in (
                     self.hw_ready, self.clearance, self.localized, self.navigation_ready,
-                    self.continuous_ready, self.brake_verified, self.comm_loss_verified,
-                    self.supervised, self.logistics_idle, self.clock_ok)))
+                    self.continuous_ready, self.supervised, self.logistics_idle, self.clock_ok)))
+
+    def with_stop_evidence(self, drive, evidence):
+        return replace(self, drive=drive, stop_evidence=evidence)
+
+    def stop_blockers(self):
+        return stop_blockers(self.brake_verified, self.comm_loss_verified,
+                             self.drive, self.stop_evidence)
+
+    def valid(self, now, revision):
+        return self.live_valid(now, revision) and not self.stop_blockers()
 
     def idle(self):
         return (self.stopped is True and self.no_active_goal is True
@@ -100,11 +113,14 @@ class FieldNavigation:
         if self._planned and driver.mode != self._mode:
             raise ValueError('watchdog mode mismatch')
         self._needs_plan = self._replay or self._planned
+        from .direct_trip import F75Pair
+        direct = not bench and self._planned and type(targets) is F75Pair
         if not bench:
-            if not isinstance(targets, FieldFiles):
+            if not direct and not isinstance(targets, FieldFiles):
                 raise ValueError('REAL needs reconciled field files')
             targets = targets.load(revision)
-        self._points = {k: tuple(targets[k]) for k in validated_ids(targets)}
+        ids = ('HOME', 'F75') if direct else validated_ids(targets)
+        self._points = {k: tuple(targets[k]) for k in ids}
         if (not all(_valid_pose(p) for p in self._points.values())
                 or any(math.dist(a[:2], b[:2]) <= .16
                        for a, b in combinations(self._points.values(), 2))

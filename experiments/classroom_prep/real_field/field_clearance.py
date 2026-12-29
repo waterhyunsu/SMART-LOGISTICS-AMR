@@ -124,12 +124,17 @@ class SweptClearance:
     """
 
     def __init__(self, files, revision, *, radius_m, clock):
-        if type(files) is not FieldFiles or type(revision) is not str or not callable(clock):
+        from .direct_trip import F75Pair
+        direct = type(files) is F75Pair
+        if ((not direct and type(files) is not FieldFiles)
+                or (direct and files.radius_m != radius_m)
+                or type(revision) is not str or not callable(clock)):
             raise ValueError('expected reconciled files, revision and owner clock')
         files.load(revision)
+        waypoints = files.waypoint_bytes() if direct else files.waypoints.read_bytes()
         with check_map.open_map(files.map_yaml) as (meta, image, raw, pgm):
             hashes = {name: hashlib.sha256(data).hexdigest() for name, data in (
-                ('map_yaml', raw), ('image', pgm), ('waypoints_yaml', files.waypoints.read_bytes()))}
+                ('map_yaml', raw), ('image', pgm), ('waypoints_yaml', waypoints))}
             if reconcile.map_revision(hashes) != revision:
                 raise ValueError('input changed after reconciliation')
             self._raster = _Raster(meta, image, radius_m)

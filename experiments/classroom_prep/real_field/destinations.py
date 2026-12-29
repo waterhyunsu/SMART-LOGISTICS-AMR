@@ -7,6 +7,13 @@ from experiments.classroom_prep.map import check_map, reconcile
 from experiments.classroom_prep.map.draft_points import IDS as FIELD_IDS
 
 
+@dataclass(frozen=True)
+class Proposal:
+    command_id: str
+    waypoint_id: str
+    map_revision: str
+
+
 PAIR_IDS = ('HOME', 'S1')
 
 

@@ -143,6 +143,9 @@ class PlannedDriver:
 
     def _accept(self, report, *, stopping):
         last = self._feedback
+        early = (not stopping and self.mode == 'REAL' and self._requires_executing
+                 and self._live and self.moving and type(report) is Feedback
+                 and report.state == 'stopping' and report.zero_ack_ns == report.checked_ns)
         if (self._port.mode != self.mode or type(report) is not Feedback
                 or report.binding != self._binding
                 or type(report.seq) is not int or report.seq != self._seq
@@ -157,8 +160,8 @@ class PlannedDriver:
                 or (last and (not sample_current(self._clock(), last.stamp)
                               or report.stamp <= last.stamp or report.checked_ns <= last.checked_ns
                               or report.read_ns <= last.read_ns))
-                or report.state not in ('pending', 'confirmed')
-                or (not stopping and (report.state != 'pending' or report.zero_ack_ns))
+                or (not early and report.state not in ('pending', 'confirmed'))
+                or (not stopping and not early and (report.state != 'pending' or report.zero_ack_ns))
                 or (last and last.zero_ack_ns and report.zero_ack_ns != last.zero_ack_ns)
                 or (last and last.state == 'confirmed' and report.state != 'confirmed')
                 or (report.state == 'confirmed' and not 0 < report.zero_ack_ns < report.read_ns)):
@@ -168,6 +171,7 @@ class PlannedDriver:
 
     def advance(self, *, executing=False):
         if (self._failed or self._revoked or not self._binding or self._port.mode != self.mode
+                or (self._feedback and self._feedback.state == 'stopping')
                 or not self._heartbeat or not self.monitor.current(self._clock())):
             return self._fail()
         stamp, issued = self._heartbeat
