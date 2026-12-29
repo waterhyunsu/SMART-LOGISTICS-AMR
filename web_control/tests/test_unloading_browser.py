@@ -40,7 +40,9 @@ def test_unloading_alerts_follow_only_current_server_event(db_path, mock_a, path
             page.wait_for_function(f"{screen}.sock?.readyState === 1")
             alert = page.locator("#unloading-alert")
             writes = []
-            page.on("request", lambda req: writes.append(req.method) if req.method == "POST" else None)
+            # 화면이 열릴 때 센서 모드를 묻는 빈 요청({})은 조작이 아니므로 세지 않는다 (늦게 도착할 수 있음)
+            page.on("request", lambda req: writes.append(req.method) if req.method == "POST" and not (
+                req.url.endswith("/api/mock/sensors") and req.post_data == "{}") else None)
 
             def send(event):
                 if event is None:

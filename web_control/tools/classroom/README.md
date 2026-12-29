@@ -40,5 +40,10 @@ python3 web_control/tools/classroom/combined_web_classroom.py --database $D/e.sq
 | `nav1218_here.py` · `nav1218_cargo.py` · `nav1218_sensor.py` · `nav1218_stops.py` · `nav1218_map.py` · `nav1218_room.py` | 현재 위치 이름 · 적재함 · 수동 센서·2회 운행 · 목적지 4개 · 지도 · PC·휴대폰 같은 지도 | 불필요 |
 | `nav1221_handoff_btn.py` · `nav1221_onepose_check.py` | 인계 화면 "무적재 이동" 버튼 · 위치 하나 | 불필요 |
 | `nav1221_manual.py` · `nav1221_extra.py` · `nav1221_stale.py` | #56 통합 서버 화면 확인 (V·X·준비 신호 소실) | Jazzy 필요 |
+| `nav1228_alert.py` | A #73 미하역 알림 연결: 지정 칸 → 30초 직원 재알림 → 60초 관제 지원 → 하역 후 확인 대기, 잘못된 칸·센서 단절·응답 유실·A 끊김·재시작 (`fast_alert_a.py`로 A MOCK 알림 시계 10배) | 불필요 |
+| `nav1218_ops.py` | 무적재 화면의 물류 운행·적재함 칸, 화면 크기 | 불필요 |
+| `nav1228_gap.py` | 정지 원인·다른 작업 점유·적재로 이동 잠금·위치 미확인·전달 완료 안내 | 불필요 |
+| `nav1228_more.py` · `nav1228_more2.py` | 끊김·재시작·동시 조작·머리줄 문구·화면 크기·무작위 조작 | 불필요 |
+| `nav1228_mentor.py` | 휴대폰 인계 화면 짐 운반 주문 (접힘·현재 위치·연타·응답 유실·한도) | 불필요 |
 
 실행 예: `python3 web_control/tests/browser/vm/nav1218_z.py /tmp/out/z` (인수는 파일 첫 줄 설명 참고).

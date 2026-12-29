@@ -145,7 +145,8 @@ function renderRecovery(a) {
   }
   el.innerHTML = [
     recoverySlow(rk) ? '<b>A 복구 지연</b> — 10초 넘게 복구가 끝나지 않았습니다' : '<b>A 복구 확인 중</b> — A가 진행 중이던 이동의 결과를 확정하지 못했습니다',
-    ' (예: 이동 목표 중단, A 재시작, 로봇 위치·준비 신호 끊김).',   // 원인을 A가 따로 주지 않으므로 하나로 단정하지 않음
+    a.recovery_reason ? ` — <b>원인(A): ${esc(RECOVERY_REASON_KO[a.recovery_reason] || a.recovery_reason)}</b>.`   // #62 A 가 준 원인
+      : ' (예: 이동 목표 중단, A 재시작, 로봇 위치·준비 신호 끊김).',   // 원인이 없는 옛 서버: 하나로 단정하지 않음
     allDone(a) ? ' <b>적재·하역 확인은 모두 끝났고</b>, HOME 복귀만 확인되지 않았습니다.' : '',
     ' 기존 목표의 도착이 확인돼 A가 풀어 주는 경우도 있지만, <b>주행 실패나 로봇 위치·준비 신호 끊김으로 멈춘 경우에는 신호가 돌아와도 저절로 풀리지 않습니다</b>(#56 · A1_MOCK 3절 관제 확인). 풀린 뒤에는 실행을 다시 요청합니다.',
     ' 오래 풀리지 않으면 로봇의 실제 위치를 확인하고 A 담당자에게 알려 주세요. 웹에서 직접 주행을 재개하지 않습니다.',
@@ -168,6 +169,7 @@ function renderNow(a, j, stale) {
     : a.recovery_required ? ['warn', `${wp ? `${esc(wp)} · ` : ''}복구 확인 중`]
     : j.phase === 'offline' ? ['bad', esc(j.block)]
     : motionUnconfirmed(a) ? ['warn', `${esc(wp)} · ${KO.motion_unknown}`]
+    : j.phase === 'arrived' && notObserved(j, a) ? ['warn', `${esc(wp)} 도착 · 센서 상태 확인 중 (도착 뒤 표본 대기)`]
     : j.phase === 'arrived' ? [j.block ? 'warn' : 'wait', `${esc(wp)} 도착 · ${j.kind} 확인 대기`]
     : j.phase === 'moving' && a.bag_slots && (a.bag_slots.alarm || a.bag_slots.dispatch_ready === false) ? ['warn', `${esc(toWp(wp))} 이동 중 · 적재함 상태가 배정과 다릅니다 (도착해도 되돌리기 전에는 인계 불가)`]
     : j.phase === 'moving' ? ['move', `${esc(toWp(wp))} 이동 중 · 도착하면 ${j.kind}`]
@@ -199,6 +201,7 @@ function renderNow(a, j, stale) {
       <button class="confirm wide" data-retry="${esc(j.openEvent.event_id)}" ${j.requiresRun ? 'disabled' : ''}>재전송</button>`;
   } else {
     const hint = j.block ? `<p class="small err">${esc(j.block)}</p>`
+      : notObserved(j, a) ? '<p class="small">도착 뒤 두 칸의 센서 상태를 확인하고 있습니다. 가방은 그대로 두세요.</p>'
       : j.waitSensor ? `<p class="small">${j.target}번 칸${j.step.kind === 'PICKUP' ? '에 가방을 넣어' : '에서 가방을 꺼내'} 주세요. 센서가 확인되면 버튼이 켜집니다.</p>`
       : j.tiles ? '' : `<p class="small">${j.step.kind === 'PICKUP' ? '가방을 실은 뒤' : '가방을 내린 뒤'} 누르세요 <span class="muted">(센서 미사용 · 수동 인계)</span></p>`;
     html = `${hint}<button class="confirm wide" data-handoff="${esc(j.step.step_id)}" ${j.canConfirm ? '' : 'disabled'}>${
@@ -601,11 +604,13 @@ function draw(a) {
   // 로봇(MOCK 위치)은 맨 위에 — 지점에 서 있어도 보이게 (이름표는 옆이라 가리지 않음)
   $('#lg-robot').hidden = !a.robot;
   if (a.robot) {
+    S.robotSeen = true;   // 위치를 주던 A 가 잠시 빼면 '미연동'이 아니라 '미확인'
     const [X, Y] = px(a.robot.x, a.robot.y, v);
     ctx.beginPath(); ctx.arc(X, Y, 8, 0, Math.PI * 2); ctx.fillStyle = '#2563eb'; ctx.fill();
     ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.stroke();
     $('#robot-text').textContent = `${a.source === 'MOCK' ? 'MOCK 위치' : '위치'} x ${a.robot.x.toFixed(2)} y ${a.robot.y.toFixed(2)}`;
-  } else $('#robot-text').textContent = a.recovery_required ? '로봇 위치 미확인 — A 재시작·정지 뒤 위치 없음 (HOME으로 가정하지 않음)' : '실제 위치 미연동 — 목표만 표시';
+  } else $('#robot-text').textContent = a.recovery_required ? '로봇 위치 미확인 — A 재시작·정지 뒤 위치 없음 (HOME으로 가정하지 않음)'
+    : S.robotSeen ? '로봇 위치 미확인 — A가 지금 위치를 주지 않음 (HOME으로 가정하지 않음)' : '실제 위치 미연동 — 목표만 표시';
 }
 function roundRect(x, y, w, h, r) {
   ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
@@ -673,7 +678,7 @@ $('#run-btn').onclick = async () => {
     if (S.snap?.a_state?.mission_id !== a.mission_id) return;
     // 응답 유실(504): A 가 실행을 허용했을 수도 있다. 단정하지 않고 상태를 다시 조회해 운행 승인 표시로 안내
     msg(e.status === 504 ? '실행 요청 결과를 받지 못했습니다 — A 상태를 다시 조회합니다. 운행 승인 표시(승인됨/실행 요청 전)가 A 기준입니다.' : reasonKo(e.message)); }
-  finally { if (S.running === a.mission_id) S.running = null; await refresh(); }               // 거절·수락 뒤 상태 다시 조회. 자동 재실행 없음
+  finally { if (S.running === a.mission_id) S.running = null; await refresh(S); }               // 거절·수락 뒤 상태 다시 조회. 자동 재실행 없음
 };
 $('#detail-toggle').onclick = () => {
   const d = $('#detail'); d.hidden = !d.hidden;
