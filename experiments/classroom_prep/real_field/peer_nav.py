@@ -78,7 +78,7 @@ def peer_arguments(node, peers):
     return ['--supervised-peer', *expected]
 
 
-def lifecycle(node, name, configure=False):
+def lifecycle(node, name, configure=False, *, localization=False):
     import rclpy
     from lifecycle_msgs.msg import State, Transition
     from lifecycle_msgs.srv import ChangeState, GetState
@@ -88,8 +88,13 @@ def lifecycle(node, name, configure=False):
         try:
             if not cli.wait_for_service(timeout_sec=6.):
                 raise RuntimeError(f'{name}: service missing')
-            if node.get_node_names_and_namespaces().count((name, '/')) != 1:
-                raise RuntimeError(f'{name}: ambiguous lifecycle owner')
+            deadline = time.monotonic() + 2.
+            owners = node.get_node_names_and_namespaces().count((name, '/'))
+            while owners == 0 and time.monotonic() < deadline:
+                time.sleep(.02)
+                owners = node.get_node_names_and_namespaces().count((name, '/'))
+            if owners != 1:
+                raise RuntimeError(f'{name}: expected one lifecycle owner, found {owners}')
             future = cli.call_async(req)
             rclpy.spin_until_future_complete(node, future, timeout_sec=8.)
             if not future.done():
@@ -98,18 +103,25 @@ def lifecycle(node, name, configure=False):
         finally:
             node.destroy_client(cli)
 
+    if localization and name not in ('map_server', 'amcl'):
+        raise ValueError('only localization nodes may activate')
     if configure:
         req = ChangeState.Request()
         req.transition.id = Transition.TRANSITION_CONFIGURE
         if not call('change_state', ChangeState, req).success:
             raise RuntimeError(f'{name}: configure failed')
+        if localization:
+            req = ChangeState.Request()
+            req.transition.id = Transition.TRANSITION_ACTIVATE
+            if not call('change_state', ChangeState, req).success:
+                raise RuntimeError(f'{name}: activation failed')
     state = call('get_state', GetState, GetState.Request()).current_state
-    if state.id != State.PRIMARY_STATE_INACTIVE:
+    if state.id != (State.PRIMARY_STATE_ACTIVE if localization else State.PRIMARY_STATE_INACTIVE):
         raise RuntimeError(f'{name}: unexpected lifecycle state {state.label}')
 
 
 @contextmanager
-def inactive(node, config, *, model=False):
+def inactive(node, config, *, model=False, localization=False):
     from ament_index_python.packages import get_package_prefix
     children = []
     try:
@@ -122,13 +134,17 @@ def inactive(node, config, *, model=False):
                 [str(exe), '--ros-args', '--params-file', str(config),
                  '-r', 'joint_states:=~/unused_joints', '--log-level', 'warn'],
                 stdin=subprocess.DEVNULL))
-        for name in NODES:
+        for name in NODES + (('map_server', 'amcl') if localization else ()):
             pkg = 'nav2_' + name
             exe = Path(get_package_prefix(pkg)) / 'lib' / pkg / name
-            args = [str(exe), '--ros-args', '--params-file', str(config),
-                    '-r', '__node:=' + name, '--log-level', 'warn']
+            args = [str(exe), '--ros-args', '--params-file', str(config), '--log-level', 'warn']
+            if name in NODES:
+                args.extend(['-r', '__node:=' + name])
             children.append(subprocess.Popen(args, stdin=subprocess.DEVNULL))
-            lifecycle(node, name, configure=True)
+            if name in NODES:
+                lifecycle(node, name, configure=True)
+            else:
+                lifecycle(node, name, configure=True, localization=True)
         yield children
     finally:
         for p in children:
@@ -192,7 +208,7 @@ def matches_odom_tf(odom, tf, *, lookup=False):
             all(abs(a-b) <= 1e-12 for a, b in zip(values, received)))
 
 
-def observe(node, children, seconds, *, model=False):
+def observe(node, children, seconds, *, model=False, capture=None):
     import rclpy
     from action_msgs.msg import GoalStatusArray
     from geometry_msgs.msg import TwistStamped
@@ -223,8 +239,12 @@ def observe(node, children, seconds, *, model=False):
         ts = msg.header.stamp
         stamp = ts.sec * 10**9 + ts.nanosec if 0 <= ts.nanosec < 10**9 else 0
         timing[topic].add(stamp, now)
+        if capture is not None and topic == '/scan' and stamp > 0:
+            capture.scan(msg, stamp)
         if topic == '/odom' and stamp > 0:
             recent.append(msg)
+            if capture is not None:
+                capture.odom(msg, stamp)
 
     node.create_subscription(TwistStamped, CMD, unexpected, 5)
     node.create_subscription(GoalStatusArray, STATUS, unexpected, qos_profile_action_status_default)
@@ -233,6 +253,8 @@ def observe(node, children, seconds, *, model=False):
     node.create_subscription(TFMessage, '/tf', transforms, 100)
     tf = Buffer()
     listener = TransformListener(tf, node, spin_thread=False)
+    if capture is not None:
+        capture.attach(node, tf)
     nav = sensors = None
     ready_by = time.monotonic() + 6
     until = ready_by
@@ -262,6 +284,9 @@ def observe(node, children, seconds, *, model=False):
         raise RuntimeError('Nav2 endpoints missing')
     for name in NODES:
         lifecycle(node, name)
+    if capture is not None and capture.localizing:
+        for name in ('map_server', 'amcl'):
+            lifecycle(node, name, localization=True)
     listener.unregister()
     counts = {key: trace.count for key, trace in timing.items()}
     for topic, trace in timing.items():
@@ -294,6 +319,8 @@ def observe(node, children, seconds, *, model=False):
     print('SENSOR_PINS', *sensors, flush=True)
     print('PEER_COUNTS', counts, 'map_to_base=', tf.can_transform(
         'map', 'base_footprint', rclpy.time.Time()), 'authorized=false', flush=True)
+    if capture is not None:
+        capture.finish(sensors, timing)
 
 
 def model_parameters():
@@ -316,8 +343,18 @@ def main():
     parser.add_argument('--seconds', type=int, default=60, choices=range(5, 181), metavar='5..180')
     parser.add_argument('--waffle-pi-model', action='store_true',
                         help='check nominal factory transforms, not measured sensor geometry')
+    parser.add_argument('--capture', type=Path, help='new private directory outside the checkout')
+    parser.add_argument('--localize', nargs=2, type=Path, metavar=('MAP_YAML', 'PRIOR_CAPTURE'),
+                        help='stationary map server and AMCL only, requires model and new capture')
     args = parser.parse_args()
     check_env(os.environ)
+    capture = None
+    if args.localize and not (args.capture and args.waffle_pi_model):
+        parser.error('localization requires --capture and --waffle-pi-model')
+    if args.capture:
+        from .stationary_amcl import Capture, Localization
+        capture = (Localization(args.capture, *args.localize) if args.localize
+                   else Capture(args.capture))
     import rclpy
     import yaml
     from ament_index_python.packages import get_package_share_directory
@@ -330,6 +367,8 @@ def main():
         params = {k: merged[k] for k in NODES}
         if args.waffle_pi_model:
             params['robot_state_publisher'] = model_parameters()
+        if args.localize:
+            params.update(capture.params(yaml.safe_load(base.read_text())['amcl']))
         config.write_text(yaml.safe_dump(params))
         rclpy.init(args=[])
         node = rclpy.create_node('moveit_stationary_peer', start_parameter_services=False)
@@ -337,8 +376,9 @@ def main():
             time.sleep(1.)
             if node.get_node_names() != [node.get_name()]:
                 raise RuntimeError('start on the PC first in an empty peer domain')
-            with inactive(node, config, model=args.waffle_pi_model) as children:
-                observe(node, children, args.seconds, model=args.waffle_pi_model)
+            with inactive(node, config, model=args.waffle_pi_model,
+                          localization=bool(args.localize)) as children:
+                observe(node, children, args.seconds, model=args.waffle_pi_model, capture=capture)
         finally:
             node.destroy_node()
             rclpy.try_shutdown()

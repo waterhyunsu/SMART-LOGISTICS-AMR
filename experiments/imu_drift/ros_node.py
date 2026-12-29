@@ -112,8 +112,10 @@ class ExactPairs:
         return True
 
 
-def connect(node, *, fail_on_loss=False):
+def connect(node, *, fail_on_loss=False, parked_probe=False):
     """Validate resolved topics before creating any sensor publisher."""
+    if parked_probe and (not fail_on_loss or node.get_name() != 'moveit_parked_bias_probe'):
+        raise ValueError('stationary inspection only')
     for topic in (IMU, JOINTS, OUTPUT):
         if node.resolve_topic_name(topic) != topic:
             raise ValueError(f"Topic remapping is disabled for {topic}")
@@ -135,6 +137,9 @@ def connect(node, *, fail_on_loss=False):
         warned = False
 
     pairs = ExactPairs(emit, lambda: node.get_clock().now().nanoseconds)
+    if parked_probe:
+        from .parked_bias import ParkedBias
+        pairs.state = ParkedBias()
 
     def health():
         nonlocal warned, last_health

@@ -12,7 +12,7 @@ from . import field_runtime as runtime
 def graph(monkeypatch):
     pubs = {
         '/scan': ('lidar', 'sensor_msgs/msg/LaserScan'),
-        '/moveit/imu_corrected': ('corrector', 'sensor_msgs/msg/Imu'),
+        '/moveit/imu_corrected': ('moveit_imu_corrector', 'sensor_msgs/msg/Imu'),
         '/imu': ('moveit_field_owner', 'sensor_msgs/msg/Imu'),
         '/joint_states': ('moveit_field_owner', 'sensor_msgs/msg/JointState'),
         '/battery_state': ('moveit_field_owner', 'sensor_msgs/msg/BatteryState'),
@@ -92,6 +92,14 @@ def test_deny_untrusted_or_missing_sources(graph, fault):
     else:
         process.poll.return_value = 1
     with pytest.raises((ValueError, RuntimeError, TimeoutError)):
+        runtime._device_sources(node, pins, process)
+
+
+@pytest.mark.parametrize('name', ['moveit_parked_bias_probe', '_NODE_NAME_UNKNOWN_', 'other'])
+def test_stationary_or_unknown_corrector_cannot_supply_motor_session(graph, name):
+    node, pins, topics, process = graph
+    topics['/moveit/imu_corrected'][0].node_name = name
+    with pytest.raises(ValueError, match='driving IMU'):
         runtime._device_sources(node, pins, process)
 
 

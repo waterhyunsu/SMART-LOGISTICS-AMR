@@ -431,6 +431,9 @@ def _device_sources(node, pins, process=None):
             if len(endpoints) != 1:
                 raise ValueError('missing or competing sensor source')
             pub = endpoints[0]
+            if (topic == '/moveit/imu_corrected' and
+                    (pub.node_name != 'moveit_imu_corrector' or pub.node_namespace != '/')):
+                raise ValueError('expected the driving IMU corrector')
             gid = bytes(pub.endpoint_gid)
             if (not _valid_gid(gid) or ids.setdefault(topic, gid) != gid
                     or (topic in _EXTERNAL and pub.topic_type != _EXTERNAL[topic])
