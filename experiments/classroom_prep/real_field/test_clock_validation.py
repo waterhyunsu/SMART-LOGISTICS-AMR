@@ -46,3 +46,34 @@ def test_missing_or_partial(bad):
 def test_clock_jump_or_bad_reply(last):
     with pytest.raises(ValueError):
         evaluate(trace(probe(1), probe(2), probe(3), last), 3)
+
+
+def test_previous_clock_bounds_distinguish_midpoint_and_possible_sensor_failures():
+    clock = trace(*(probe(i, delta=3) for i in range(1, 5)))
+    # The latest reply is simultaneous and must not count. Three earlier
+    # replies bracket the offset at 2..4 ms. Raw ages are -3 ms and 176 ms.
+    _, _, _, _, wall, _, mono, _, _ = clock['rows'][-1]
+    sensors = dict(kind='sensors', complete=True, synthetic_transport_only=True, rows=[
+        ('/scan', wall+3_000_000, wall, mono, None, None),
+        ('/odom', wall-176_000_000, wall, mono, None, None)])
+    before = deepcopy(sensors)
+    result = evaluate(clock, 3, sensors=sensors)
+    assert sensors == before and not result['motion_authorized']
+    a = result['sensor_estimates']
+    assert a['synthetic_transport_only'] and a['raw_faults'] == {'future': 1}
+    assert a['compared'] == 2 and a['unavailable'] == 0
+    assert a['midpoint_future'] == a['midpoint_expired'] == 0
+    assert a['possible_future'] == a['possible_expired'] == 1
+    assert a['minimum_lower_ms'] == -1 and a['minimum_midpoint_ms'] == 0
+    assert a['maximum_midpoint_ms'] == 179
+
+
+@pytest.mark.parametrize('delta,wall_step', [(0, 0), (180_000_000, 0), (1, 5_000_000)])
+def test_no_sensor_estimate_for_pending_stale_or_unrelated_clock(delta, wall_step):
+    clock = trace(*(probe(i) for i in range(1, 4)))
+    _, _, _, _, wall, _, mono, _, _ = clock['rows'][-1]
+    sensors = dict(kind='sensors', complete=True, rows=[
+        ('/scan', wall, wall+delta+wall_step, mono+delta, None, None)])
+    result = evaluate(clock, 3, sensors=sensors)['sensor_estimates']
+    assert result['unavailable'] == 1 and not result['compared']
+    assert result['minimum_lower_ms'] is None
