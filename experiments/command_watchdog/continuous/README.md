@@ -4,6 +4,33 @@
 
 [ros_input.hpp](ros_input.hpp)는 Jazzy 메시지와 보드 읽기 결과를 검사한다. [driver_cycle.hpp](driver_cycle.hpp)는 장치의 쓰기 잠금을 얻은 뒤 입력을 다시 확인하고 속도를 선택한다. 이전 쓰기 응답은 실제 호출의 성공과 완료 시각으로 결정한다. 쓰기 실패 시 0 전송을 시도하고 잠근다. [leg_worker.hpp](leg_worker.hpp)는 별도 스레드에서 한 목표의 쓰기와 만료를 감시한다. 실제 장치 열기, ROS 구독과 현장 승인 발급은 포함하지 않는다.
 
+## 모터 감시 버전 재개
+
+12월 29일 [설치된 보드 버전과 다음 시험](../../../docs/FIELD_STATUS.md)을 먼저 확인한다. 아래는 **별도 빌드까지만** 수행한다. 시스템에 설치하거나 보드 포트를 열지 않는다. 기존의 버튼 시험 빌드와 구분한다. 실제 기체의 Jazzy SDK 헤더 상위 경로와 공유 라이브러리, 검토한 TurtleBot3 원본을 사용한다. UTM에서 만든 실행 파일을 기체에 그대로 복사하지 않는다.
+
+저장소 루트에서 다음 명령으로 빌드한다.
+
+```bash
+(
+  set -e
+  umask 077
+  : "${TB3_SOURCE:?}" "${DXL_INCLUDE:?}" "${DXL_LIBRARY:?}"
+  source /opt/ros/jazzy/setup.bash
+  set -u
+  work=$(mktemp -d)
+  live=experiments/command_watchdog/continuous/live
+  python3 -m experiments.command_watchdog.stage_driver "$TB3_SOURCE" "$work/node" --hardware-build
+  cmake -S "$live" -B "$work/build" -DPython3_EXECUTABLE=/usr/bin/python3 \
+    -DMOVEIT_DRIVER_INCLUDE="$work/node/include" -DMOVEIT_DXL_INCLUDE="$DXL_INCLUDE" \
+    -DMOVEIT_DXL_LIBRARY="$DXL_LIBRARY" -DCMAKE_CXX_FLAGS=-DMOVEIT_MOTOR_TIMER
+  cmake --build "$work/build" --target field_owner live_sdk_bridge
+  printf '%s\n' "$work/build/field_owner"
+)
+```
+
+- `field_owner`의 정지 확인과 감독 운용은 별개다. 감독 모드는 [전용 부모 프로세스](../../classroom_prep/real_field/field_runtime.py)에서만 연다. 최신 지도와 발행자, 목표·계획별 승인과 새 양륜 표본을 대조한다. 실제 운영자 입력 연결은 남은 작업이다.
+- [모터 감시 빌드](../board_interlock/FIRMWARE_BUILD.md#버튼-없는-모터-감시-빌드)는 보드 버튼 대신 같은 회차의 요청 번호를 한 번만 돌려준다. 초기에 속도가 먼저 나오거나 승인이 만료되면 중단한다. 재연결과 복귀에는 새 예약·승인이 필요하다.
+
 ## 구동부 연결 시험 [초안-팀합의필요]
 
 기존 1초 제한은 한 번 승인한 속도 한 개에 적용된다. 아래 시험에서는 목표 한 건에만 유효한 최초 거리·시간 한도를 주고, 새 명령이 들어올 때도 한도와 누적량을 유지한다. 명령 자체의 200ms 수명과 이전 쓰기 응답 검사는 유지된다. 기본 브링업과 v5 설치본은 변경하지 않았다.
