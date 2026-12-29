@@ -78,6 +78,7 @@ struct Trial {
     approval.check(in, t.mono, false);
     if (guarded) {
       publish_wheel_status();
+      read_status();
       if (old_stamp) in.command->stamp = old_stamp;
       try {
         observed = injected.value_or(wheel_status);
@@ -115,6 +116,7 @@ struct Trial {
       in.plan.reset();
       approval.check(in, clock().mono, true);
       publish_wheel_status();
+      read_status();
       if (!i) assert(wheel_status.phase == (moved ? WheelStatus::commanded : WheelStatus::ready));
       try {
         grant.check(stuck ? prior : wheel_status, beat_sent, in, clock().mono, true, confirmed);
@@ -207,12 +209,10 @@ void check(const std::string &test) {
     return;
   }
   assert(trial.tick(9));
-  const WheelReading wheel{true, 0, 0, 0};
-  observe_wheels(now, wheel, wheel);
   sample(380);
   assert(!request_wheel_review());
+  if (test == "lost_sample") motor_driver.fault = "loop_one_reply";
   assert(trial.tick(10));
-  observe_wheels(now, wheel, {test != "lost_sample", 0, 0, 0});
   const auto review = request_wheel_review();
   assert_locked();
   if (test == "lost_sample") {
@@ -245,7 +245,10 @@ void check(const std::string &test) {
   }
 
   // A single, separate simulated local event. Never derive it from host state.
-  assert(approve_wheels_locally(review, true));
+  approval_signal = true;
+  step(now);
+  assert(wheels_armed && active_wheel_event == review);
+  if (!trial.guarded) step(now, read_status);
   assert(!motor_driver.moving && !stopped.post_approval_zero);
   if (test == "missing_post_zero") {
     trial.expect_denial(11);
@@ -309,6 +312,8 @@ void check(const std::string &test) {
     step(620);
     assert_locked();
     assert(!motor_driver.moving && motor_driver.attempted_at == 620);
+    assert(wheel_status.phase == WheelStatus::stopping && !wheel_status.event);
+    step(639);
     assert(BoardGrant::locked(wheel_status));
     return;
   }

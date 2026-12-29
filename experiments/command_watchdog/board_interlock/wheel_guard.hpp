@@ -3,15 +3,31 @@
 #pragma once
 #include "wheel_status.hpp"
 
+// No physical wiring or polarity has been approved. A board-local adapter
+// must supply two live levels. Neither input is a host-writable register.
+#ifdef MOVEIT_WHEEL_INPUT_HEADER
+#include MOVEIT_WHEEL_INPUT_HEADER
+#else
+static bool wheel_stop_ready() { return false; }
+static bool wheel_approval_high() { return false; }
+#endif
+
 static bool wheels_armed = false;
 static uint32_t active_wheel_event;
 static uint32_t linear_at_ms, angular_at_ms, heartbeat_at_ms;
 static uint8_t observed_heartbeat;
+static uint32_t last_feedback_at, last_output_at;
+static int32_t sent_wheel_goal[2];
+static bool wheel_torque_authorized;
+// Survive lock_wheels(). A stop is unconfirmed until a later fresh read
+// reports zero goals AND zero speeds after a successful zero transmission.
+static bool unconfirmed_stop, zero_transmitted;
+static uint32_t zero_transmitted_at;
 static const uint32_t WHEEL_COMMAND_TIMEOUT_MS = WheelStatus::timeout_ms;
 
 // A valid reading requires this wheel's complete, healthy response including
 // actual goal readback. Neither cached control items nor a successful syncWrite
-// qualify. Only the host probe supplies this independent input in the MOCK.
+// qualify. The Waffle adapter validates both motor responses before use.
 struct WheelReading {
   bool valid;
   int32_t goal, velocity, ticks;
@@ -24,7 +40,7 @@ struct WheelStop {
   uint8_t samples;
   uint64_t review;
   uint32_t requested_at, approved_at;
-  bool post_approval_zero;
+  bool approval_read, post_approval_zero;
 };
 static WheelStop stopped;
 
@@ -58,7 +74,10 @@ static bool enforce_wheel_guard(uint32_t now)
   // arriving at expiry cannot renew an expired session. millis() wraps.
   const bool changed = control_items.heart_beat != observed_heartbeat;
   observed_heartbeat = control_items.heart_beat;
-  if (!get_connection_state_with_ros2_node() || !get_connection_state_with_motors() ||
+  if (!wheel_torque_authorized || !wheel_stop_ready() || getPushButton() ||
+      (wheels_armed && (now - last_feedback_at >= WHEEL_COMMAND_TIMEOUT_MS ||
+                        now - last_output_at >= WHEEL_COMMAND_TIMEOUT_MS)) ||
+      !get_connection_state_with_ros2_node() || !get_connection_state_with_motors() ||
       control_items.debug_mode ||
       control_items.cmd_vel_linear[1] || control_items.cmd_vel_linear[2] ||
       control_items.cmd_vel_angular[0] || control_items.cmd_vel_angular[1] ||
@@ -142,21 +161,35 @@ static void finish_wheel_packet()
                       goal_velocity_from_cmd[VelocityType::ANGULAR] != 0;
   if (stopped.sent) {
     if (moving) stopped = WheelStop{};  // First complete motion starts this leg.
-    else if (linear_at_ms != stopped.approved_at && angular_at_ms != stopped.approved_at)
+    else if (stopped.approval_read && linear_at_ms != stopped.approved_at &&
+             angular_at_ms != stopped.approved_at)
       stopped.post_approval_zero = true;
   } else if (!moving) {
     lock_wheels();  // Ordinary stop also ends the single-use leg.
   }
 }
 
-static void record_wheel_output(bool success)
+static void require_wheel_stop_readback()
+{
+  unconfirmed_stop = true;
+  zero_transmitted = false;
+}
+
+static void record_wheel_output(bool success, bool attempted_motion = false)
 {
   const uint32_t now = millis();
+  if (attempted_motion) {
+    require_wheel_stop_readback();
+  } else if (success && unconfirmed_stop && !zero_transmitted) {
+    zero_transmitted_at = now;
+    zero_transmitted = true;
+  }
   if (!success) {
     lock_wheels();
     return;
   }
   enforce_wheel_guard(now);
+  last_output_at = now;
   if (!stopped.linear_zero || !stopped.angular_zero) return;
   // This is a transport result, not a motor acknowledgement.
   if (!stopped.sent) stopped.sample_started = stopped.sample_finished = now;
@@ -164,33 +197,45 @@ static void record_wheel_output(bool success)
   stopped.output_at = now;
 }
 
+static bool stationary_window(WheelStop &window, WheelReading left, WheelReading right)
+{
+  if (left.goal || right.goal || left.velocity || right.velocity) return false;
+  const int32_t ticks[] = {left.ticks, right.ticks};
+  for (unsigned i = 0; i < 2; ++i) {
+    if (!window.samples || ticks[i] < window.low[i]) window.low[i] = ticks[i];
+    if (!window.samples || ticks[i] > window.high[i]) window.high[i] = ticks[i];
+    if (int64_t(window.high[i]) - window.low[i] > 2) return false;
+  }
+  if (window.samples < 4) ++window.samples;
+  return true;
+}
+
 static void observe_wheels(uint32_t started, WheelReading left, WheelReading right)
 {
   const uint32_t now = millis();
   enforce_wheel_guard(now);
-  if (!left.valid || !right.valid || now - started >= WHEEL_COMMAND_TIMEOUT_MS) {
+  // Compare the last completed bus write, even if a newer host packet
+  // has already been accepted. Zero is a valid goal for either wheel.
+  const bool at_rest = !left.goal && !right.goal && !left.velocity && !right.velocity;
+  if (!left.valid || !right.valid || now - started >= WHEEL_COMMAND_TIMEOUT_MS ||
+      ((!wheels_armed || stopped.sent) && !at_rest) ||
+      (wheels_armed && (left.goal != sent_wheel_goal[0] || right.goal != sent_wheel_goal[1]))) {
+    require_wheel_stop_readback();
     lock_wheels();
     return;
   }
+  if (unconfirmed_stop && zero_transmitted && at_rest && now - started < now - zero_transmitted_at)
+    unconfirmed_stop = false;
+  last_feedback_at = started;
   if (!stopped.sent) return;
   // Start strictly after the first zero write and the preceding completed read.
   if (now - started >= now - stopped.sample_finished ||
-      left.goal || right.goal || left.velocity || right.velocity) {
+      !stationary_window(stopped, left, right)) {
     lock_wheels();
     return;
   }
-  const int32_t ticks[] = {left.ticks, right.ticks};
-  for (unsigned i = 0; i < 2; ++i) {
-    if (!stopped.samples || ticks[i] < stopped.low[i]) stopped.low[i] = ticks[i];
-    if (!stopped.samples || ticks[i] > stopped.high[i]) stopped.high[i] = ticks[i];
-    if (int64_t(stopped.high[i]) - stopped.low[i] > 2) {
-      lock_wheels();
-      return;
-    }
-  }
   stopped.sample_started = started;
   stopped.sample_finished = now;
-  if (stopped.samples < 4) ++stopped.samples;
 }
 
 // Local-only review, scoped to this boot and this continuous stop. Each review
@@ -226,13 +271,50 @@ static bool approve_wheels_locally(uint64_t review, bool independent_stop_ready)
   return true;  // Both goals stay zero. The old motion is never restored.
 }
 
+// Sample after packet processing. A zero that arrived before the approval
+// edge belongs to the previous state, even if the handler took several ms.
+// Require a released input in this review and a later low-to-high edge.
+// A held switch, an expired review and a boot-time high cannot authorize.
+static void poll_wheel_review()
+{
+  static uint64_t released_review;
+  const uint64_t review = request_wheel_review();
+  if (!review || !wheel_approval_high()) {
+    released_review = review;
+    return;
+  }
+  const bool new_edge = released_review == review;
+  released_review = 0;
+  if (new_edge && millis() != stopped.requested_at)
+    approve_wheels_locally(review, wheel_stop_ready());
+}
+
 // Publish a copy, never the grant itself. A write to these two table items
 // invalidates the current stop and cannot set wheels_armed.
 static WheelStatus wheel_status;
+static bool phase_read;
+
+// The host may have read "locked" just before a local edge and still owe
+// a zero from that cycle. Wait for BOTH words in the same read transaction.
+// The outer packet handler locks on failure, including failed read responses.
+static void wheel_status_read(uint16_t item, uint8_t &error, void *)
+{
+  if (error || !wheels_armed || wheel_status.phase != WheelStatus::approved ||
+      wheel_status.event != active_wheel_event) return;
+  if (item == WheelStatus::phase_addr) phase_read = true;
+  if (item == WheelStatus::event_addr && phase_read) stopped.approval_read = true;
+}
+
 static void publish_wheel_status()
 {
+  phase_read = false;
+  if (!wheel_stop_ready() || !wheel_torque_authorized) {
+    lock_wheels();
+    wheel_status = {WheelStatus::inhibited, 0};
+    return;
+  }
   if (!enforce_wheel_guard(millis())) {
-    wheel_status = {WheelStatus::locked, 0};
+    wheel_status = {unconfirmed_stop ? WheelStatus::stopping : WheelStatus::locked, 0};
     return;
   }
   wheel_status = {!stopped.sent ? WheelStatus::commanded :

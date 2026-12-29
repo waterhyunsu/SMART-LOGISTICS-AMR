@@ -45,7 +45,8 @@ using FieldCheck = std::function<std::string(const std::string &,uint64_t)>;
 template<class Device, class Observe, class Refresh>
 bool serve_leg(int fd, const std::string & mode, Device & device,
                const Binding & sources, const LegPlan & leg, Observe observe, Refresh refresh,
-               FieldCheck verify = {}, std::function<bool()> lease_expired = {}) {
+               FieldCheck verify = {}, std::function<bool()> lease_expired = {},
+               std::function<bool()> board_locked = {}) {
   using Worker = LegWorker<Device>;
   std::unique_ptr<Worker> worker;
   auto fail = [&] {
@@ -61,10 +62,10 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
   const auto limit = estimate_leg(leg);
   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_SEQPACKET ||
       getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &family, &size) || family != AF_UNIX ||
-      (mode != "BENCH" && mode != "REAL") || (mode == "REAL" && (!verify || !lease_expired)) ||
+      (mode != "BENCH" && mode != "REAL") || (mode == "REAL" && (!verify || !lease_expired || !board_locked)) ||
       !limit || sources.goal != leg.goal_id)
     return fail();
-  bool bound = false, revoked = false, confirmed = false;
+  bool bound = false, revoked = false, confirmed = false, wheels_still = false;
   uint64_t sequence = 0, parked = 0;
   int64_t last_read = 0;
   try {
@@ -125,7 +126,7 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
       // A disconnect or queued revoke during observation must veto submission.
       const auto started = local_time().mono;
       if (verify && (!parked || !verify(op,seq).empty())) return fail();
-      auto frame = observe(seq, revoked, confirmed);
+      auto frame = observe(seq, revoked, wheels_still);
       const auto now = local_time().mono;
       pollfd pending{fd, POLLIN, 0};
       if (poll(&pending, 1, 0) != 0 || now-started >= 65000000 ||
@@ -148,7 +149,8 @@ bool serve_leg(int fd, const std::string & mode, Device & device,
       // Never extend a board lease after revocation or an unacknowledged write.
       if (!revoked && (!refresh(*worker, started) || local_time().mono-started >= 65000000))
         return fail();
-      confirmed = stop.state == StopState::confirmed;
+      wheels_still = stop.state == StopState::confirmed;
+      confirmed = wheels_still && (mode != "REAL" || board_locked());
       last_read = stop.last_read_at;
       std::ostringstream out;
       out << (confirmed ? "confirmed " : "pending ") << seq << ' ' << stop.zero_ack_at

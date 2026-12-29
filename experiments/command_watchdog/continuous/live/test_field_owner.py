@@ -17,11 +17,11 @@ pytestmark = pytest.mark.skipif(not BINARY, reason='requires separate field_owne
 
 def board_report(board, phase=0, event=0):
     """Inject only board telemetry. The separate C++ probe runs the Waffle guard."""
-    struct.pack_into('<II', board._memory, 112, 0x4d570100 + phase, event)
+    struct.pack_into('<II', board._memory, 112, 0x4d570200 + phase, event)
 
 
 @pytest.mark.parametrize('case', [
-    'release', 'no_grant', 'no_board_grant', 'host_loss', 'near', 'legacy',
+    'release', 'no_grant', 'no_board_grant', 'host_loss', 'near', 'legacy', 'v1', 'inhibited', 'unpowered',
 ])
 def test_supervised_leg(case):
     grant = case != 'no_grant'
@@ -75,18 +75,27 @@ def test_supervised_leg(case):
         port = session.port
         try:
             virtual = MockOpenCR(waffle_geometry=True, model_heartbeat=True)
+            blocked = case in ('legacy', 'v1', 'inhibited', 'unpowered')
+            if case == 'unpowered':
+                virtual.set_mock_torque(False)
             if case != 'legacy':
-                board_report(virtual)
+                board_report(virtual, 4 if blocked else 0)
+            if case == 'v1':
+                struct.pack_into('<II', virtual._memory, 112, 0x4d570100, 0)
             with virtual as board, subprocess.Popen(
                     [BINARY, '--virtual-supervised'], stdin=session.c, stdout=session.p,
-                    stderr=subprocess.PIPE if case == 'legacy' else None,
+                    stderr=subprocess.PIPE if blocked else None,
                     env=dict(os.environ, MOVEIT_FIELD_PTY=board.port)) as child:
                 session.c.close()
                 session.p.close()
                 try:
-                    if case == 'legacy':
+                    if blocked:
                         _, error = child.communicate(timeout=6)
-                        assert child.returncode == 4 and b'missing board lock report' in error
+                        reason = (b'independent stop input unavailable' if case not in ('legacy', 'v1')
+                                  else b'missing board lock report')
+                        assert child.returncode == 4 and reason in error
+                        if case == 'unpowered':
+                            assert b'torque off' in error and b'authorized=false' in error
                         assert not board.heartbeats and not board.commands
                         return
                     time.sleep(3.3)
@@ -188,13 +197,17 @@ def test_supervised_leg(case):
                         return
                     port.revoke(GOAL)
                     last = len(board.heartbeats)
-                    board_report(board)
+                    board_report(board, 5)  # No goal readback yet
                     for seq in range(80, 149):
+                        if seq == 82:
+                            board_report(board)
                         time.sleep(.03)
                         drain()
                         assert session.observe(goal=None)
                         report = port.stopped(session.binding, seq)
                         assert report, seq
+                        if seq < 82:
+                            assert report.state == 'pending'
                     assert port.output()[1] == (0., 0.)
                     assert last == len(board.heartbeats) and board.firmware_stops
                     assert report.state == 'confirmed' and port.release(session.binding)

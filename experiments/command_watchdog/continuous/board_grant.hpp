@@ -14,7 +14,8 @@ class BoardGrant {
         now-first_read_<WheelStatus::timeout_ms*1000000LL &&
         sample.board_ms-first_board_ms_<WheelStatus::timeout_ms;
   }
-  bool linked_zero_=false, ready_=false, commanded_=false;
+  bool stop_started_=false;
+  bool linked_zero_=false, ready_=false, commanded_=false, awaiting_zero_=false;
 public:
   template<class SDK>
   static WheelStatus read(SDK & sdk) {
@@ -35,6 +36,25 @@ public:
     if (stopping) {
       // An in-flight read can still show the previous grant. Before any
       // motion, cancellation zeros do not disarm the board until local expiry.
+      // The board has latched the stop but may still be waiting for a
+      // motor read AFTER its zero write. Never turn this into a new grant.
+      if (commanded_ && event_) {
+        // Start at the first revoked observation even if the board is
+        // stuck on commanded, or goes straight from commanded to locked.
+        if (!stop_started_) {
+          first_read_=frame.sample->read_at;
+          first_board_ms_=frame.sample->board_ms;
+          stop_started_=true;
+        }
+        if (!current(*frame.sample,now))
+          throw std::invalid_argument("late board stop");
+        if (status.phase==WheelStatus::stopping && !status.event) {
+          awaiting_zero_=true;
+          return;
+        }
+        if (awaiting_zero_ && !locked(status))
+          throw std::invalid_argument("reversed board stop");
+      }
       if (locked(status)) {event_=0; return;}
       if (event_ && status.event==event_) {
         if (commanded_ && !confirmed && status.phase==WheelStatus::commanded) return;

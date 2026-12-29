@@ -1,8 +1,15 @@
-// Synthetic observations from an independent, local adapter. The DXL write
-// callbacks and the actual candidate run() path supply axis and output evidence.
-void sample(uint32_t time, int32_t left_ticks = 0, int32_t right_ticks = 0) {
+// Normal samples come through the patched 20ms motor status scheduler.
+void sample(uint32_t time, int32_t left_ticks = 0) {
+  motor_driver.position = left_ticks;
   step(time);
-  observe_wheels(time, {true, 0, 0, left_ticks}, {true, 0, 0, right_ticks});
+}
+
+// Isolate a missing feedback update while keeping the other channels live.
+void zero_without_read(uint32_t time) {
+  now = time;
+  zero();
+  finish_wheel_packet();
+  record_wheel_output(true);
 }
 
 uint64_t stopped_review(uint32_t start) {
@@ -12,7 +19,7 @@ uint64_t stopped_review(uint32_t start) {
   assert_locked();
   assert(!request_wheel_review());
   for (unsigned i = 1; i <= 4; ++i) {
-    sample(start + 20 * i, i % 3, -int32_t(i % 3));
+    sample(start + 20 * i, i % 3);
     if (i < 4) assert(!request_wheel_review());
   }
   const auto review = request_wheel_review();
@@ -25,6 +32,7 @@ void check_status_reads(const std::string & test) {
   const auto interval = INTERVAL_MS_TO_UPDATE_CONTROL_ITEM;
   if (test == "rearm_read_success_alone") {
     ++control_items.heart_beat;
+    motor_driver.fault = "loop_one_reply";
     for (uint32_t time = interval; time <= 5 * interval; time += interval)
       step(time, zero);
     assert(motor_driver.position_reads == 5 && motor_driver.velocity_reads == 5);
@@ -36,7 +44,7 @@ void check_status_reads(const std::string & test) {
   const bool review_pending = test.find("read_review") != std::string::npos;
   const bool driving = test.find("read_motion") != std::string::npos;
   const auto review = stopped_review(20);
-  if (!review_pending) assert(approve_wheels_locally(review, true));
+  if (!review_pending) assert(approve_then_read(review));
   step(101, zero);
   if (driving) {
     motor_driver.position = 17;
@@ -52,8 +60,9 @@ void check_status_reads(const std::string & test) {
   motor_driver.velocity_ok = test.find("velocity") == std::string::npos &&
                              test.find("both") == std::string::npos;
   assert(!motor_driver.position_ok || !motor_driver.velocity_ok);
-  // Failures must invalidate even cached stationary zeros. When moving, leave
-  // stale nonzero values in the failed channel and refresh the healthy one.
+  // Leave the last complete pair intact. No partial frame can refresh either channel.
+  const auto previous_position = control_items.present_position[0];
+  const auto previous_velocity = control_items.present_velocity[1];
   motor_driver.position = motor_driver.velocity = 0;
   step(last + interval - 1);
   assert(motor_driver.position_reads == reads && motor_driver.velocity_reads == reads);
@@ -63,8 +72,8 @@ void check_status_reads(const std::string & test) {
   step(last + interval);
   assert(motors_connected);
   assert(motor_driver.position_reads == reads + 1 && motor_driver.velocity_reads == reads + 1);
-  assert(control_items.present_position[0] == (driving && !motor_driver.position_ok ? 17 : 0));
-  assert(control_items.present_velocity[1] == (driving && !motor_driver.velocity_ok ? -3 : 0));
+  assert(control_items.present_position[0] == previous_position);
+  assert(control_items.present_velocity[1] == previous_velocity);
   assert_locked();
   assert(!approve_wheels_locally(review, true));
   assert(motor_driver.attempted_at == last + interval && !motor_driver.tried_motion);
@@ -86,22 +95,22 @@ void check_rearm(const std::string & test) {
     step(20, zero);
     sample(40);
     sample(60);
-    sample(79);
+    sample(80);
     step(80, zero);
     now = 178;
     const WheelReading wheel{true, 0, 0, 0};
     observe_wheels(81, wheel, wheel);  // Acquisition took 97 ms.
     const auto review = request_wheel_review();
     assert(review);
-    step(179, zero);
+    zero_without_read(179);
     if (test == "rearm_overlap") {
       observe_wheels(177, wheel, wheel);  // Started before the last completion.
       assert(!approve_wheels_locally(review, true));
     } else {
       now = 180;
       assert(request_wheel_review() == review);  // Read age 99 ms.
-      step(220, zero);
-      step(256, zero);
+      zero_without_read(220);
+      zero_without_read(256);
       now = 274;
       assert(!approve_wheels_locally(review, true));
       step(275, zero);
@@ -111,7 +120,7 @@ void check_rearm(const std::string & test) {
     return;
   }
   const auto first = stopped_review(20);
-  assert(approve_wheels_locally(first, true));
+  assert(approve_then_read(first));
   assert(!approve_wheels_locally(first, true));
   if (test == "rearm_missing_zero" || test == "rearm_same_tick_zero" ||
       test == "rearm_half_zero" || test == "rearm_split_zero") {
@@ -145,7 +154,6 @@ void check_rearm(const std::string & test) {
   if (test == "rearm_pair_expiry" || test == "rearm_finish_expiry" ||
       test == "rearm_pair_fresh") {
     step(180, zero);
-    observe_wheels(180, {true, 0, 0, 0}, {true, 0, 0, 0});
     if (test == "rearm_pair_expiry")
       step(199, [] {
         assert(write_axis(ADDR_CMD_VEL_LINEAR_X, 2));
@@ -178,7 +186,6 @@ void check_rearm(const std::string & test) {
     if (test == "rearm_normal_stop") {
       for (uint32_t t = 160; t <= 220; t += 20) {
         step(t, zero);
-        observe_wheels(t, {true, 0, 0, 0}, {true, 0, 0, 0});
       }
       step(240, reject_motion);
       assert_locked();
@@ -186,7 +193,7 @@ void check_rearm(const std::string & test) {
     } else {
       const auto second = stopped_review(160);
       assert(second != first && !approve_wheels_locally(first, true));
-      assert(approve_wheels_locally(second, true));
+      assert(approve_then_read(second));
       step(241, zero);
       step(260, motion);
       assert(motor_driver.moving);
@@ -237,7 +244,8 @@ void check_rearm(const std::string & test) {
       step(221, [] { assert(write_axis(ADDR_CMD_VEL_LINEAR_X, 0)); });
     else step(221, zero);
     if (test == "rearm_no_output") {
-      for (uint32_t t = 222; t < 226; ++t) sample(t);
+      for (now = 222; now < 226; ++now)
+        observe_wheels(now, {true, 0, 0, 0}, {true, 0, 0, 0});
     } else {
       step(240);
       if (test == "rearm_before_output") observe_wheels(239, {true, 0, 0, 0}, {true, 0, 0, 0});
@@ -258,7 +266,7 @@ void check_rearm(const std::string & test) {
     assert_locked();
     const auto renewed = stopped_review(540);
     assert(renewed != first && !approve_wheels_locally(first, true));
-    assert(approve_wheels_locally(renewed, true));
+    assert(approve_then_read(renewed));
     step(621, zero);
     step(622, motion);
     step(640);
@@ -268,7 +276,7 @@ void check_rearm(const std::string & test) {
   const auto review = stopped_review(240);
   assert(review != first);
   if (test == "rearm_held_approval") {
-    assert(approve_wheels_locally(review, true));
+    assert(approve_then_read(review));
     step(321, zero);
     for (uint32_t t = 340; t < 420; t += 20) {
       sample(t);
@@ -280,11 +288,11 @@ void check_rearm(const std::string & test) {
   }
   if (test == "rearm_before_motion" || test == "rearm_before_motion_timeout") {
     step(321, zero);
-    assert(approve_wheels_locally(review, true));
+    assert(approve_then_read(review));
     if (test == "rearm_before_motion") {
       observe_wheels(321, {true, 0, 1, 0}, {true, 0, 0, 0});
     } else {
-      for (uint32_t t = 340; t < 420; t += 20) step(t, zero);
+      for (uint32_t t = 340; t < 420; t += 20) zero_without_read(t);
       step(420);  // A fresh output and two valid commands cannot replace a read.
     }
     assert_locked();
@@ -293,7 +301,7 @@ void check_rearm(const std::string & test) {
   }
   if (test == "rearm_approved") {
     assert(!approve_wheels_locally(first, true));  // No replay across stops.
-    assert(approve_wheels_locally(review, true));
+    assert(approve_then_read(review));
     step(339, zero);
     step(340);
     assert(!motor_driver.moving);  // Approval did not restore the previous goal.
@@ -348,9 +356,10 @@ void check_rearm(const std::string & test) {
     const uint32_t end = test == "rearm_stale_heartbeat" ? 740 : 420;
     for (uint32_t t = 340; t <= end; t += 20) {
       now = t;
-      if (test != "rearm_stale_output") step(t, zero);
-      if (test != "rearm_stale_read")
+      if (test == "rearm_stale_output")
         observe_wheels(t, {true, 0, 0, 0}, {true, 0, 0, 0});
+      else if (test == "rearm_stale_read") zero_without_read(t);
+      else step(t, zero);
       if (test == "rearm_stale_heartbeat" && t < end)
         assert(request_wheel_review());
     }
