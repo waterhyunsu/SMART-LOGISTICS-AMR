@@ -30,15 +30,22 @@ def configuration(role, pc, pi):
 
 
 def selected(sources, peer):
-    rows = [row.split() for row in sources.splitlines()
+    rows = [row.split() for row in map(str.lstrip, sources.splitlines())
             if row.startswith(('^', '=', '#')) and not row.startswith('==')]
     return _address(peer) and len(rows) == 1 and rows[0][:2] == ['^*', peer]
 
 
-def source_selected(peer):
+def source_selected(peer, *, chrony_port=None):
     """Read local chrony state only. Missing client/socket is no evidence."""
+    command = ['chronyc', '-n']
+    if chrony_port is not None:
+        if type(chrony_port) is not int or not 1 <= chrony_port <= 65535:
+            return False
+        # Query only this host's explicit command socket. Never fall back to
+        # the system daemon when a separate temporary instance was requested.
+        command.extend(['-h', '127.0.0.1', '-p', str(chrony_port)])
     try:
-        result = subprocess.run(['chronyc', '-n', 'sources'], capture_output=True,
+        result = subprocess.run([*command, 'sources'], capture_output=True,
                                 text=True, timeout=3, check=True)
     except (OSError, subprocess.SubprocessError):
         return False

@@ -164,6 +164,72 @@ def test_only_validated_map_copy_is_shifted(observation):
     assert p.x == 1. and p.y == -1. and grid.header.frame_id == 'map'
 
 
+def test_probabilistic_replay_may_preserve_jazzy_beam_count_only(observation):
+    run, _ = observation
+    base = dict(ros__parameters=dict(laser_model_type='likelihood_field', max_beams=60))
+    run.replay = True
+    run.replay_model = 'likelihood_field_prob'
+    normal = run.params(base)['amcl']['ros__parameters']
+    run.replay_model = 'likelihood_field_prob_default_beams'
+    variant = run.params(base)['amcl']['ros__parameters']
+    assert normal['max_beams'] == 120
+    assert variant == dict(normal, max_beams=60)
+    assert base['ros__parameters']['max_beams'] == 60
+    run.replay = False
+    with pytest.raises(ValueError, match='offline replay'):
+        run.params(base)
+
+
+@pytest.mark.parametrize('replay,bad', [
+    (False, -.001), (False, -1e-14), (True, -1.1e-12), (True, float('nan')),
+    (True, float('inf')), (False, float('nan')), (False, float('inf'))])
+def test_covariance_rejection_names_sample_and_reports_full_diagonal(observation, replay, bad):
+    geometry = pytest.importorskip('geometry_msgs.msg')
+    run, _ = observation
+    run.replay = replay
+    run.source = Mock()
+    run.prior_end = START
+    msg = geometry.PoseWithCovarianceStamped()
+    msg.header.frame_id = 'map'
+    msg.pose.pose.orientation.w = 1.
+    msg.header.stamp.sec = 25
+    msg.pose.covariance[7] = bad
+    n = len(run.poses)
+    with pytest.raises(ValueError, match='invalid AMCL covariance') as error:
+        run.pose(msg)
+    assert f'sample={n+1} diagonal={(0., bad, 0.)}' in str(error.value)
+    assert len(run.poses) == n
+
+
+def test_offline_covariance_retains_raw_values_and_all_five_estimates(observation):
+    geometry = pytest.importorskip('geometry_msgs.msg')
+    run, timing = observation
+    run.replay, run.source, run.prior_end = True, Mock(), START
+    run.poses.clear()
+    msg = geometry.PoseWithCovarianceStamped()
+    msg.header.frame_id = 'map'
+    msg.pose.pose.orientation.w = 1.
+    for sec in range(12, 17):
+        msg.header.stamp.sec = sec
+        msg.pose.covariance[0] = -5.27e-13 if sec == 12 else 2e-14
+        msg.pose.covariance[7] = .003 if sec == 12 else 1e-6 if sec == 14 else .001
+        msg.pose.covariance[35] = -1e-12 if sec == 13 else .001
+        run.pose(msg)
+    assert run.finish([], timing)
+    record = json.loads((run.directory/'localization.json').read_text())
+    assert record['source'] == 'OFFLINE_REPLAY'
+    assert record['motion_authorized'] is record['real_evidence'] is False
+    assert len(record['poses']) == 5
+    first, second = record['poses'][:2]
+    assert first['raw_variance'] == [-5.27e-13, .003, .001]
+    assert first['variance'] == [1e-12, .003, .001]
+    assert second['raw_variance'] == [2e-14, .001, -1e-12]
+    assert second['variance'] == [2e-14, .001, 1e-12]
+    assert record['diagnostics']['roundoff_candidates'] == [1, 2]
+    assert record['diagnostics']['both_xy_std_at_most_1mm'] == [3]
+    assert record['diagnostics']['amcl_window']['problems'] == ['xy_variance']
+
+
 def test_jazzy_covariance_array_produces_serializable_diagnostics(observation):
     geometry = pytest.importorskip('geometry_msgs.msg')
     run, _ = observation

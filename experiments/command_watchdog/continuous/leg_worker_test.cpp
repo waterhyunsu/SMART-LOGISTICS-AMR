@@ -85,6 +85,9 @@ struct TestSDK {
   }
   // Socket-only test double has no board lease transport. Fail closed.
   template<class F> void heartbeat_if(F, uint8_t) {guard_fault=true;}
+#ifdef MOVEIT_MOTOR_TIMER
+  template<class F> bool echo_if(F, uint32_t) {guard_fault=true; return false;}
+#endif
   void read_data_set() {
     std::lock_guard<std::mutex> lock(serial);
     const uint8_t request = 'r';
@@ -140,7 +143,7 @@ struct LeaseSDK : TestSDK {
 #endif
 
 Input synthetic(ros_input::NavFrame & receiver, const ros_input::BoardRead & board,
-                int seq, bool active, const std::string & fault = "") {
+                int seq, bool active, const std::string & fault = "", int first_motion = 8) {
   const moveit_guard::Time t{board.read_at, board.stamp};
   // Only the board registers come from the PTY. Other observations are
   // fabricated for this fixture without any ROS initialization.
@@ -219,12 +222,12 @@ Input synthetic(ros_input::NavFrame & receiver, const ros_input::BoardRead & boa
     proof.status.status_list.push_back(entry);
     geometry_msgs::msg::TwistStamped cmd;
     cmd.header = joints.header;
-    cmd.twist.linear.x = seq < 8 ? 0. : .03;
-    cmd.twist.angular.z = seq < 8 ? 0. : (seq%20 < 10 ? .04 : -.04);
+    cmd.twist.linear.x = seq < first_motion ? 0. : .03;
+    cmd.twist.angular.z = seq < first_motion ? 0. : (seq%20 < 10 ? .04 : -.04);
     if (leg.planned_m == .75) cmd.twist.angular.z = 0;
     static bool aligning = false;
     if ((returning || split_out || split_back) && travel >= .75) aligning = true;
-    if (seq >= 8 && ((returning && yaw < pi) || aligning)) {
+    if (seq >= first_motion && ((returning && yaw < pi) || aligning)) {
       cmd.twist.linear.x = 0;
       cmd.twist.angular.z = .10;
     }
@@ -451,6 +454,21 @@ int main(int argc, char **argv) {
 #ifdef MOVEIT_SDK_PTY
     TestSDK sdk({name, 200, 1000000, 2.0f});
     sdk.init_read_memory(10, 172);
+#ifdef MOVEIT_MOTOR_TIMER
+    const std::string scenario(argv[1]);
+    if (scenario.rfind("echo-",0)==0) {
+      // PTY only. These synthetic inputs never open a device or a ROS graph.
+      const bool bench=scenario=="echo-bench";
+      FieldCheck verify;
+      if (!bench) verify=[](const std::string & op,uint64_t) {return op=="preflight" ? "ready" : "";};
+      return serve_sdk_leg(1,bench ? "BENCH" : "REAL",sdk,sources,leg,
+        [&](auto & receiver, const auto & board, uint64_t seq, bool stopping) {
+          auto metadata=synthetic(receiver,board,seq,!stopping,"",scenario=="echo-early" ? 8 : 10);
+          if (scenario=="echo-unapproved") metadata.manual.reset();
+          return metadata;
+        },std::move(verify)) ? 0 : 3;
+    }
+#endif
 #else
     const std::string test(argv[1]);
     if (test.rfind("lease-",0)==0) {

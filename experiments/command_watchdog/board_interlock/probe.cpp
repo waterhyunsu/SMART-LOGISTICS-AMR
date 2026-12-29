@@ -11,7 +11,7 @@ float goal_velocity[2]{}, goal_velocity_from_cmd[2]{};
 float goal_velocity_from_button[2]{}, goal_velocity_from_rc100[2]{};
 struct ControlItemVariables {
   uint8_t heart_beat;
-  bool debug_mode, is_connect_ros2_node;
+  bool debug_mode, is_connect_ros2_node, push_button[2];
   int32_t cmd_vel_linear[3], cmd_vel_angular[3];
   int32_t present_position[2], present_velocity[2], present_current[2];
   bool motor_torque_enable_state, is_connect_motors;
@@ -25,7 +25,7 @@ bool stop_signal = true, approval_signal;
 uint8_t buttons;
 uint8_t getPushButton() { return buttons; }
 void delay(uint32_t ms) { now += ms; }
-#ifndef UNWIRED
+#if !defined(UNWIRED) && !defined(MOVEIT_MOTOR_TIMER)
 #define MOVEIT_WHEEL_INPUT_HEADER "mock_wheel_input.inc"
 #endif
 
@@ -99,12 +99,13 @@ struct {
 } diagnosis;
 void test_motors_with_buttons(int) {}
 struct { void getRCdata(float *) {} } controllers;
+static unsigned delay_on_led;
 struct {
   void initIMU() {}
   void calibrationGyro() { delay(5000); }
   void updateIMU() {}
   void onMelody() {}
-  void setLedPattern(float, float) {}
+  void setLedPattern(float, float) { now += delay_on_led; delay_on_led = 0; }
 } sensors;
 void update_imu(uint32_t) {}
 void update_times(uint32_t) {}
@@ -124,11 +125,26 @@ struct {
 #if defined(CANDIDATE)
 struct {
   bool tx_ok = true;
+#ifdef MOVEIT_MOTOR_TIMER
+  bool framed = true;
+  bool take_echo_write(uint32_t) { return framed; }
+#endif
   bool take_tx_ok() {bool ok=tx_ok; tx_ok=true; return ok;}
 } port_dxl_slave;
 #endif
 struct Model { float wheel_separation = .287f; } model;
 const Model *p_tb3_model_info = &model;
+#ifdef MOVEIT_MOTOR_TIMER
+namespace DYNAMIXEL {
+struct XELInfoSyncWrite_t { uint8_t *p_data; uint8_t id; };
+struct InfoSyncWriteInst_t {
+  uint16_t addr, addr_length;
+  XELInfoSyncWrite_t *p_xels;
+  uint8_t xel_count;
+  bool is_info_changed;
+};
+}
+#endif
 struct ParamForSyncReadInst_t {
   uint16_t addr, length;
   uint8_t id_count;
@@ -182,11 +198,56 @@ struct Motor {
   int32_t goal[2]{}, speed[2]{};
   int16_t current = 0;
   bool lose_stop_on_read = false, lose_stop_on_send = false;
+  bool port_open = true;
+  Motor *getPort() { return this; }
+  bool getOpenState() const { return port_open; }
+  void setOpenState(bool open) { port_open = open; }
+#ifdef MOVEIT_MOTOR_TIMER
+  unsigned timer_writes = 0;
+  bool syncWrite(DYNAMIXEL::InfoSyncWriteInst_t *q) {
+    assert(port_open && !torque && q->addr == 98 && q->addr_length == 1 && q->xel_count == 2);
+    ++timer_writes;
+    for (int i=0; i<2; ++i) {
+      assert(q->p_xels[i].id == i+1 && *q->p_xels[i].p_data == 5);
+      if (fault != "ignore_timer") ticks[i] = *q->p_xels[i].p_data;
+    }
+    return true;
+  }
+#endif
+  unsigned reads = 0;
+  uint8_t ticks[2] = {5, 5};
   Motor &getDxl() { return *this; }
   bool syncRead(const ParamForSyncReadInst_t &request, RecvInfoFromStatusInst_t &result,
                 uint32_t timeout) {
     assert(request.id_count == 2 && request.xel[0].id == 1 && request.xel[1].id == 2);
+    if (!port_open) return false;
+    ++reads;
     assert(timeout <= 10);
+#ifdef MOVEIT_BUS_TRIAL
+    if (request.addr != 104 && !(request.addr == 64 && request.length == 1)) {
+      result.id_count = 2;
+      for (int i = 0; i < 2; ++i) {
+        auto &x = result.xel[i];
+        x.id = i + 1;
+        x.error = 0;
+        x.length = request.length;
+        std::memset(x.data, 0, sizeof(x.data));
+        if (!request.addr) {
+          x.data[0] = fault == "wrong_model" ? 5 : 6;
+          x.data[1] = 4;
+          x.data[6] = 45;
+          x.data[7] = i + 1;
+          x.data[11] = 1;
+        } else if (request.addr == 98) x.data[0] = ticks[i];
+        else if (request.addr == 64) { x.data[0] = torque;
+          x.data[4] = fault == "bad_reply_level" ? 1 : 2;
+          x.data[5] = fault == "pending_write"; }
+        else assert(request.addr == 60);
+      }
+      if (fault == "read_expiry") ++now;
+      return fault != "failed_at_boot";
+    }
+#endif
     if (request.addr == 64) {
       assert(request.length == 1);
       ++torque_reads;
@@ -267,6 +328,7 @@ struct Motor {
   bool tried_motion = false, moving = false;
 #ifdef PINNED_MOTOR
   bool syncWrite(const MotorWrite &packet) {
+    if (!port_open) return false;
     if (packet.addr == 64) {
       assert(packet.length == 1 && packet.xel[0].data[0] == packet.xel[1].data[0]);
       return torque_write(packet.xel[0].data[0]);
@@ -287,6 +349,7 @@ struct Motor {
   }
 #endif
   bool transmit(int32_t left, int32_t right) {
+    if (!port_open) return false;
     attempted_at = now;
     tried_motion = left != 0 || right != 0;
     ++attempts;
@@ -359,6 +422,15 @@ void assert_locked() {
   for (const auto value : goal_velocity) assert(value == 0);
 }
 #include "loop_cases.inc"
+#ifdef TIMER_PROBE
+#include "timer_cases.inc"
+#endif
+#ifdef BUTTON_TRIAL
+#include "button_cases.inc"
+#endif
+#ifdef BUS_TRIAL
+#include "fault_cases.inc"
+#endif
 #include "rearm_cases.inc"
 #ifdef HOST69
 #include "host69_cases.inc"
@@ -373,6 +445,22 @@ int main(int argc, char **argv) {
   assert(phase < INTERVAL_MS_TO_CONTROL_MOTOR);
   const uint32_t start = test == "wrap" ? UINT32_MAX - 60 : 3;
 #ifdef CANDIDATE
+#ifdef TIMER_PROBE
+  timer_run(test);
+  return 0;
+#endif
+#ifdef BUTTON_TRIAL
+  check_button_trial(test);
+  return 0;
+#endif
+#ifdef BUS_TRIAL
+  check_fault_trial(test);
+  return 0;
+#endif
+#ifdef TIMER69
+  host69::check_timer(test);
+  return 0;
+#endif
 #ifdef HOST69
   wheel_torque_authorized = true;
   host69::check(test);

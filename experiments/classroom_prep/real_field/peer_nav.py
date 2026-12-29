@@ -289,8 +289,10 @@ def observe(node, children, seconds, *, model=False, capture=None, trace=None):
 
     node.create_subscription(TwistStamped, CMD, unexpected, 5)
     node.create_subscription(GoalStatusArray, STATUS, unexpected, qos_profile_action_status_default)
-    node.create_subscription(LaserScan, '/scan', lambda m, info: sample('/scan', m, info), qos_profile_sensor_data)
-    node.create_subscription(Odometry, '/odom', lambda m, info: sample('/odom', m, info), qos_profile_sensor_data)
+    node.create_subscription(LaserScan, '/scan', lambda m, info: sample('/scan', m, info),
+                             qos_profile_sensor_data)
+    node.create_subscription(Odometry, '/odom', lambda m, info: sample('/odom', m, info),
+                             qos_profile_sensor_data)
     node.create_subscription(TFMessage, '/tf', transforms, 100)
     tf = Buffer()
     listener = TransformListener(tf, node, spin_thread=False)
@@ -396,8 +398,9 @@ def main():
                         help='isolated PC, replay publisher only, never a field result')
     parser.add_argument('--replay-cell-centres', action='store_true',
                         help='Jazzy 1.3.14: compare AMCL cell centres on a private replay topic')
-    parser.add_argument('--replay-model', choices=['beam', 'likelihood_field_prob'],
-                        help='offline AMCL comparison only, leave unset for the original model')
+    parser.add_argument('--replay-model', choices=['beam', 'likelihood_field_prob',
+                                                  'likelihood_field_prob_default_beams'],
+                        help='offline AMCL only. The default_beams variant keeps Jazzy max_beams')
     parser.add_argument('--timing-file', type=Path, metavar='NEW_ABSOLUTE_FILE',
                         help='PC timing trace in an existing private directory (0700)')
     args = parser.parse_args()

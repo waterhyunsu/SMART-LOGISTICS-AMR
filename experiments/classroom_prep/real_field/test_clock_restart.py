@@ -182,3 +182,67 @@ def test_interleaved_receipts_cannot_regress_even_if_each_topic_is_ordered():
     assert not result['unpaired']
     assert result['sensor_faults'] == {'callback_regression': 1}
     assert 'raw_sensor_faults' in result['issues']
+
+
+@pytest.mark.parametrize('port', [1, 39323, 65535])
+def test_local_chrony_override_used_for_both_echo_checks(tmp_path, monkeypatch, port):
+    from . import clock_restart
+    path = tmp_path/'record'
+    peer = '192.168.2.6'
+    monkeypatch.setenv('ROS_STATIC_PEERS', peer)
+    monkeypatch.setattr(sys, 'argv', ['prog', 'echo', '--source-file', str(path),
+                                      '--chrony-port', str(port)])
+    calls = []
+
+    def fake_client(command, **kwargs):
+        calls.append(command)
+        assert kwargs.get('check') and kwargs.get('timeout') == 3
+        if len(calls) == 2:
+            raise FileNotFoundError
+        return clock_restart.subprocess.CompletedProcess(command, 0, stdout='^* '+peer+' 10 0 377')
+
+    def fake_run(mode, seconds, *, trace):
+        assert mode == 'echo' and trace['selected_before'] is True
+        assert len(calls) == 1
+
+    monkeypatch.setattr(clock_restart.subprocess, 'run', fake_client)
+    monkeypatch.setattr(peer_clock, 'run', fake_run)
+    peer_clock.main()
+    saved = json.loads(path.read_text())
+    assert saved['chrony_port'] == port and saved['selected_after'] is False
+    assert calls == [['chronyc', '-n', '-h', '127.0.0.1', '-p', str(port), 'sources']]*2
+
+
+@pytest.mark.parametrize('mode,record,port', [
+    ('echo', False, '39323'), ('source', False, '39323'), ('source', True, '39323'),
+    ('echo', True, '0'), ('echo', True, '-1'), ('echo', True, '65536'), ('echo', True, 'x'),
+])
+def test_chrony_override_requires_valid_port_and_echo_trace(tmp_path, monkeypatch,
+                                                            mode, record, port):
+    path = tmp_path/'trace'
+    argv = ['prog', mode, '--chrony-port', port]
+    if record:
+        argv.extend(['--source-file', str(path)])
+    monkeypatch.setattr(sys, 'argv', argv)
+    with pytest.raises(SystemExit) as exc:
+        peer_clock.main()
+    assert exc.value.code == 2 and not path.exists()
+
+
+@pytest.mark.parametrize('extra', ['', '^? 192.168.2.6', '^* 192.168.2.8',
+                                    '^* 192.168.2.6\n   ^+ 192.168.2.7'])
+def test_port_override_does_not_accept_missing_or_multiple_sources(monkeypatch, extra):
+    from . import clock_restart
+
+    def fake_client(command, **kwargs):
+        return clock_restart.subprocess.CompletedProcess(command, 0, stdout=extra)
+
+    monkeypatch.setattr(clock_restart.subprocess, 'run', fake_client)
+    assert not clock_restart.source_selected('192.168.2.6', chrony_port=39323)
+
+
+@pytest.mark.parametrize('port', [False, 0, -1, 65536, 3.2, '323'])
+def test_malformed_port_does_not_call_client(monkeypatch, port):
+    from . import clock_restart
+    monkeypatch.setattr(clock_restart.subprocess, 'run', lambda *a, **kw: pytest.fail('unexpected'))
+    assert not clock_restart.source_selected('192.168.2.6', chrony_port=port)

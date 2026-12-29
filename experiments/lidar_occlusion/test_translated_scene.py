@@ -178,3 +178,25 @@ def test_local_change_leaves_that_target_unresolved_even_when_room_matches():
     assert -56 in side['second_unstable_deg']
     assert 57 not in side['second_unstable_deg']
     assert not result['motion_authorized']
+
+@pytest.mark.parametrize('depth,frames', [(None, 0), (.01, 0), (.52, 1)])
+def test_second_origin_error_keeps_blind_edge_unresolved(depth, frames):
+    """The transform has 2 cm of uncertainty in addition to the original sweep."""
+    pose = (-.25, .05, 0.)
+    base, _ = _scene(-56, backdrop=_room)
+    other, _ = _scene(-56, pose, target=False, backdrop=_room)
+    # The -40 degree bin overlaps the transformed -56 degree sector only
+    # after including the relative origin error. Remove the whole bin or
+    # inject one near echo or a direct endpoint in the uncertainty envelope.
+    for row in other['scans'] if depth is None else other['scans'][:1]:
+        for i in range(len(row['ranges'])):
+            angle = degrees(row['angle_min'] + i*row['angle_increment'])
+            if round(wrap(angle)) == -40:
+                row['ranges'][i] = depth
+    result = report(base, second=other, relative_pose=pose)
+    assert result['second_parallax']['consistent']
+    side = result['forward']
+    assert -56 in side['second_unsupported_deg']
+    assert -56 in side['second_unresolved_deg']
+    assert side['second_return_frames']['-56'] == frames
+    assert not result['motion_authorized'] and result['clearance'] == 'unknown'

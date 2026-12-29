@@ -179,7 +179,26 @@ def _parallax(source, destination, pose, offset_m, position_error_m, yaw_error_d
                 quadrants=quadrants, consistent=consistent)
 
 
-def report(capture, *, repeat=(), second=None, relative_pose=None,
+def _joint_survey(originals, profiles, regions, position_error_m, yaw_error_deg):
+    """Hypotheses for one extra stationary origin, with no change of heading.
+
+    Require stable direct depths in every original window. The hypothetical
+    transform has its own error on top of the uncertainty in the first view.
+    Reject a pose if any disk intersects a weak ray in any profile.
+    """
+    stable = []
+    unseen = set()
+    for item, (ref, bins) in zip(originals, profiles):
+        background = _background(item['scans'], bins, position_error_m, yaw_error_deg)
+        stable.append((ref, {a: d for a, d in background.items() if d is not None}))
+        unseen.update(ref['no_direct_deg'])
+    blind = {a: disks for a, disks in regions.items() if a in unseen}
+    return dict(no_direct_near_deg=sorted(blind), all_near_deg=sorted(regions),
+                hypothetical=_search(blind, stable, position_error_m, yaw_error_deg),
+                all_near_hypothetical=_search(regions, stable, position_error_m, yaw_error_deg))
+
+
+def report(capture, *, repeat=(), second=None, relative_pose=None, joint_survey=False,
            position_error_m=.02, yaw_error_deg=.5, radius_m=.22, offset_m=(-.064, 0.)):
     """Assume surveyed stationary inputs and unchanged scene and mounting.
 
@@ -232,6 +251,7 @@ def report(capture, *, repeat=(), second=None, relative_pose=None,
         result['second_parallax'] = dict(
             consistent=all(c['consistent'] for c in checks), checks=checks)
 
+    combined = {}
     for side in ('forward', 'reverse'):
         # Geometry is identical across windows. Use every angle flagged in
         # any record and test its entire near interval against every profile.
@@ -239,7 +259,13 @@ def report(capture, *, repeat=(), second=None, relative_pose=None,
         for ref, _ in profiles:
             for a in ref[side]['new_near_deg']:
                 interval = ref['bearings'][str(a)][side]['new_near_m']
-                regions[a] = tuple(_tiles(a, interval, position_error_m, yaw_error_deg))
+                # Bound both the original sector and the independent origin
+                # measurement. Use the same envelope for survey planning,
+                # measured return endpoints and every line-of-sight veto.
+                regions[a] = tuple(_tiles(a, interval, 2*position_error_m, yaw_error_deg))
+        if joint_survey:
+            for a, disks in regions.items():
+                combined[a] = combined.get(a, ()) + disks
         target = sorted(regions)
         unresolved = target
         frames = unsupported = unstable = None
@@ -257,6 +283,9 @@ def report(capture, *, repeat=(), second=None, relative_pose=None,
             hypothetical=_search(regions, profiles, position_error_m, yaw_error_deg),
             second_return_frames=frames, second_unsupported_deg=unsupported,
             second_unstable_deg=unstable, second_unresolved_deg=unresolved)
+    if joint_survey:
+        result['joint_survey'] = _joint_survey(
+            originals, profiles, combined, position_error_m, yaw_error_deg)
     return result
 
 
@@ -264,6 +293,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('capture', type=Path)
     parser.add_argument('--repeat', type=Path, action='append', default=[])
+    parser.add_argument('--joint-survey', action='store_true',
+                        help='test a common second survey origin for both directions')
     parser.add_argument('--second', type=Path)
     parser.add_argument('--relative-pose', nargs=3, type=float, metavar=('X', 'Y', 'YAW'))
     parser.add_argument('--radius-m', type=float, default=.22)

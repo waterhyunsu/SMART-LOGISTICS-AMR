@@ -1,9 +1,14 @@
 // Additional veto on the REAL SDK path, scoped to one reserved leg.
-// No grants are written to the board. Never suppress or queue early motion.
+// Never suppress or queue early motion. The motor-timer build alone can
+// answer a live board request after the owner has granted this leg.
 #pragma once
 #include "../board_interlock/wheel_status.hpp"
 #include "session.hpp"
 #include <stdexcept>
+
+#if defined(MOVEIT_MOTOR_TIMER) && defined(MOVEIT_BUTTON_TRIAL)
+#error "Select one board approval protocol"
+#endif
 
 namespace moveit_guard::continuous {
 class BoardGrant {
@@ -16,6 +21,46 @@ class BoardGrant {
   }
   bool stop_started_=false;
   bool linked_zero_=false, ready_=false, commanded_=false, awaiting_zero_=false;
+#ifdef MOVEIT_MOTOR_TIMER
+  enum class Echo { idle, linked, requested, acknowledged, failed, sent, approved, retired };
+  Echo echo_=Echo::idle;
+  uint32_t request_=0;
+
+  bool check_echo(WheelStatus status, bool heartbeat_sent, const Input & frame,
+                  int64_t now, bool confirmed, bool motion) {
+    const auto & sample=*frame.sample;
+    if (echo_==Echo::retired || confirmed || !frame.active ||
+        (!commanded_ && (sample.velocity[0] || sample.velocity[1])) ||
+        (heartbeat_sent && frame.manual) ||
+        (frame.command && (frame.command->linear_y || frame.command->linear_z ||
+                           frame.command->angular_x || frame.command->angular_y)))
+      throw std::invalid_argument("unsafe board review");
+    if (status.phase==WheelStatus::awaiting_echo) {
+      if (echo_!=Echo::linked || !heartbeat_sent || !status.event || motion ||
+          sample.read_at<=0 || now<sample.read_at ||
+          now-sample.read_at>=WheelStatus::timeout_ms*1000000LL)
+        throw std::invalid_argument("unexpected board request");
+      request_=status.event;
+      first_read_=sample.read_at;
+      first_board_ms_=sample.board_ms;
+      echo_=Echo::requested;
+      return true;
+    }
+    if (status.phase==WheelStatus::approved || (request_ && !event_)) {
+      // Exactly the next read must report the same request as approved.
+      if (echo_!=Echo::sent || !heartbeat_sent || status.phase!=WheelStatus::approved ||
+          status.event!=request_ || motion || !current(sample,now) ||
+          sample.read_at==first_read_ || sample.board_ms==first_board_ms_)
+        throw std::invalid_argument("unmatched board approval");
+      echo_=Echo::approved;
+    }
+    if (locked(status)) echo_=Echo::idle;
+    return false;
+  }
+#endif
+#ifdef MOVEIT_BUTTON_TRIAL
+  bool button_held_=false, button_released_=false;
+#endif
 public:
   template<class SDK>
   static WheelStatus read(SDK & sdk) {
@@ -33,6 +78,24 @@ public:
              bool stopping, bool confirmed) {
     if (!frame.sample) throw std::invalid_argument("missing board report");
     const bool motion=frame.command && (frame.command->linear || frame.command->angular);
+#ifdef MOVEIT_MOTOR_TIMER
+    if (stopping) echo_=Echo::retired;
+    else if (check_echo(status,heartbeat_sent,frame,now,confirmed,motion)) return;
+#endif
+#ifdef MOVEIT_BUTTON_TRIAL
+    if (status.phase==WheelStatus::reviewing) {
+      // Raw SW1/SW2 and the command registers were checked in OpenCRFrame.
+      // Only preserve an existing zero stream. Never issue a grant here.
+      if (!linked_zero_ || !heartbeat_sent || event_ || status.event || stopping || confirmed ||
+          frame.manual || frame.sample->velocity[0] || frame.sample->velocity[1] || motion ||
+          (frame.command && (frame.command->linear_y || frame.command->linear_z ||
+                             frame.command->angular_x || frame.command->angular_y)))
+        throw std::invalid_argument("unsafe button review");
+      button_held_=true;
+      button_released_=false;
+      return;
+    }
+#endif
     if (stopping) {
       // An in-flight read can still show the previous grant. Before any
       // motion, cancellation zeros do not disarm the board until local expiry.
@@ -66,6 +129,10 @@ public:
     }
     if (locked(status)) {
       if (event_ || motion) throw std::invalid_argument("board locked");
+#ifdef MOVEIT_BUTTON_TRIAL
+      if (button_held_ && heartbeat_sent) button_released_=true;
+      if (!heartbeat_sent) button_held_=button_released_=false;
+#endif
       linked_zero_=heartbeat_sent;  // The next read follows a successful zero receipt.
       return;
     }
@@ -73,6 +140,9 @@ public:
       throw std::invalid_argument("foreign board event");
     if (status.phase==WheelStatus::commanded && commanded_) return;
     if (!event_ && status.phase==WheelStatus::approved) {
+#ifdef MOVEIT_BUTTON_TRIAL
+      if (!button_released_) throw std::invalid_argument("missing button release");
+#endif
       event_=status.event;
       first_read_=frame.sample->read_at;
       first_board_ms_=frame.sample->board_ms;
@@ -90,10 +160,27 @@ public:
     throw std::invalid_argument("missing or out-of-order board grant");
   }
 
-  // The caller received a successful worker receipt for the approved state.
-  // At this point no motion was permitted and the worker could only write zero.
+  // Only after this read's worker receipt and a successful lease refresh.
+  // A request-cycle zero cannot substitute for the post-approval zero.
   void acknowledged(int64_t wall) {
+#ifdef MOVEIT_MOTOR_TIMER
+    if (echo_==Echo::idle && linked_zero_) echo_=Echo::linked;
+    if (echo_==Echo::requested) echo_=Echo::acknowledged;
+#endif
     if (event_ && !zero_ack_wall_) zero_ack_wall_=wall;
   }
+
+#ifdef MOVEIT_MOTOR_TIMER
+  template<class SDK, class Healthy>
+  bool echo_if(SDK & sdk, Healthy healthy) {
+    if (echo_!=Echo::acknowledged)
+      return echo_!=Echo::requested && echo_!=Echo::failed &&
+             echo_!=Echo::sent && echo_!=Echo::retired;
+    echo_=Echo::failed;  // A veto, exception or lost ACK consumes this attempt.
+    if (!sdk.echo_if(healthy,request_)) return false;
+    echo_=Echo::sent;
+    return true;
+  }
+#endif
 };
 }  // namespace moveit_guard::continuous

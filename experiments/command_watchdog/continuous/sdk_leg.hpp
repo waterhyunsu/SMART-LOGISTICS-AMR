@@ -56,11 +56,17 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
       if (sdk.guard_fault.load()) throw std::runtime_error("SDK fault");
       const auto started = local_time();
       sdk.read_data_set();
-      const ros_input::OpenCRFrame frame(sdk, started.mono, started.wall);
+      const ros_input::OpenCRFrame frame(sdk, started.mono, started.wall, field);
       const auto byte=[&](int address){ return sdk.template get_data_from_device<uint8_t>(address,1); };
       lease.check(byte, sent, field && stopping && wheels_still && locked, frame.board().velocity);
-      const auto status = field ? BoardGrant::read(sdk) : WheelStatus{};
+      const auto status = frame.status();
       locked=field && BoardGrant::locked(status);
+#ifdef MOVEIT_MOTOR_TIMER
+      if (field && !stopping && status.phase!=WheelStatus::commanded) {
+        for (int address=150; address<174; ++address)
+          if (byte(address)) throw std::invalid_argument("residual command before motion");
+      }
+#endif
       if (field && lease.expired() && !locked)
         throw std::invalid_argument("board still armed at lease expiry");
       next=static_cast<uint8_t>(byte(19)+1);
@@ -70,8 +76,8 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
       if (!input.sample || input.sample->read_at != started.mono ||
           input.sample->board_ms != frame.board().board_ms)
         throw std::invalid_argument("unexpected feedback transaction");
-      approval.check(input,local_time().mono,stopping);
       if (field) grant.check(status, sent.has_value(), input, local_time().mono, stopping, wheels_still);
+      approval.check(input,local_time().mono,stopping);
       if (!sent && (input.sample->velocity[0] || input.sample->velocity[1] ||
                     (input.command && (input.command->linear || input.command->angular))))
         throw std::invalid_argument("board must start stationary");
@@ -81,15 +87,26 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
       // approval. Only a validated grant AND its successful worker receipt
       // can start the board heartbeat. No writes to the lease while waiting.
       if (!approval.granted()) return !sent && worker.healthy() && !sdk.guard_fault.load();
-      bool refreshed=false;
-      sdk.heartbeat_if([&]{
+      const auto healthy=[&] {
         pollfd pending{fd,POLLIN,0};
-        refreshed=worker.healthy() && poll(&pending,1,0)==0 &&
-                  local_time().mono-started<65000000;
-        return refreshed;
-      },next);
+        return worker.healthy() && poll(&pending,1,0)==0 &&
+               local_time().mono-started<65000000;
+      };
+      bool refreshed=false;
+      sdk.heartbeat_if([&]{return refreshed=healthy();},next);
       if (!refreshed || sdk.guard_fault.load()) return false;
-      if (field) grant.acknowledged(local_time().wall);
+      if (field) {
+        grant.acknowledged(local_time().wall);
+#ifdef MOVEIT_MOTOR_TIMER
+        // Under the same SDK lock, re-check the actual zero ACK for this
+        // transaction. Never spend the request on a queued revoke or delay.
+        if (!grant.echo_if(sdk,[&] {
+          const auto ack=worker.receipt();
+          return ack && ack->stop.last_read_at>=started && ack->written_at>=ack->stop.last_read_at &&
+                 !ack->written.linear && !ack->written.angular && healthy();
+        }) || sdk.guard_fault.load()) return false;
+#endif
+      }
       sent=next;
       return true;
     }, std::move(verify), [&lease] {return lease.expired();}, [&locked] {return locked;});

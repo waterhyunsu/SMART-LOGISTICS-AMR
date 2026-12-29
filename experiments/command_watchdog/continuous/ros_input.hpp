@@ -16,6 +16,7 @@
 #include <sensor_msgs/msg/laser_scan.hpp>
 
 #include "session.hpp"
+#include "board_grant.hpp"
 
 namespace moveit_guard::continuous::ros_input {
 
@@ -210,17 +211,34 @@ inline Sample sample(const sensor_msgs::msg::JointState & joints,
 // on a failed read while leaving the preceding register image in memory.
 class OpenCRFrame {
   BoardRead board_{};
+  WheelStatus status_{};
   int voltage_cv_{};
 
 public:
   template<class Device>
-  OpenCRFrame(Device & device, int64_t read_started_ns, int64_t header_ns) {
+  OpenCRFrame(Device & device, int64_t read_started_ns, int64_t header_ns,
+              bool check_grant=false) {
     if (device.guard_fault.load() || read_started_ns <= 0 || header_ns <= 0)
       throw std::invalid_argument("invalid OpenCR read");
     const auto board_ms = device.template get_data_from_device<uint32_t>(10, 4);
+    if (check_grant) status_=BoardGrant::read(device);
+    uint8_t expected_sw1=0;
+    if (status_.phase==WheelStatus::reviewing) {
+#ifdef MOVEIT_BUTTON_TRIAL
+      // Only the offline leg checks this state. No preflight or unscoped
+      // read may accept a pressed button, even in a trial build.
+      if (status_.event) throw std::invalid_argument("grant during button review");
+      expected_sw1=1;
+      for (int address=150; address<174; ++address)
+        if (device.template get_data_from_device<uint8_t>(address,1))
+          throw std::invalid_argument("residual command during button review");
+#else
+      throw std::invalid_argument("unexpected button review");
+#endif
+    }
     voltage_cv_ = device.template get_data_from_device<int32_t>(42, 4);
     if (device.template get_data_from_device<uint8_t>(18, 1) != 0 ||
-        device.template get_data_from_device<uint8_t>(26, 1) != 0 ||
+        device.template get_data_from_device<uint8_t>(26, 1) != expected_sw1 ||
         device.template get_data_from_device<uint8_t>(27, 1) != 0 ||
         device.template get_data_from_device<uint8_t>(59, 1) != 0 ||
         device.template get_data_from_device<uint8_t>(149, 1) != 1 ||
@@ -231,12 +249,14 @@ public:
                device.template get_data_from_device<int32_t>(140, 4)},
               {device.template get_data_from_device<int32_t>(128, 4),
                device.template get_data_from_device<int32_t>(132, 4)}, true};
-    if (device.template get_data_from_device<uint32_t>(10, 4) != board_ms ||
+    if ((expected_sw1 && (board_.velocity[0] || board_.velocity[1])) ||
+        device.template get_data_from_device<uint32_t>(10, 4) != board_ms ||
         device.guard_fault.load()) throw std::invalid_argument("inconsistent OpenCR read");
   }
 
   // Source identities and independent telemetry health remain mandatory.
   const BoardRead & board() const {return board_;}
+  WheelStatus status() const {return status_;}
 
   void match(Input & in, const sensor_msgs::msg::JointState & joints,
              const sensor_msgs::msg::Imu & corrected, const nav_msgs::msg::Odometry & odom) const {

@@ -27,6 +27,17 @@ def compile_probe(folder, variant):
     flags = ['-std=c++17', '-DCANDIDATE'] if variant == 'HOST69' else ['-std=c++11']
     if (folder / 'motor_decl.inc').exists():
         flags.append('-DPINNED_MOTOR')
+    if variant == 'TRIAL69':
+        flags = ['-std=c++17', '-DCANDIDATE', '-DHOST69', '-DMOVEIT_BUS_TRIAL']
+    if variant == 'TIMER69':
+        flags = ['-std=c++17', '-DCANDIDATE', '-DHOST69', '-DMOVEIT_BUS_TRIAL',
+                 '-DMOVEIT_MOTOR_TIMER']
+    if variant == 'TIMER_PROBE':
+        flags.extend(['-DCANDIDATE', '-DMOVEIT_MOTOR_TIMER', '-DMOVEIT_BUS_TRIAL'])
+    if variant == 'BUTTON_TRIAL':
+        flags.append('-DMOVEIT_BUTTON_TRIAL')
+    if variant in ('BUS_TRIAL', 'BUTTON_TRIAL'):
+        flags.extend(['-DCANDIDATE', '-DMOVEIT_BUS_TRIAL'])
     if variant == 'UNWIRED':
         flags.append('-DCANDIDATE')
     subprocess.run([
@@ -235,3 +246,79 @@ def test_boot_and_torque(probes, case):
     if not (probes[1].parent / 'motor_decl.inc').exists():
         pytest.skip('Full pinned turtlebot3_ros2 motor driver required')
     subprocess.run([probes[1], 'boot_' + case], timeout=3, check=True)
+
+
+@pytest.fixture(scope='module')
+def bus_trial(probes):
+    return compile_probe(probes[1].parent, 'BUS_TRIAL')
+
+
+@pytest.mark.parametrize('case', [
+    'approval', 'silent', 'late_zero', 'dropped_zero', 'lost_feedback', 'ignored_zero',
+    'lost_monitor', 'no_motor_link', 'reconnect', 'reopen', 'disabled_left', 'disabled_right',
+    'wrong_model', 'unexpected_lease', 'failed_at_boot', 'stuck_torque', 'no_cut',
+    'reset_failure', 'read_expiry', 'idle_watchdog', 'idle_read', 'last_check', 'left_only',
+    'normal', 'stop_drift', 'missed_stop', 'trip_after_motion',
+])
+def test_bus_trial(bus_trial, case):
+    subprocess.run([bus_trial, case], timeout=3, check=True)
+
+
+@pytest.fixture(scope='module')
+def trial69(probes):
+    return compile_probe(probes[1].parent, 'TRIAL69')
+
+
+@pytest.mark.parametrize('case', [
+    'gate_stock', 'gate_first_link', 'gate_before_linked_zero', 'gate_foreign',
+    'gate_no_local_event', 'gate_without_zero', 'gate_skipped_approval',
+    'gate_event_change', 'gate_old_command', 'gate_premature_active',
+    'gate_stop_in_motion', 'gate_motion_then_loss', 'gate_write_event',
+    'gate_write_phase', 'gate_ready_timeout', 'gate_approval_timeout',
+])
+def test_host69_with_terminal_inhibit(trial69, case):
+    subprocess.run([trial69, case], timeout=3, check=True)
+
+
+@pytest.fixture(scope='module')
+def button_trial(probes):
+    return compile_probe(probes[1].parent, 'BUTTON_TRIAL')
+
+
+@pytest.mark.parametrize('case', [
+    'release', 'sw2_motion', 'sw1_motion', 'sw2_idle', 'both', 'no_cut', 'boot_held',
+    'too_short', 'too_long', 'bounce', 'gap', 'tx_fault', 'no_zero', 'cancel',
+    'sw2_release', 'wrap', 'expiry', 'held_early', 'lost_stop', 'missed_feedback',
+    'short_observed', 'mid_packet', 'mid_release',
+])
+def test_onboard_buttons(button_trial, case):
+    subprocess.run([button_trial, case], timeout=3, check=True)
+
+
+@pytest.fixture(scope='module')
+def timer_probe(probes):
+    return compile_probe(probes[1].parent, 'TIMER_PROBE')
+
+
+@pytest.mark.parametrize('case', [
+    'existing', 'wrong_model', 'tripped', 'asymmetric', 'button_at_boot', 'ignore_timer',
+    'moving_boot', 'no_echo', 'partial', 'unread', 'wrong_echo', 'stale', 'unframed',
+    'no_review_zero', 'no_review_beat', 'tx_loss', 'ack_loss', 'button', 'replay',
+    'early_move', 'silent', 'heartbeat_only', 'timer_lost', 'bad_feedback', 'wrap',
+    'ignored_stop', 'failed_stop', 'pending_write', 'bad_reply_level',
+])
+def test_timer_cutoff(timer_probe, case):
+    subprocess.run([timer_probe, case], timeout=3, check=True)
+
+
+@pytest.fixture(scope='module')
+def timer69(probes):
+    return compile_probe(probes[1].parent, 'TIMER69')
+
+
+@pytest.mark.parametrize('case', [
+    'normal_stop', 'missing_echo', 'altered_echo', 'heartbeat_only', 'host_loss',
+    'echo_ack_loss', 'missing_review', 'early_motion', 'replayed_token', 'lost_timer',
+])
+def test_timer69(timer69, case):
+    subprocess.run([timer69, case], timeout=3, check=True)

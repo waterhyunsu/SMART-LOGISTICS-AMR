@@ -236,6 +236,11 @@ def replay_cell_centres(msg):
 class Localization(Capture):
     replay_model = None
     centered = False
+    # Only for numerical diagnostics in isolated playback. Jazzy 1.3.14
+    # pf.c computes E[x²] - E[x]² and -2 log(|mean phasor|). Both can dip
+    # slightly below zero when many resampled particles coincide. This cap
+    # (~4000 double epsilons at unit scale) does not prove the cause.
+    _REPLAY_ROUNDOFF = 1e-12
     CENTER_MAP = '/moveit/parked_center_map'
     localizing = True
     # Predeclare the finite observation interval; do not discover it by
@@ -273,10 +278,19 @@ class Localization(Capture):
             if self.centered:
                 settings['map_topic'] = self.CENTER_MAP
             if self.replay_model:
-                beams = {'likelihood_field_prob': 120, 'beam': 90}
-                settings.update(laser_model_type=self.replay_model,
-                                max_beams=beams[self.replay_model],
+                # The probabilistic model multiplies per-beam likelihoods.
+                # Compare the packaged beam budget without changing the prior.
+                model, beams = {
+                    'likelihood_field_prob': ('likelihood_field_prob', 120),
+                    'likelihood_field_prob_default_beams': (
+                        'likelihood_field_prob', amcl['ros__parameters'].get('max_beams')),
+                    'beam': ('beam', 90),
+                }[self.replay_model]
+                if type(beams) is not int or beams < 2:
+                    raise ValueError('invalid AMCL beam count')
+                settings.update(laser_model_type=model, max_beams=beams,
                                 min_particles=1500, max_particles=4000)
+            self.replay_beams = settings['max_beams']
         return {'map_server': {'ros__parameters': {'use_sim_time': False,
                                                     'yaml_filename': str(self.path)}},
                 'amcl': {'ros__parameters': settings}}
@@ -343,9 +357,17 @@ class Localization(Capture):
             raise ValueError('unrequested or out-of-order AMCL pose')
         p = msg.pose.pose
         cov = [float(msg.pose.covariance[i]) for i in (0, 7, 35)]
-        if not all(math.isfinite(v) and v >= 0 for v in cov):
-            raise ValueError('invalid AMCL covariance')
-        self.poses.append(dict(stamp_ns=stamp, pose=planar(p.position, p.orientation), variance=cov))
+        limit = self._REPLAY_ROUNDOFF if self.replay else 0.
+        if not all(math.isfinite(v) and v >= -limit for v in cov):
+            raise ValueError(f'invalid AMCL covariance sample={len(self.poses)+1} '
+                             f'diagonal={tuple(cov)}')
+        row = dict(stamp_ns=stamp, pose=planar(p.position, p.orientation), variance=cov)
+        if self.replay and min(cov) < 0:
+            # Keep the complete original diagonal and sample. Use the upper
+            # bound for comparison rather than asserting zero uncertainty.
+            row['raw_variance'] = cov
+            row['variance'] = [limit if v < 0 else v for v in cov]
+        self.poses.append(row)
 
     # Match the PC sensor freshness check without importing the driving stack.
     _MAX_AGE_NS = ScanWindow.MAX_AGE_NS
@@ -447,6 +469,13 @@ class Localization(Capture):
         tf_pose = planar(link.translation, link.rotation)
         fit = evaluate(self.path, self.scans, latest['pose'])
         metrics = diagnostics(self.odometry, self.poses, fit, tf_pose, timing)
+        if self.replay:
+            metrics['roundoff_candidates'] = [
+                i for i, row in enumerate(self.poses, 1) if 'raw_variance' in row]
+            # Flag possible particle impoverishment. A narrow distribution
+            # on repeated stationary scans does not establish pose accuracy.
+            metrics['both_xy_std_at_most_1mm'] = [
+                i for i, row in enumerate(self.poses, 1) if max(row['variance'][:2]) <= 1e-6]
         # A passing transport clock says nothing about localization precision.
         metrics['amcl_window'] = convergence(self.seed, self.poses)
         metrics['scan_window'] = self.window.summary()
@@ -459,6 +488,7 @@ class Localization(Capture):
                         motion_authorized=False)
         if self.replay:
             observed['replay_settings'] = dict(cell_centres=self.centered,
+                                               max_beams=getattr(self, 'replay_beams', 120),
                                                model=self.replay_model or 'default')
         self.label(observed)
         with (self.directory/'localization.json').open('x') as out:

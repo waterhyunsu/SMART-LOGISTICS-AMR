@@ -57,7 +57,7 @@ def wire_probe(tmp_path_factory):
     (folder / 'avr/pgmspace.h').write_text('// Native memory.\n')
     binary = folder / 'wire_probe'
     subprocess.run([
-        'g++', '-std=c++17', '-D__OPENCR__', '-Wall', '-Wextra',
+        'g++', '-std=c++17', '-D__OPENCR__', '-DMOVEIT_MOTOR_TIMER', '-Wall', '-Wextra',
         '-fsanitize=undefined', '-fno-sanitize-recover=all', '-I', folder, '-I', src,
         HERE / 'wire_probe.cpp', src / 'utility/slave.cpp', src / 'utility/port_handler.cpp',
         src / 'dxl_c/protocol.cpp', '-o', binary,
@@ -68,6 +68,9 @@ def wire_probe(tmp_path_factory):
 @pytest.mark.parametrize('case', [
     'read', 'write', 'fragment', 'queued', 'bad_crc', 'reject',
     'read_full', 'write_full', 'disconnect', 'short_write',
+    'echo_exact', 'echo_stuffed', 'echo_wide_left', 'echo_wide_right',
+    'echo_partial', 'echo_fragment', 'echo_crc', 'echo_broadcast', 'echo_other_id',
+    'echo_read_ahead', 'echo_queued_zero', 'echo_stale', 'echo_prefix', 'echo_mismatch',
 ])
 def test_wire_protocol(wire_probe, case):
     subprocess.run([wire_probe, case], cwd=wire_probe.parent, check=True, timeout=3)
