@@ -12,14 +12,13 @@ What the summary answers:
 - latency: PC receive time minus header stamp per stream. Negative = stamped in
   the PC's future (clock offset).
 - scan_lead_over_tf: scan stamp minus the newest odom->base TF stamp at receipt.
-  Positive values make AMCL's message filter wait for TF; values above the
-  filter tolerance drop the scan.
+  A positive value can make the filter wait. This recorder cannot tell
+  whether the scan was ultimately dropped.
 - tf_age_at_receipt: PC now minus the newest odom->base stamp. Jazzy AMCL looks
   up the initial pose from its stamp to ``now()``. Any positive age therefore
-  needs extrapolation into the future, logged as "Failed to transform initial
-  pose in time"; AMCL then skips the odometry correction (identity).
-- pose_error_bound: if scan and odometry were stamped by different clocks, the
-  pose AMCL pairs with a scan is off by speed x stamp-latency difference.
+  suggests a possible need for extrapolation. Check the AMCL log separately.
+- pose_error_estimate: illustrative displacement if the median latency gap
+  came entirely from clock skew. Transport delay is not a pose error bound.
 """
 import csv
 import json
@@ -63,6 +62,9 @@ def summarize(rows, v=0.03, w=0.10, filter_tolerance=0.1, controller_tolerance=0
                          stamped_in_pc_future=sum(x < 0 for x in lat[kind]),
                          max_receive_gap_ms=round(max(gaps) / 1e6, 3) if gaps else None)
     scans = [r for r in rows if r['kind'] == 'scan' and r['tf_stamp_ns'] is not None]
+    out['missing_streams'] = [kind for kind, delays in lat.items() if not delays]
+    out['scans_without_tf'] = out['scan']['count'] - len(scans)
+    out['timing_samples_complete'] = not out['missing_streams'] and not out['scans_without_tf']
     lead = [r['stamp_ns'] - r['tf_stamp_ns'] for r in scans]
     out['scan_lead_over_tf_ms'] = _ms(lead)
     out['scans_waiting_for_tf'] = sum(x > 0 for x in lead)
@@ -73,14 +75,16 @@ def summarize(rows, v=0.03, w=0.10, filter_tolerance=0.1, controller_tolerance=0
     if lat['scan'] and lat['odom']:
         skew = abs(statistics.median(lat['scan']) - statistics.median(lat['odom'])) / 1e9
         out['scan_odom_latency_difference_ms'] = round(skew * 1e3, 3)
-        out['pose_error_bound'] = dict(v_mps=v, w_radps=w, position_m=round(v * skew, 5),
-                                       yaw_rad=round(w * skew, 5))
+        out['pose_error_estimate'] = dict(v_mps=v, w_radps=w, position_m=round(abs(v) * skew, 5),
+                                       yaw_rad=round(abs(w) * skew, 5))
     notes = []
+    if not out['timing_samples_complete']:
+        notes.append('incomplete timing data: check missing streams and scans without TF')
     if any(out[k]['stamped_in_pc_future'] for k in ('scan', 'odom', 'tf')):
-        notes.append('stamps in the PC future: clocks are not in sync')
+        notes.append('stamps in the PC future: check clocks and timestamp sources')
     if out['tf_age_at_receipt_ms'] and out['tf_age_at_receipt_ms']['min'] > 0:
         notes.append('newest odom TF is always older than PC now: the AMCL initial pose '
-                     'lookup to now() needs future extrapolation and is skipped (identity)')
+                     'lookup may need future extrapolation; check AMCL logs')
     if out['scans_beyond_filter_tolerance']:
         notes.append('some scans lead TF beyond the filter tolerance and can be dropped')
     out['limits'] = dict(filter_tolerance_s=filter_tolerance, controller_tolerance_s=controller_tolerance)
@@ -107,8 +111,10 @@ def record(out, seconds, base='base_footprint', odom='odom'):
     def on_tf(msg):
         for t in msg.transforms:
             if t.header.frame_id.lstrip('/') == odom and t.child_frame_id.lstrip('/') == base:
+                value = stamp(t.header)
+                if newest[0] is None or value > newest[0]:
+                    newest[0] = value
                 add('tf', t.header)
-                newest[0] = stamp(t.header)
 
     node.create_subscription(LaserScan, 'scan', lambda m: add('scan', m.header), qos_profile_sensor_data)
     node.create_subscription(Odometry, 'odom', lambda m: add('odom', m.header), qos_profile_sensor_data)
