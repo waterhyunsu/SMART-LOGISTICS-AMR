@@ -100,6 +100,19 @@ def _record(capture):
     return summary, ready
 
 
+def _support_bins(base):
+    # A ~1.5° beam pitch skips many 1° bins. Compare direct-only sweeps
+    # with sampled sweeps. Require repeated direct hits in both halves
+    # independently, and veto even a single near echo or shorter range.
+    bins = {int(a): cell['closest_direct_m'] for a, cell in base['bearings'].items()
+            if cell['recurring_direct'] and not cell.get('near')
+            and 5*cell['direct_only'] >= 4*cell['sampled']}
+    for _, low, high, _, _ in _POST_BANDS_1228:
+        for a in range(low, high+1):
+            bins.pop(a, None)
+    return bins
+
+
 def report(capture, *, distance_m, offset_m, position_error_m, yaw_error_deg,
            bearings_deg=None, max_yaw_deg=8, second=None, relative_pose=None):
     """Compare a later, independently surveyed laser pose if supplied.
@@ -121,15 +134,7 @@ def report(capture, *, distance_m, offset_m, position_error_m, yaw_error_deg,
     angles = base['no_direct_deg'] if bearings_deg is None else list(bearings_deg)
     if any(type(a) is not int or not -180 <= a < 180 for a in angles):
         raise ValueError('expected integer bearing bins [-180, 179]')
-    # A ~1.5° beam pitch skips many 1° bins. Compare direct-only sweeps
-    # with sampled sweeps. Require repeated direct hits in both halves
-    # independently, and veto even a single near echo or shorter range.
-    bins = {int(a): cell['closest_direct_m'] for a, cell in base['bearings'].items()
-            if cell['recurring_direct'] and not cell.get('near')
-            and 5*cell['direct_only'] >= 4*cell['sampled']}
-    for _, low, high, _, _ in _POST_BANDS_1228:
-        for a in range(low, high+1):
-            bins.pop(a, None)
+    bins = _support_bins(base)
 
     second_near = None
     if second is not None:
