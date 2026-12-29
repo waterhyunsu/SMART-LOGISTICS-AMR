@@ -77,3 +77,76 @@ def test_no_sensor_estimate_for_pending_stale_or_unrelated_clock(delta, wall_ste
     result = evaluate(clock, 3, sensors=sensors)['sensor_estimates']
     assert result['unavailable'] == 1 and not result['compared']
     assert result['minimum_lower_ms'] is None
+
+
+def test_held_probe_expires_from_send_even_when_receipt_is_recent():
+    # The third reply arrived 100 ms ago but its request left 181 ms ago.
+    replies = [probe(n, reverse=79) for n in range(1, 4)]
+    t, mono = replies[-1][4], replies[-1][6]
+    sensors = dict(kind='sensors', complete=True, rows=[
+        ('/scan', t+100_000_000, t+100_000_000, mono+100_000_000, None, None)])
+    result = evaluate(trace(*replies), 3, sensors=sensors)
+    assert result['sensor_estimates']['unavailable'] == 1
+
+
+def test_slew_uses_only_prior_clock_replies_and_never_steps():
+    data = trace(*(probe(i, delta=2) for i in range(1, 65)))
+    before = deepcopy(data)
+    result = evaluate(data, 3)
+    model = result['bounded_slew']
+    assert data == before and not result['motion_authorized']
+    assert model['warmup'] == 3 and model['compared'] == 61
+    assert model['to_pc']['raw_future'] == 61
+    # At 500 ppm it takes 2 seconds to make up the missing 1 ms.
+    # At exactly 2 s the unknown send instant still costs one RTT reserve.
+    assert model['to_pc']['possible_future'] == 41
+    assert model['to_pi']['possible_future'] == 0
+    assert model['to_pc']['minimum_ms'] == pytest.approx(-1.0015)
+
+
+def test_clock_slew_keeps_both_directions_and_expiry_visible():
+    # Begin with positive Pi skew. A faster route then has too little
+    # forward slack to tolerate the previous estimate, even at 500 ppm.
+    data = trace(*(probe(i, delta=1) for i in range(1, 25)), probe(25, delta=-1))
+    model = evaluate(data, 3)['bounded_slew']
+    assert model['to_pi']['raw_future'] == 0
+    assert model['to_pi']['possible_future'] == 1
+    assert model['to_pc']['possible_future'] > 0
+    high = trace(*(probe(i, delta=-1) for i in range(1, 25)),
+                 probe(25, delta=0, forward=149, reverse=1))
+    model = evaluate(high, 3)['bounded_slew']
+    assert model['to_pi']['raw_expired'] == 0
+    assert model['to_pi']['possible_expired'] == 0
+    high['rows'][-1] = probe(25, delta=1, forward=149, reverse=1)
+    assert evaluate(high, 3)['bounded_slew']['to_pi']['possible_expired'] == 1
+
+
+def test_clock_slew_sensor_delays_and_missing_evidence():
+    data = trace(*(probe(i, delta=2) for i in range(1, 65)))
+    t, mono = data['rows'][-1][4], data['rows'][-1][6]
+    sensors = dict(kind='sensors', complete=True, synthetic_transport_only=True, rows=[
+        ('/scan', t+1_000_000, t, mono, None, None),
+        ('/odom', t, t+1_000_000_000, mono+1_000_000_000, None, None)])
+    result = evaluate(data, 3, sensors=sensors)
+    est = result['sensor_estimates']['bounded_slew']
+    assert est['compared'] == est['unavailable'] == 1
+    assert est['raw_future'] == 1 and est['possible_future'] == 0
+    assert est['minimum_ms'] == pytest.approx(.4115)
+
+
+def test_slew_never_steps_after_loss_of_clock_evidence():
+    rows = [probe(n) for n in range(1, 6)]
+    rows.extend((n, *probe(n+4)[1:]) for n in range(6, 45))
+    result = evaluate(trace(*rows), 3)
+    assert result['held_expired'] == 1 and 'probe expired' in result['raw_issues']
+    assert result['bounded_slew']['compared'] == 2
+    assert result['bounded_slew']['unavailable'] == 39
+
+
+def test_wall_deadline_applies_even_if_monotonic_age_is_just_below_it():
+    replies = [probe(n) for n in range(1, 4)]
+    t, mono = replies[-1][4], replies[-1][6]
+    sensors = dict(kind='sensors', complete=True, rows=[
+        ('/scan', t+177_000_000, t+177_000_000, mono+176_000_000, None, None)])
+    result = evaluate(trace(*replies), 3, sensors=sensors)
+    assert result['sensor_estimates']['unavailable'] == 1

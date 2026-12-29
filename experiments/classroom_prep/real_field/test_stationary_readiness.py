@@ -43,7 +43,7 @@ def observation(tmp_path, monkeypatch):
         if 5_000*MS <= stamp-START < 19_000*MS:
             run.window.sent += 1
             if (stamp-START) % (1_000*MS) == 0:
-                run.poses.append(dict(stamp_ns=stamp, pose=run.seed))
+                run.poses.append(dict(stamp_ns=stamp, pose=run.seed, variance=[.001]*3))
     return run, timing
 
 
@@ -112,3 +112,68 @@ def test_drain_scans_are_preserved_without_queuing_new_work(observation):
         assert run._drained() is (dt >= 19180)
     assert len(run.scans) == 6
     assert [c.args[0]-START for c in run.window.push.call_args_list] == [5000*MS, 18999*MS]
+
+
+def test_position_and_clock_are_not_interchangeable(observation):
+    run, timing = observation
+    run.poses[-2]['variance'][1] = .004
+    assert run.finish([], timing) is True
+    record = json.loads((run.directory/'localization.json').read_text())
+    assert record['diagnostics']['time_ready']
+    assert record['diagnostics']['amcl_window']['problems'] == ['xy_variance']
+    assert record['motion_authorized'] is False
+
+
+@pytest.mark.parametrize('model', [None, 'beam', 'likelihood_field_prob'])
+def test_replay_only_cell_centres(observation, model):
+    run, _ = observation
+    base = dict(ros__parameters=dict(laser_model_type='likelihood_field'))
+    standard = run.params(base)['amcl']['ros__parameters']
+    assert 'map_topic' not in standard
+    run.centered, run.replay_model = True, model
+    with pytest.raises(ValueError, match='offline replay'):
+        run.params(base)
+    run.replay = True
+    modified = run.params(base)['amcl']['ros__parameters']
+    assert modified['map_topic'] == run.CENTER_MAP != '/map'
+    assert modified['laser_model_type'] == (model or 'likelihood_field')
+    assert standard['laser_model_type'] == 'likelihood_field'
+    assert base == dict(ros__parameters=dict(laser_model_type='likelihood_field'))
+
+
+def test_only_validated_map_copy_is_shifted(observation):
+    run, _ = observation
+    run.replay = run.centered = True
+    run.source = Mock()
+    run.centres = Mock()
+    p = SimpleNamespace(x=1., y=-1., z=0.)
+    q = SimpleNamespace(x=0., y=0., z=0., w=1.)
+    origin = SimpleNamespace(position=p, orientation=q)
+    info = SimpleNamespace(width=2, height=1, resolution=.05, origin=origin)
+    grid = SimpleNamespace(header=SimpleNamespace(frame_id='map'), info=info, data=[-1, 0])
+    run.geometry, run.cells = (2, 1, 1., -1., .05), [-1, 100]
+    with pytest.raises(ValueError, match='map_server'):
+        run.grid(grid)
+    run.centres.publish.assert_not_called()
+    grid.data[1] = 100
+    run.grid(grid)
+    sent, = run.centres.publish.call_args.args
+    assert sent.data == grid.data == [-1, 100]
+    assert sent.info.origin.position.x == pytest.approx(1.025)
+    assert sent.info.origin.position.y == pytest.approx(-.975)
+    assert p.x == 1. and p.y == -1. and grid.header.frame_id == 'map'
+
+
+def test_jazzy_covariance_array_produces_serializable_diagnostics(observation):
+    geometry = pytest.importorskip('geometry_msgs.msg')
+    run, _ = observation
+    run.source = Mock()
+    run.prior_end = START
+    msg = geometry.PoseWithCovarianceStamped()
+    msg.header.frame_id = 'map'
+    msg.pose.pose.orientation.w = 1.
+    msg.pose.covariance[0] = .001
+    for sec in range(25, 30):
+        msg.header.stamp.sec = sec
+        run.pose(msg)
+    assert loc.convergence(run.seed, run.poses)['xy_variance_max_m2'] == .001
