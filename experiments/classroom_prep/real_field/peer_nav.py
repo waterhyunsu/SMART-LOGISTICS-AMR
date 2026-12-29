@@ -167,6 +167,7 @@ class Timing:
 
     def __init__(self):
         self.last = 0
+        self.max_gap = 0
         self.count = self.invalid = self.regressions = self.future = self.expired = 0
         self.minimum = self.maximum = None
 
@@ -176,6 +177,8 @@ class Timing:
             self.invalid += 1
             return
         self.regressions += stamp <= self.last
+        if self.last:
+            self.max_gap = max(self.max_gap, stamp - self.last)
         self.last = max(stamp, self.last)
         age = now - stamp
         self.future += age < 0
@@ -188,7 +191,8 @@ class Timing:
                     min_ms=None if self.minimum is None else round(self.minimum/1e6, 4),
                     max_ms=None if self.maximum is None else round(self.maximum/1e6, 4),
                     future=self.future, age_ge_180ms=self.expired,
-                    time_ready=self.count >= 2 and not any((
+                    max_source_gap_ms=self.max_gap/1e6,
+                    time_ready=self.count >= 2 and self.max_gap < 180_000_000 and not any((
                         self.invalid, self.regressions, self.future, self.expired)))
 
 
@@ -294,7 +298,8 @@ def observe(node, children, seconds, *, model=False, capture=None):
     counts = {key: trace.count for key, trace in timing.items()}
     for topic, trace in timing.items():
         print('PEER_TIMING', topic, trace.report(), flush=True)
-    print('PEER_TIME_READY', all(t.report()['time_ready'] for t in timing.values()), flush=True)
+    raw_ready = all(t.report()['time_ready'] for t in timing.values())
+    print('PEER_RAW_TIME_READY', raw_ready, flush=True)
     if not sensors or min(counts.values()) < 2:
         raise RuntimeError(f'insufficient paired-host traffic: {counts}')
     matched = rebuilt = 0
@@ -322,8 +327,12 @@ def observe(node, children, seconds, *, model=False, capture=None):
     print('SENSOR_PINS', *sensors, flush=True)
     print('PEER_COUNTS', counts, 'map_to_base=', tf.can_transform(
         'map', 'base_footprint', rclpy.time.Time()), 'authorized=false', flush=True)
+    ready = raw_ready
     if capture is not None:
-        capture.finish(sensors, timing)
+        result = capture.finish(sensors, timing)
+        if capture.localizing:
+            ready = raw_ready and result is True
+    print('PEER_TIME_READY', ready, flush=True)
 
 
 def model_parameters():

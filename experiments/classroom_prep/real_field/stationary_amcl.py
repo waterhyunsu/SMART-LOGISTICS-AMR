@@ -184,6 +184,11 @@ def diagnostics(odom, poses, fit, tf_pose, timing):
 
 class Localization(Capture):
     localizing = True
+    # Predeclare the finite observation interval; do not discover it by
+    # discarding a frame that failed TF lookup at shutdown. Keep recording
+    # both raw streams during the drain period, including all timing faults.
+    _WARMUP_NS = 5_000_000_000
+    _END_NS = 19_000_000_000
 
     def __init__(self, directory, path, previous):
         self.path = path.resolve(strict=True)
@@ -302,10 +307,19 @@ class Localization(Capture):
         super().scan(msg, stamp)
         if stamp <= self.prior_end:
             raise RuntimeError('overlap between prior and live observations')
-        if (not self.map_seen or len(self.odometry) < 2
-                or self.odometry[-1][0]-self.odometry[0][0] < 5_000_000_000):
+        if not self.map_seen or len(self.odometry) < 2:
+            return
+        start = self.odometry[0][0]
+        if (self.odometry[-1][0] - start < self._WARMUP_NS or
+                not self._WARMUP_NS <= stamp - start < self._END_NS):
             return
         self.window.push(stamp, msg)
+
+    def _drained(self):
+        if not self.odometry or not self.scans:
+            return False
+        until = self.odometry[0][0] + self._END_NS + self._MAX_AGE_NS
+        return self.odometry[-1][0] >= until and self.scans[-1]['stamp_ns'] >= until
 
     def _deliver(self, msg):
         from geometry_msgs.msg import PoseWithCovarianceStamped
@@ -360,7 +374,9 @@ class Localization(Capture):
         fit = evaluate(self.path, self.scans, latest['pose'])
         metrics = diagnostics(self.odometry, self.poses, fit, tf_pose, timing)
         metrics['scan_window'] = self.window.summary()
-        if self.window.rejected or self.window.expired or self.window.frames:
+        metrics['scan_window']['drained'] = self._drained()
+        if (not metrics['scan_window']['drained'] or not self.window.sent or self.window.rejected
+                or self.window.expired or self.window.frames):
             metrics['time_ready'] = False
         observed = dict(hashes=self.hashes, seed=self.seed, hypotheses=self.hypotheses,
                         poses=self.poses, fit=fit, tf_pose=tf_pose, diagnostics=metrics,
@@ -370,3 +386,4 @@ class Localization(Capture):
             json.dump(observed, out, allow_nan=False)
         print('AMCL_PROJECTED', fit['inliers'], 'of', fit['rays'], 'motion_authorized=false', flush=True)
         print('AMCL_DIAGNOSTICS', metrics, flush=True)
+        return metrics['time_ready']

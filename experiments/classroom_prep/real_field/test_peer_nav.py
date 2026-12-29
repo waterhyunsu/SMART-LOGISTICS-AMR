@@ -150,6 +150,15 @@ def test_age_window_and_order():
     assert result['max_ms'] == 180.0
 
 
+@pytest.mark.parametrize('gap,ready', [(179_999_999, True), (180_000_000, False)])
+def test_fresh_samples_do_not_conceal_interruption(gap, ready):
+    age = peer.Timing()
+    age.add(1_000_000_000, 1_000_000_050)
+    age.add(1_000_000_000 + gap, 1_000_000_050 + gap)
+    assert age.report()['time_ready'] is ready
+    assert age.report()['max_source_gap_ms'] == gap/1e6
+
+
 def test_future_alone_denies_time_readiness():
     age = peer.Timing()
     age.add(10_000_000, 9_000_000)

@@ -262,7 +262,8 @@ ROS_DOMAIN_ID=93 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
 - 기본값은 로컬 전용이다. 두 장비를 대조할 때만 같은 전용 ROS 도메인, Jazzy Fast DDS, `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, `SKIP_DEFAULT_XML=1`을 사용한다. `ROS_STATIC_PEERS`에는 상대 장비의 사설 IPv4 하나만 둔다. 별도 프로필·탐색 서버·시뮬레이션 시계는 사용하지 않는다. 이 설정은 인증 수단이 아니다.
 - 빈 도메인에서 PC의 [peer_nav](../../classroom_prep/real_field/peer_nav.py)를 먼저 시작한다. D의 파라미터로 `collision_monitor`와 `bt_navigator`를 구성하여 비활성 상태로 둔다. `PEER_PINS`는 차례로 최종 속도와 목표 상태의 발행자 ID다. 신뢰하는 별도 연결로 그 회차의 두 ID를 기체에 전달한다. 재기동한 노드에 이전 ID를 재사용하지 않는다.
 - 정지 점검에서는 기체의 실제 라이다·보정 IMU와 [inspect_feed](live/inspect_feed.py)의 `inspect(binary, cmd_gid_hex, status_gid_hex)`를 사용한다. 실행기가 두 발행자를 확인한 뒤 OpenCR을 읽고 보정 오도메트리와 같은 시각에 `odom → base_footprint`를 발행한다. 속도·목표·추가 발행자가 나타나면 점검을 중단한다. 기체의 `MATCHED_SENSORS`와 PC의 `SENSOR_PINS`가 모두 일치하는지 확인한다.
-- PC가 수신한 표본의 나이가 0 이상 180ms 미만이고 역순·중복이 없는지 `PEER_TIME_READY`로 확인한다. `ODOM_TF_MATCH`는 최근 최대 60개 오도메트리 각각과 동일 시각의 원본 변환을 정확히 대조한다. TF 버퍼가 재구성한 값만 성분별 절대 오차 1e-12 이하를 허용한다. `base_to_scan`과 `map_to_base`는 별도 확인값이다. 프로세스의 정상 종료는 시간·위치·주행 승인을 의미하지 않는다.
+- `PEER_RAW_TIME_READY`는 PC가 수신한 표본의 나이가 0 이상 180ms 미만이고, 연속 표본의 발행 시각 차이가 0 초과 180ms 미만인지 확인한다. `PEER_TIME_READY`는 최종 시간 판정이다. 정지 AMCL을 켜면 실제로 전달한 스캔이 있으며 거부·만료·대기 중인 스캔이 없는지도 반영한다. 최종 결과가 없으면 미확인이다.
+- `ODOM_TF_MATCH`는 최근 최대 60개 오도메트리 각각과 동일 시각의 원본 변환을 정확히 대조한다. TF 버퍼가 재구성한 값만 성분별 절대 오차 1e-12 이하를 허용한다. `base_to_scan`과 `map_to_base`는 별도 확인값이다. 프로세스의 정상 종료는 시간·위치·주행 승인을 의미하지 않는다.
 - PC의 선택 옵션 `--waffle-pi-model`은 설치된 `turtlebot3_description`의 Waffle Pi URDF와 `xacro`, `robot_state_publisher`로 고정 변환을 확인한다. 불필요한 원격 양륜 구독은 분리한다. 출고 기준상의 차체와 라이다 연결만 확인하며, 재조립 후 센서 위치 실측이나 AMCL의 지도 위치를 대신하지 않는다. 이미 다른 TF 발행자가 있는 환경에서 함께 사용하지 않는다.
 - 감독 경로에서는 부모가 `device_control_session(..., peer_gids=(cmd_gid, status_gid))`에 각 16바이트 ID를 전달해야 한다. [PeerRoute](live/peer_route.hpp)는 장치를 열기 전에 확인하고 대기 중 매 주기 및 예약 인계 시 다시 확인한다. 주행 중 발행자·센서·목표 감시는 기존 구동기가 맡는다. 정지 점검 프로그램은 승인과 목표를 발행하지 않는다.
 
