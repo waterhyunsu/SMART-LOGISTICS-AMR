@@ -66,7 +66,7 @@ def worker(tmp_path_factory):
 
 @pytest.mark.parametrize('case,last', [
     ('expiry', 28), ('stuck', 105), ('early', 5), ('reconnect', 28),
-    ('premature', 6), ('bench', 6),
+    ('premature', 6), ('bench', 6), ('unapproved', 28),
 ])
 def test_lease_release(worker, case, last):
     """Exercise the real socket handoff with a memory-only board and zero output."""
@@ -88,21 +88,23 @@ def test_lease_release(worker, case, last):
         assert request(bind) == f'bound {mode}'
         if mode == 'REAL':
             assert request('preflight 1') == 'ready'
-        # Five unapproved zeros, then the grant and a post-grant zero.
-        last += 5
-        for seq in range(1, 8):
+        # Normally five unapproved zeros, then the grant and a post-grant zero.
+        # Cancel before the grant to check that no lease expiry can be inferred.
+        active = 2 if case == 'unapproved' else 7
+        last += active - 2
+        for seq in range(1, active+1):
             time.sleep(.02)
             assert request(f'tick {seq} {time.monotonic_ns()} 1.2').startswith(f'pending {seq} ')
         host.sendall(b'revoke')
-        # Four fresh wheel samples confirm the stop on read 11. The stuck
+        # Four fresh wheel samples confirm the stop after revocation. The stuck
         # case keeps delivering valid wheel evidence for over two seconds.
-        for seq in range(8, last+1):
+        for seq in range(active+1, last+1):
             time.sleep(.02)
             reply = request(f'stop {seq}')
             if seq == last and case in ('early', 'reconnect'):
                 assert reply == ''
                 break
-            state = 'confirmed' if seq >= 11 else 'pending'
+            state = 'confirmed' if seq >= active+4 else 'pending'
             assert reply.startswith(f'{state} {seq} ')
         else:
             expected = 'released' if case in ('expiry', 'bench') else ''

@@ -28,7 +28,7 @@ def worker_cases():
               'cached late stale-first silence close ack-loss')
     for group, cases in {
         'virtual_leg': 'confirmed late overrun stall silence',
-        'lease_release': 'expiry-28 stuck-105 early-5 reconnect-28 premature-6 bench-6',
+        'lease_release': 'expiry-28 stuck-105 early-5 reconnect-28 premature-6 bench-6 unapproved-28',
         'worker': common + ' busy interlock cancel-wait',
         'single_writer': common,
         'local_link': ('normal host_kill disconnect slow late wrong_plan seq wrong_mode '

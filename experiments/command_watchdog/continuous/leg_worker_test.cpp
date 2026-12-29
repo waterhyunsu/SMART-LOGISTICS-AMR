@@ -450,7 +450,7 @@ int main(int argc, char **argv) {
         [](auto & receiver, const auto & frame, uint64_t seq, bool stopping) {
           return synthetic(receiver,frame,seq,!stopping);
         },std::move(verify));
-      CHECK(board.beats==2);
+      CHECK(board.beats==(board.scenario=="unapproved" ? 0 : 2));
       CHECK(board.guard_fault.load()==!ok);
       CHECK(board.fault_zeros==(ok ? 0 : 1));
       return ok ? 0 : 3;

@@ -22,8 +22,9 @@ def pinned(path, digest):
 
 def compile_probe(folder, variant):
     binary = folder / variant
+    flags = ['-std=c++17', '-DCANDIDATE'] if variant == 'HOST69' else ['-std=c++11']
     subprocess.run([
-        'g++', '-std=c++11', '-Wall', '-Wextra', '-Werror', '-pedantic',
+        'g++', *flags, '-Wall', '-Wextra', '-Werror', '-pedantic',
         '-fsanitize=undefined', '-fno-sanitize-recover=all', '-D' + variant,
         '-I', folder, '-I', HERE, HERE / 'probe.cpp', '-o', binary,
     ], check=True)
@@ -125,3 +126,17 @@ def test_heartbeat_expiry_at_each_motor_phase(probes, phase):
 ])
 def test_rearm(probes, case):
     subprocess.run([probes[1], 'rearm_' + case], timeout=3, check=True)
+
+
+@pytest.fixture(scope='module')
+def host69(probes):
+    # probes leaves the pinned, patched upstream.inc in the private build directory.
+    return compile_probe(probes[1].parent, 'HOST69')
+
+
+@pytest.mark.parametrize('case', [
+    'short', 'lost_sample', 'no_local_event', 'no_independent_stop',
+    'missing_post_zero', 'expired_review', 'motion_then_loss',
+])
+def test_host69_board_approval(host69, case):
+    subprocess.run([host69, case], timeout=3, check=True)

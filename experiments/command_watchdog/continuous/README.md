@@ -264,6 +264,12 @@ ROS_DOMAIN_ID=93 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
 MOVEIT_TEST_GUARD_PTY=1 python3 -m pytest -q experiments/command_watchdog/continuous/test_leg_worker.py -k 'lease_release or release_snapshot'
 ```
 
+### 12월 29일 · 모터 승인과 보드 연결의 순서
+
+- #80에서 처음 정지 응답만으로 보드 하트비트가 한 번 나간 현상을 재현했다. [로컬 승인](approval.hpp)과 [SDK 연결](sdk_leg.hpp)은 일회성 승인이 유효하고 감시 작업자가 그 주기의 0 쓰기를 확인한 다음에만 첫 하트비트를 허용한다. 승인 대기 중 연결 표시, 카운터 변화, 잔류 명령 또는 양륜 움직임을 확인하면 차단한다. 미승인 취소는 보드에 연결한 적이 없어 연결 만료를 증명할 수 없으므로 현장 인계 성공으로 처리하지 않는다.
+- [메모리 시험](session_test.cpp)에서 50ms 주기마다 정지 표본이 계속 들어와도 승인 후 첫 비영 명령이 750ms 이상 늦으면 잠긴다. 승인 301ms·701ms 뒤에는 호스트가 명령을 수용했고 751ms에는 거부했다. 대기 시간만으로 보드가 준비됐다고 볼 수 없다.
+- [보드 내부 잠금과 결합한 모의시험](../board_interlock/README.md)에서는 호스트 승인이 있어도 보드에서 독립적으로 정지 근거와 새 승인을 받아야 한다. 호스트 승인 신호를 재사용하거나 대기 시간을 늘려 이 조건을 넘기지 않는다. 실물 보드가 준비 상태를 전달하는 경로는 미구현이다.
+
 ### 강의실 PC와 기체의 정지 연결
 
 - 기본값은 로컬 전용이다. 두 장비를 대조할 때만 같은 전용 ROS 도메인, Jazzy Fast DDS, `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, `SKIP_DEFAULT_XML=1`을 사용한다. `ROS_STATIC_PEERS`에는 상대 장비의 사설 IPv4 하나만 둔다. 별도 프로필·탐색 서버·시뮬레이션 시계는 사용하지 않는다. 이 설정은 인증 수단이 아니다.

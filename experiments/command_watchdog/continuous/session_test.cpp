@@ -111,6 +111,30 @@ void valid_trace() {
   u.ended(Reason::stop);
 }
 
+void approval_window() {
+  // A board review may consume several fresh zero cycles. This is only the
+  // host half: no feedback or board authorization is inferred from a delay.
+  for (int waits : {5, 13, 14}) {
+    Trial t(planned);
+    LegApproval gate(planned);
+    t.zeros(5);
+    CHECK(!gate.granted());
+    auto request=t.approve();
+    gate.check(request,t.now.mono,false);
+    CHECK(zero(t.cycle(request)) && gate.granted());
+    t.zeros(waits);
+    auto out=t.cycle(t.next(.02));
+    if (waits==14) {  // 15 * 50 ms + 1 ms since the request
+      CHECK(zero(out));
+      t.ended(Reason::timeout);
+    } else {
+      CHECK(out.linear==2);
+    }
+    gate.check(Input{},t.now.mono,true);
+    CHECK(!gate.granted());
+  }
+}
+
 void approvals() {
   { Session empty({}); CHECK(zero(empty.step({1,1}, {}))); CHECK(empty.state()==State::ended); }
   { Trial t; t.zeros(5); CHECK(zero(t.cycle(t.next(.02)))); t.ended(Reason::approval); }
@@ -373,6 +397,7 @@ int main() {
     LegApproval once(planned);
     once.check(trial.approve(),now,false);
     CHECK(rejects(once,trial.approve()));
+    CHECK(!once.granted());
     LegApproval revoked(planned);
     revoked.check(Input{},now,true);
     CHECK(rejects(revoked,trial.approve()));
@@ -388,7 +413,7 @@ int main() {
       CHECK(rejects(gate,trial.approve()));
     }
   }
-  valid_trace(); approvals(); vetoes(); expiration(); tight_turns(); budgets(); planned_leg(); original_v5();
+  valid_trace(); approval_window(); approvals(); vetoes(); expiration(); tight_turns(); budgets(); planned_leg(); original_v5();
   std::cout << "In-memory checks passed: controlled updates, independent loss and "
                "budget checks, latched rejection, original v5 one-second cap.\n";
 }

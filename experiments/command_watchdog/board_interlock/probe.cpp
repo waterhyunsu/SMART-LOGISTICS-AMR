@@ -173,6 +173,9 @@ void assert_locked() {
   for (const auto value : goal_velocity) assert(value == 0);
 }
 #include "rearm_cases.inc"
+#ifdef HOST69
+#include "host69_cases.inc"
+#endif
 #endif
 
 int main(int argc, char **argv) {
@@ -182,6 +185,10 @@ int main(int argc, char **argv) {
   assert(phase < INTERVAL_MS_TO_CONTROL_MOTOR);
   const uint32_t start = test == "wrap" ? UINT32_MAX - 60 : 3;
 #ifdef CANDIDATE
+#ifdef HOST69
+  host69::check(test);
+  return 0;
+#endif
   const bool rearm_case = test.find("rearm_") == 0;
   if (test != "boot" && !rearm_case) {
     // Qualify the legacy 3 ms traces before rollover, without starting the
