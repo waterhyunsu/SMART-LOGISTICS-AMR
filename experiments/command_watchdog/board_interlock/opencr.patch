@@ -1,0 +1,41 @@
+--- a/src/turtlebot3/turtlebot3.cpp
++++ b/src/turtlebot3/turtlebot3.cpp
+@@ -317,2 +317,3 @@
+ static ControlItemVariables control_items;
++#include "wheel_guard.hpp"
+
+@@ -579,2 +580,3 @@
+   update_connection_state_with_ros2_node();
++  enforce_wheel_guard(millis());
+
+@@ -612,2 +614,3 @@
+   dxl_slave.processPacket();
++  enforce_wheel_guard(millis());
+
+@@ -617,8 +620,14 @@
+     pre_time_to_control_motor = millis();
+-    if(get_connection_state_with_ros2_node() == false){
+-      memset(goal_velocity_from_cmd, 0, sizeof(goal_velocity_from_cmd));
++    if (enforce_wheel_guard(pre_time_to_control_motor)) {
++      update_goal_velocity_from_3values();
++    } else {
++      sensors.setLedPattern(0, 0);
+     }
+-    update_goal_velocity_from_3values();
+     if(get_connection_state_with_motors() == true){
++      enforce_wheel_guard(millis());
+-      motor_driver.control_motors(p_tb3_model_info->wheel_separation, goal_velocity[VelocityType::LINEAR], goal_velocity[VelocityType::ANGULAR]);
++      if (!motor_driver.control_motors(p_tb3_model_info->wheel_separation,
++          goal_velocity[VelocityType::LINEAR], goal_velocity[VelocityType::ANGULAR])) {
++        wheels_armed = false;
++        enforce_wheel_guard(millis());
++      }
+     }
+@@ -815,2 +824,3 @@
+     case ADDR_CMD_VEL_LINEAR_X:
++      if (!accept_axis_write(linear_at_ms, control_items.cmd_vel_linear[0], dxl_err_code)) break;
+       goal_velocity_from_cmd[VelocityType::LINEAR] = constrain((float)(control_items.cmd_vel_linear[0]*0.01f), min_linear_velocity, max_linear_velocity);
+@@ -819,2 +829,3 @@
+     case ADDR_CMD_VEL_ANGULAR_Z:
++      if (!accept_axis_write(angular_at_ms, control_items.cmd_vel_angular[2], dxl_err_code)) break;
+       goal_velocity_from_cmd[VelocityType::ANGULAR] = constrain((float)(control_items.cmd_vel_angular[2]*0.01f), min_angular_velocity, max_angular_velocity);

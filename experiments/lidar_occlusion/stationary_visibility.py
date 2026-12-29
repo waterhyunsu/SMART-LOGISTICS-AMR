@@ -91,6 +91,7 @@ def report(scans, *, details=False):
         states[state] += 1
         if details:
             all_bins[str(a)] = dict(counts, state=state, unsampled=len(rows)-counts['sampled'],
+                                    recurring_direct=_repeated(direct[a], len(rows)//2),
                                     closest_direct_m=closest.get(a))
     result = dict(frames=len(rows), partial=totals['partial'],
                   raw_near=totals['candidate'] + totals['other_near'],
