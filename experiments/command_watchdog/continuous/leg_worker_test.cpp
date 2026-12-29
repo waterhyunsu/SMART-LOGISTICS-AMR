@@ -99,8 +99,8 @@ struct TestSDK {
   }
 };
 
-// Memory-only release test. No SDK, DDS, PTY or motor grant. The fixture
-// provides two active zero ticks, then a stop sample per read.
+// Memory-only release test. No SDK, DDS, PTY or physical outputs. The fixture
+// provides five idle and two approved zero ticks, then a stop sample per read.
 struct LeaseSDK : TestSDK {
   int reads=0, beats=0, fault_zeros=0;
   std::string scenario;
@@ -112,14 +112,15 @@ struct LeaseSDK : TestSDK {
   void read_data_set() {
     const uint32_t stamp=20*++reads;
     std::memcpy(image.data()+10,&stamp,sizeof(stamp));
-    // The last heartbeat follows read 2. Drop the link at 500 ms,
+    // The last heartbeat follows read 7. Drop the link at 500 ms,
     // unless we are testing premature loss or a permanently high bit.
-    if (reads==5 && scenario=="early") image[15]=0;
-    if (reads==27 && scenario!="stuck") image[15]=0;
-    if (reads==28 && scenario=="reconnect") image[15]=1;
+    if (reads==10 && scenario=="early") image[15]=0;
+    if (reads==32 && scenario!="stuck") image[15]=0;
+    if (reads==33 && scenario=="reconnect") image[15]=1;
   }
   template<class F> void heartbeat_if(F allow, uint8_t counter) {
     if (allow()) {
+      CHECK(reads==6+beats);
       ++beats;
       image[19]=counter;
       image[15]=1;

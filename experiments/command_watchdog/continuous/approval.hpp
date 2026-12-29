@@ -15,6 +15,8 @@ public:
   }
   LegApproval(const LegApproval &)=delete;
 
+  bool granted() const { return spent_ && !retired_; }
+
   void check(const Input & frame, int64_t now, bool stopping) {
     if (stopping) retired_=true;
     if (stopping && !frame.manual && !frame.active && !frame.command) return;

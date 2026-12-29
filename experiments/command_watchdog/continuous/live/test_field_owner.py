@@ -130,6 +130,8 @@ def test_supervised_leg(case):
                         cmd.publish(v)
                         time.sleep(.003)
                         report = port.exchange(session.beat(seq))
+                        if not grant or seq < 70:
+                            assert not board.heartbeats
                         if not grant and (not report or child.poll() is not None):
                             assert seq >= 72
                             assert child.wait(timeout=2) != 0

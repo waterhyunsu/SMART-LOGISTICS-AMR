@@ -49,8 +49,12 @@ def drive(board, tick):
     for seq in range(1, 11):
         report = tick(seq)
         assert report and report.state == 'pending' and report.seq == seq
+        # Approval is provided on tick 6. Every tick must match, not just the sum.
+        assert len(board.heartbeats) == max(0, seq - 5)
+        if seq < 6:
+            assert not any(v or w for _, v, w in board.commands)
         time.sleep(.02)
-    assert len(board.heartbeats) == 10 and all(board._velocity)
+    assert all(board._velocity)
     assert any(board.commands[-1][1:])
     assert missing_wheel_samples(board.commands, board.wheels) == 0
 
@@ -134,7 +138,7 @@ def test_loss_after_motion(traced_worker, evidence_dir, loss, watchdog):
 
         if loss in ('serial', 'return_cut'):
             check_loss(board, trace, board.cut_ns, loss)
-        assert len(board.heartbeats) == 10
+        assert len(board.heartbeats) == 5
         if loss in ('owner', 'silent', 'return_cut'):
             zeros = board.commands[count:]
             assert zeros and all(v == w == 0 for _, v, w in zeros)
@@ -152,7 +156,7 @@ def test_loss_after_motion(traced_worker, evidence_dir, loss, watchdog):
             assert not board.firmware_stops and all(board._velocity)
         board.save(trace)
         check_reconnect(board, traced_worker, evidence_dir / 'retry.trace')
-        assert len(board.heartbeats) == 10
+        assert len(board.heartbeats) == 5
         assert not any(v or w for _, v, w in board.commands[count:])
 
 
@@ -174,6 +178,8 @@ def test_clean_new_approval(traced_worker, evidence_dir, watchdog):
         assert rows[0]['command_hex'] == bytes(24).hex()
         assert rows[0]['rc'] == rows[0]['error'] == 0
         grant, = [e for e in rows if e['op'] == 'grant']
+        pulses = [p for p in board.packets if p['op'] == 'heartbeat']
+        assert len(pulses) == 5 and grant['end_ns'] <= pulses[0]['board_rx_ns']
         moving = [p for p in board.packets if p['op'] == 'motion']
         assert moving and grant['end_ns'] <= moving[0]['board_rx_ns']
         assert board._velocity == (0, 0)

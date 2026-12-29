@@ -88,19 +88,21 @@ def test_lease_release(worker, case, last):
         assert request(bind) == f'bound {mode}'
         if mode == 'REAL':
             assert request('preflight 1') == 'ready'
-        for seq in (1, 2):
+        # Five unapproved zeros, then the grant and a post-grant zero.
+        last += 5
+        for seq in range(1, 8):
             time.sleep(.02)
             assert request(f'tick {seq} {time.monotonic_ns()} 1.2').startswith(f'pending {seq} ')
         host.sendall(b'revoke')
-        # Four fresh wheel samples confirm the stop on read 6. The stuck
+        # Four fresh wheel samples confirm the stop on read 11. The stuck
         # case keeps delivering valid wheel evidence for over two seconds.
-        for seq in range(3, last+1):
+        for seq in range(8, last+1):
             time.sleep(.02)
             reply = request(f'stop {seq}')
             if seq == last and case in ('early', 'reconnect'):
                 assert reply == ''
                 break
-            state = 'confirmed' if seq >= 6 else 'pending'
+            state = 'confirmed' if seq >= 11 else 'pending'
             assert reply.startswith(f'{state} {seq} ')
         else:
             expected = 'released' if case in ('expiry', 'bench') else ''
@@ -257,7 +259,7 @@ def test_single_writer(staged_worker, mode):
         check_writes(board, mode)
 
 
-@pytest.mark.parametrize('case', ['normal', 'host_kill', 'disconnect', 'slow', 'late', 'wrong_plan', 'seq', 'wrong_mode', 'bad_echo', 'debug', 'lost_motor', 'lost_lease', 'residual'])
+@pytest.mark.parametrize('case', ['normal', 'host_kill', 'disconnect', 'slow', 'late', 'wrong_plan', 'seq', 'wrong_mode', 'bad_echo', 'debug', 'lost_motor', 'lost_lease', 'residual', 'foreign_idle'])
 def test_local_link(staged_worker, case):
     from experiments.command_watchdog.mock_opencr import MockOpenCR
     from experiments.classroom_prep.real_field.budget_bench import LegBudget, estimate
@@ -279,6 +281,14 @@ def test_local_link(staged_worker, case):
                 assert not any(v or w for _, v, w in board.commands)
                 return
             assert port.bind(binding)
+            if case == 'foreign_idle':
+                assert port.exchange(Heartbeat(binding, 1, time.monotonic(), 1.2, (0., 0.)))
+                time.sleep(.02)
+                board._memory[19] ^= 1  # another writer, link flag still down
+                assert port.exchange(Heartbeat(binding, 2, time.monotonic(), 1.2, (0., 0.))) is None
+                assert proc.wait(timeout=2) == 3
+                assert not board.heartbeats and not any(v or w for _, v, w in board.commands)
+                return
             if case == 'residual':
                 board._memory[150] = 1
                 assert port.exchange(Heartbeat(binding, 1, time.monotonic(), 1.2, (0., 0.))) is None
@@ -291,7 +301,7 @@ def test_local_link(staged_worker, case):
                 report = port.exchange(beat)
                 assert report and report.seq == seq and report.state == 'pending', seq
                 time.sleep(.02)
-            assert len(board.heartbeats) == 10
+                assert len(board.heartbeats) == max(0, seq-5)
             if case == 'host_kill':
                 # Only a virtual SDK worker. Stop all host writes mid-drive.
                 assert all(board._velocity)
@@ -305,7 +315,7 @@ def test_local_link(staged_worker, case):
                 assert len(board.firmware_stops) == 1
                 assert .5 <= board.firmware_stops[0] - board.heartbeats[-1] < .65
                 assert board._velocity == (0, 0)
-                assert board.commands[-1] == last and len(board.heartbeats) == 10
+                assert board.commands[-1] == last and len(board.heartbeats) == 5
                 # Same board, fresh process. A stopped motor can still have a
                 # nonzero command register. Rebinding must not renew that command.
                 before = len(board.commands)
@@ -319,7 +329,7 @@ def test_local_link(staged_worker, case):
                     assert fresh.exchange(Heartbeat(binding, 1, time.monotonic(), 1.2, (0., 0.))) is None
                     assert retry.wait(timeout=2) == 3
                 assert not any(v or w for _, v, w in board.commands[before:])
-                assert len(board.heartbeats) == 10 and board._velocity == (0, 0)
+                assert len(board.heartbeats) == 5 and board._velocity == (0, 0)
                 return
             if case in ('bad_echo', 'debug', 'lost_motor', 'lost_lease'):
                 if case == 'bad_echo':
@@ -347,7 +357,7 @@ def test_local_link(staged_worker, case):
                     assert report and report.state == ('confirmed' if seq == 14 else 'pending')
                 assert port.release(binding)
             assert proc.wait(timeout=2) == (0 if case == 'normal' else 3)
-            assert len(board.heartbeats) == 10
+            assert len(board.heartbeats) == 5
             check_writes(board, 'close')
         finally:
             port.close()

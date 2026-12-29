@@ -18,6 +18,26 @@ CONT = ROOT / 'continuous'
 MODULE = 'experiments.command_watchdog.opencr.stop_evidence'
 
 
+def worker_cases():
+    """Require the reviewed cases even when new tests are added."""
+    required = {
+        'test_stationary_link', 'test_planned_driver_to_worker', 'test_release_snapshot',
+        'test_missing_wheel_samples', 'test_stationary_creep', 'test_virtual_out_and_back_75cm',
+    }
+    common = ('post near blind foreign-command foreign-goal late-nav normal gap missing '
+              'cached late stale-first silence close ack-loss')
+    for group, cases in {
+        'virtual_leg': 'confirmed late overrun stall silence',
+        'lease_release': 'expiry-28 stuck-105 early-5 reconnect-28 premature-6 bench-6',
+        'worker': common + ' busy interlock cancel-wait',
+        'single_writer': common,
+        'local_link': ('normal host_kill disconnect slow late wrong_plan seq wrong_mode '
+                       'bad_echo debug lost_motor lost_lease residual foreign_idle'),
+    }.items():
+        required.update(f'test_{group}[{case}]' for case in cases.split())
+    return required
+
+
 def describe_sdk():
     if os.getenv('MOVEIT_TEST_JAZZY_SDK') == '1':
         return subprocess.getoutput("dpkg-query -W ros-jazzy-dynamixel-sdk")[:100]
@@ -103,7 +123,7 @@ def main():
             done = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=run_env)
         return done.returncode, path.read_text(errors='replace')
 
-    def suite(tag, count, *paths):
+    def suite(tag, count, *paths, required=None):
         xml = out / (tag + '.xml')
         rc, log = run(tag, [sys.executable, '-m', 'pytest', '-v', '-s', '-p',
                             'no:cacheprovider', f'--junitxml={xml}', *paths])
@@ -111,9 +131,14 @@ def main():
         failed = [r for r in rows if r.find('failure') is not None or r.find('error') is not None]
         skipped = sum(r.find('skipped') is not None for r in rows)
         passed = len(rows) - len(failed) - skipped
-        checks.append(rc == 0 and passed == count and len(rows) == count)
+        missing = required - {r.get('name') for r in rows} if required else set()
+        complete = not missing if required else len(rows) == count
+        omitted = len(missing) if required else max(0, count-len(rows))
+        checks.append(rc == 0 and complete and passed == len(rows))
         note(f'{tag} 통과 {passed} / 실패·오류 {len(failed)} / '
-             f'미실시 {skipped + max(0, count-len(rows))} / exit {rc}')
+             f'미실시 {skipped + omitted} / exit {rc}')
+        if missing:
+            note('MISSING ' + ', '.join(sorted(missing)))
         if failed:
             note('CHECK ' + ', '.join(r.get('name', '?') for r in failed))
         if tag.startswith('distance'):
@@ -121,7 +146,7 @@ def main():
         if tag == 'approval' and 'Failed: PRE_APPROVAL_HEARTBEAT' in log:
             note('A 확인 필요. 잔류값 없는 첫 tick에서 수동 승인 전 하트비트 관측.')
 
-    note('MOCK #80 기준 c3db314 / ' + platform.freedesktop_os_release()['PRETTY_NAME']
+    note('MOCK #80 915213b + #69 승인 연동 / ' + platform.freedesktop_os_release()['PRETTY_NAME']
          + ' ' + platform.machine() + ' / Jazzy / Python ' + platform.python_version()
          + ' / pytest ' + version('pytest')
          + ' / g++ ' + subprocess.check_output(['g++', '-dumpfullversion'], text=True).strip()
@@ -141,7 +166,9 @@ def main():
         suite('approval', 1, HERE / 'audit_preapproval.py')
         suite('regression', 29, *sorted((ROOT / 'opencr').glob('test_*.py')),
               CONT / 'test_pty_timing.py')
-        suite('worker', 57, CONT / 'test_leg_worker.py', '-k', 'not two_pty_legs')
+        required = worker_cases()
+        suite('worker', len(required), CONT / 'test_leg_worker.py', '-k', 'not two_pty_legs',
+              required=required)
         exe = out / 'cycle'
         rc, _ = run('compile', ['g++', '-std=c++17', '-pthread', '-Wall', '-Wextra',
                                 '-Werror', '-pedantic', '-fsanitize=undefined',

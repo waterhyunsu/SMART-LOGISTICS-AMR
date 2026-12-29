@@ -11,6 +11,7 @@ namespace moveit_guard::continuous {
 // the last heartbeat counter and every command byte through release.
 class BoardLease {
   bool expired_ = false;
+  std::optional<uint8_t> idle_counter_;
 public:
   bool expired() const { return expired_; }
 
@@ -18,14 +19,19 @@ public:
   void check(Byte byte, std::optional<uint8_t> sent, bool confirmed_stop,
              const std::array<int32_t,2> & velocity) {
     const auto linked = byte(15);
+    if (!sent) {
+      if (idle_counter_ && *idle_counter_ != byte(19))
+        throw std::invalid_argument("foreign heartbeat before approval");
+      idle_counter_=byte(19);
+    }
     if (byte(14) || byte(148)!=1 || linked>1 ||
         (!sent && linked) || (sent && byte(19)!=*sent) ||
         (expired_ && (linked || !confirmed_stop)) || (sent && !linked && !confirmed_stop))
       throw std::invalid_argument("unexpected board heartbeat or motor state");
     if (!sent || confirmed_stop) {
-      if (velocity[0] || velocity[1]) throw std::invalid_argument("wheel motion while stopped");
       for (int address=150; address<174; ++address)
         if (byte(address)) throw std::invalid_argument("residual board command");
+      if (velocity[0] || velocity[1]) throw std::invalid_argument("wheel motion while stopped");
     }
     if (sent && !linked) expired_ = true;
   }
@@ -58,11 +64,15 @@ bool serve_sdk_leg(int fd, const std::string & mode, SDK & sdk,
           input.sample->board_ms != frame.board().board_ms)
         throw std::invalid_argument("unexpected feedback transaction");
       approval.check(input,local_time().mono,stopping);
-      if (!sent && (input.manual || input.sample->velocity[0] || input.sample->velocity[1] ||
+      if (!sent && (input.sample->velocity[0] || input.sample->velocity[1] ||
                     (input.command && (input.command->linear || input.command->angular))))
         throw std::invalid_argument("board must start stationary");
       return input;
     }, [&](const auto & worker, int64_t started) {
+      // The local supervisor may exchange zero receipts for seconds before
+      // approval. Only a validated grant AND its successful worker receipt
+      // can start the board heartbeat. No writes to the lease while waiting.
+      if (!approval.granted()) return !sent && worker.healthy() && !sdk.guard_fault.load();
       bool refreshed=false;
       sdk.heartbeat_if([&]{
         pollfd pending{fd,POLLIN,0};
