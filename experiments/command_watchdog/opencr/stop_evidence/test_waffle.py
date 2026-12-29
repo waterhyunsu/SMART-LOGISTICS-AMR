@@ -39,8 +39,12 @@ def probe(tmp_path_factory):
 
 @pytest.mark.parametrize('case', [
     'silence', 'repeat', 'heartbeat_only', 'debug', 'button', 'bus_loss',
-    'early_reconnect', 'late_reconnect', 'blocked_loop', 'initial_transition',
+    'early_reconnect', 'late_reconnect', 'skip_540', 'blocked_loop',
+    'initial_transition',
 ])
 def test_upstream_decisions(probe, case):
     # Fresh process resets the upstream static timers each time.
-    subprocess.run([probe, case], timeout=3, check=True)
+    run = subprocess.run([probe, case], timeout=3)
+    if case == 'late_reconnect' and run.returncode == 54:
+        pytest.fail('NO_FRESH_ZERO_AT_540')
+    assert run.returncode == 0
