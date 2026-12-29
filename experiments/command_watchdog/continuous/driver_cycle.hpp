@@ -58,12 +58,32 @@ public:
   State state() const { return revoked_.load() ? State::ended : session_.state(); }
   Reason reason() const { return session_.reason(); }
 
+  // The independent writer checks this even when its input source is silent.
+  // Never rewrite the last frame or advance its stamps while waiting.
+  bool current(Time t) const {
+    if (faulted() || !last_ack_.mono || !Session::consistent(t, last_ack_) ||
+        !session_.observations_current(t)) return false;
+    return session_.state() != State::driving || session_.output_current(t);
+  }
+
+  // Do not refresh a device heartbeat while the last nonzero write may
+  // still be held after cancellation, even before the writer wakes up.
+  bool can_heartbeat(Time t) const {
+    return current(t) && (!revoked_.load() || zero_ack_.mono);
+  }
+
+  // Writer thread only. A failed upstream observation or expiry during
+  // silence must stop the device even if no replacement input ever arrives.
+  template<class Device>
+  void abort(Device & device, Reason reason) {
+    fail(device, reason == Reason::stop || reason == Reason::none ? Reason::watchdog : reason);
+  }
+
   // Called by the same watchdog thread as poll, never by an asynchronous
   // cancel callback. This report is wheel evidence, not release permission.
   StopReport stop_report(Time now) const {
     auto state = StopState::pending;
-    if (faulted() || (last_ack_.mono &&
-        (!Session::consistent(now, last_ack_) || !session_.observations_current(now))))
+    if (faulted() || (last_ack_.mono && !current(now)))
       state = StopState::fault;
     else if (zero_ack_.mono && stopped_.ready(now.mono)) state = StopState::confirmed;
     return {session_.expected_.goal, session_.expected_.navigator, state,

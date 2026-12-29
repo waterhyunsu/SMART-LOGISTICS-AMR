@@ -42,7 +42,7 @@ def trial(tmp_path_factory):
 
 
 @pytest.mark.parametrize("mode", [
-    "normal", "expiry", "silence", "mismatch", "coast", "lost_stop",
+    "normal", "expiry", "revoke", "silence", "mismatch", "coast", "lost_stop",
     "lost_write", "lost_read", "frozen", "torque", "term", "left", "right",
     "button", "battery", "calibration", "tight_left", "tight_right",
 ])
@@ -103,13 +103,29 @@ def test_wire(trial, mode):
         stop = next(i for i in range(start, len(commands)) if commands[i][1:] == (0, 0))
         sent = {"tight_left": (1, 7), "tight_right": (1, -7)}.get(mode, (2, 3))
         assert all(pair[1:] == sent for pair in commands[start:stop])
-        if mode.startswith("tight"):
+        if mode in ("left", "right", "tight_left", "tight_right"):
             assert .47 <= commands[stop][0] - commands[start][0] < .7
+            # The mock must actually have reported the requested wheel held
+            # while the other advanced. A generic early fault is not evidence.
+            moving = [(l, r) for t, l, r in board.wheels
+                      if commands[start][0] < t < commands[stop][0]]
+            side = 0 if mode.endswith("left") else 1
+            assert any(pair[side] == 0 and pair[1 - side] > 0 for pair in moving), moving
+        if mode in ("lost_read", "lost_write", "lost_stop", "frozen"):
+            assert board.first_fault is not None
+            assert commands[start][0] <= board.first_fault <= commands[stop][0]
         assert all(pair[1:] == (0, 0) for pair in commands[stop:])
         if mode == "normal":
             assert commands[stop][0] - commands[start][0] > 1
+            # One matched board read per motion packet. A silent watchdog
+            # tick must not transmit the old sample as another command.
+            assert stop - start == 42 - 9
             assert len([t for t, l, r in board.wheels if t > commands[stop][0] and not (l or r)]) >= 4
-        expected = {"normal": "confirmed", "term": "closing", "coast": ""}
+        if mode == "revoke":
+            assert stop - start == 14 - 9
+            # Zero must arrive before the next read, not on its submission.
+            assert commands[stop][0] < board.wheels[14][0]
+        expected = {"normal": "confirmed", "revoke": "confirmed", "term": "closing", "coast": ""}
         assert output.strip() == expected.get(mode, "fault")
 
 
@@ -141,3 +157,14 @@ def test_process_loss_and_reconnect(trial):
         assert result.stdout.strip() == "fault"
         assert len(board.commands) > first
         assert all(not (v or w) for _, v, w in board.commands[first:])
+
+
+def test_missing_sample_before_first_motion(trial):
+    with mock_opencr.MockOpenCR() as board:
+        result = subprocess.run(
+            [trial, str(board._slave), "missing"], pass_fds=(board._slave,),
+            capture_output=True, timeout=5, check=True, text=True)
+        time.sleep(.04)
+        assert board.commands
+        assert [(v, w) for _, v, w in board.commands if v or w] == []
+        assert result.stdout.strip() == "missing locked", result.stderr
