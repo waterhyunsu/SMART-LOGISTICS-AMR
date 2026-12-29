@@ -229,3 +229,52 @@ function judgeHandoff(snap, { wsConnected, submitting = false, requireSensors = 
   if (b.handoff_ready !== true) return { ...v, block: null, waitSensor: true };
   return { ...v, canConfirm: !submitting };
 }
+
+// 경과 시간과 단계는 A가 결정한다. 이전 목표나 복구 중인 화면에는 안내를 남기지 않는다.
+function currentUnloadingAlert(j) {
+  const { a, goal, step, target, tiles } = j;
+  const alert = a.unloading_alert, slots = a.bag_slots;
+  if (!alert || j.phase !== 'arrived' || !j.waitSensor || step.kind !== 'DROPOFF' ||
+      a.ready !== true || a.run_authorized !== true || a.handoff_requires_run || a.bag_resume ||
+      slots.observed_after_arrival !== true || slots.dispatch_ready !== true ||
+      slots.handoff_ready !== false || ![1, 2].includes(target) ||
+      tiles.length !== 2 || tiles.some(t => typeof t.occ !== 'boolean' || t.differs) ||
+      !tiles[target - 1].occ || !step.job_id || tiles[target - 1].job !== step.job_id) return null;
+
+  if (![alert.alert_id, alert.mission_id, alert.step_id, alert.attempt_id, alert.waypoint_id]
+        .every(id => typeof id === 'string' && id.trim()) ||
+      alert.mission_id !== a.mission_id || goal.mission_id !== a.mission_id ||
+      alert.attempt_id !== goal.attempt_id ||
+      alert.step_id !== step.step_id || alert.target_slot !== target ||
+      alert.waypoint_id !== goal.waypoint_id || alert.waypoint_id !== step.waypoint_id ||
+      !['staff', 'control'].includes(alert.level) ||
+      !Number.isSafeInteger(alert.elapsed_sec) || alert.elapsed_sec < 0) return null;
+  return alert;
+}
+
+function renderUnloadingAlert(j, staffScreen) {
+  const el = document.getElementById('unloading-alert');
+  const alert = currentUnloadingAlert(j);
+  unloadingPopup(alert, staffScreen);
+  if (!alert) {
+    if (!el.hidden) {
+      el.hidden = true;
+      el.textContent = '';
+      delete el.dataset.level;
+      delete el.dataset.alertId;
+    }
+    return;
+  }
+  const slot = `${alert.target_slot}번 칸`;
+  const support = alert.level === 'control';
+  const text = staffScreen
+    ? (support ? `${slot} 하역 지연 · 관제 지원 요청` : `${slot} 하역 재알림 · 이 칸만 비워 주세요`)
+    : (support ? `${alert.waypoint_id} · ${slot} 하역 지연 — 관제 담당자는 현장 직원에게 확인해 주세요.`
+               : `${alert.waypoint_id} · ${slot} 하역 대기 — 현장 직원에게 다시 안내 중입니다.`);
+  // WebSocket 상태 갱신 때마다 같은 안내를 스크린 리더가 반복하지 않게 한다.
+  if (el.dataset.alertId === alert.alert_id && el.dataset.level === alert.level && el.textContent === text) return;
+  el.dataset.alertId = alert.alert_id;
+  el.dataset.level = alert.level;
+  el.hidden = false;
+  el.textContent = text;
+}

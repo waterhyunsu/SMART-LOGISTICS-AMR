@@ -185,3 +185,38 @@ def test_alarm_from_travel_stays_until_slots_match_assignment(make_client, mock_
     assert b["alarm"] is True and b["handoff_ready"] is False          # 경보 유지
     http.post("/api/mock/sensors", json={"slot": 2, "value": False})   # 배정대로 되돌림
     assert slots(http)["alarm"] is False
+
+
+def test_mock_unloading_clock_and_sensor_break(make_client, mock_a):
+    now = [100.]
+    mock_a._alert_clock = lambda: now[0]
+    http = make_client(mock_a)
+    mid, pickup = waiting_step(http, mock_a)
+    now[0] += 60
+    assert "unloading_alert" not in http.get("/api/state").json()["a_state"]
+    mock_a.set_sensor(1, True)
+    handoff(http, mid, pickup)
+    drop = next_waiting(mock_a)
+
+    def state():
+        return http.get("/api/state").json()["a_state"]
+
+    now[0] += 29
+    assert "unloading_alert" not in state()
+    now[0] += 1
+    staff = state()["unloading_alert"]
+    assert staff["step_id"] == drop and staff["target_slot"] == 1
+    assert staff["attempt_id"] == state()["current_goal"]["attempt_id"]
+    assert staff["level"] == "staff" and staff["elapsed_sec"] == 30
+    now[0] += 29
+    assert state()["unloading_alert"]["alert_id"] == staff["alert_id"]
+    mock_a.set_sensor(2, None)
+    mock_a.set_sensor(2, False)
+    now[0] += 1
+    assert "unloading_alert" not in state()
+    now[0] += 59
+    control = state()["unloading_alert"]
+    assert control["level"] == "control" and control["alert_id"] != staff["alert_id"]
+    mock_a.set_sensor(1, False)
+    assert "unloading_alert" not in state()
+    assert state()["waiting_confirmation"] and state()["bag_slots"]["handoff_ready"]

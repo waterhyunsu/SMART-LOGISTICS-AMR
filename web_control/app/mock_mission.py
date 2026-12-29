@@ -92,6 +92,10 @@ class MockMissionManager:
         # ---- 가상 적재함 (MOCK 전용)
         self.bag_sensors = bag_sensors
         self.sensor_auto = True
+        self._attempt_id = None
+        self._occupied_since = None
+        self._alert_ids = {}
+        self._alert_clock = time.monotonic
         self.slot_jobs: list[str | None] = [None, None]
         self.occupied: list[bool | None] = [False, False]
         self.slot_alarm = False      # A 44ecf8b: 이동 중 바뀐 칸 경보는 두 칸이 배정과 정확히 같아질 때까지 남는다
@@ -292,7 +296,8 @@ class MockMissionManager:
 
     def current_goal(self):
         if self.current is not None:
-            return {"mission_id": self.mission_id, "step_id": self.current, "plan_version": self.active_version,
+            return {**({"attempt_id": self._attempt_id} if self.bag_sensors else {}),
+                    "mission_id": self.mission_id, "step_id": self.current, "plan_version": self.active_version,
                     "waypoint_id": self.steps[self.current]["waypoint_id"]}
         if self.home_status == "returning":
             return {"mission_id": self.mission_id, "step_id": None, "plan_version": self.active_version,
@@ -309,6 +314,9 @@ class MockMissionManager:
             self._apply(self.candidate)
         if self.order:
             self.current = self.order.pop(0)
+            self._attempt_id = uuid4().hex if self.bag_sensors else None
+            self._alert_ids.clear()
+            self._occupied_since = None
         elif self.mission_status == "returning_home" and self.home_status == "away":
             self.home_status = "returning"
         return self.current_goal()
@@ -318,6 +326,7 @@ class MockMissionManager:
         if not self.current or self.current != step_id:
             return False
         self.waiting = True
+        self._track_unloading()
         self._arrived_at = time.monotonic()
         self.at_wp = self.steps[step_id]["waypoint_id"]
         self.robot, self.move = dict(self._xy(self.at_wp)), None
@@ -401,6 +410,7 @@ class MockMissionManager:
     def set_sensor(self, slot: int, value: bool | None):
         self.occupied[slot - 1] = value
         self._observe()
+        self._track_unloading()
 
     def _observe(self):
         """A node.observe_slots 와 같은 규칙: 두 칸이 배정과 같으면 경보 해제, 이동 중(대기 아님)에 다르면 경보를 건다."""
@@ -409,6 +419,27 @@ class MockMissionManager:
             self.slot_alarm = False
         elif not self.waiting and any(o is not None and o != e for o, e in zip(self.occupied, expected)):
             self.slot_alarm = True
+
+    def _track_unloading(self):
+        """MOCK beams hold their value until changed, including between UI polls."""
+        if not (self.bag_sensors and self.waiting and self.ready and self.run_authorized
+                and not self.recovery_required and self._attempt_id
+                and self.steps[self.current]["kind"] == DROPOFF and self.target_slot()
+                and self.bag_slots()["dispatch_ready"]):
+            self._occupied_since = None
+            return None
+        now = self._alert_clock()
+        if self._occupied_since is None or now < self._occupied_since:
+            self._occupied_since = now
+        elapsed = int(now - self._occupied_since)
+        if elapsed < 30:
+            return None
+        level = "control" if elapsed >= 60 else "staff"
+        if level not in self._alert_ids:
+            self._alert_ids[level] = uuid4().hex
+        return {"alert_id": self._alert_ids[level], "level": level, "elapsed_sec": elapsed,
+                "mission_id": self.mission_id, "step_id": self.current, "attempt_id": self._attempt_id,
+                "waypoint_id": self.steps[self.current]["waypoint_id"], "target_slot": self.target_slot()}
 
     def _auto_sensor(self):
         """직원이 대상 칸에 넣거나 꺼낸 것처럼 (도착 1.5초 뒤, 배속 무관)."""
@@ -424,6 +455,7 @@ class MockMissionManager:
 
     # ---------------------------------------------------------------- 상태 (A → E)
     def _snapshot(self):
+        alert = self._track_unloading()
         steps = [{**s, "status": self.step_status(sid)} for sid, s in self.steps.items()]
         job_ids = list(dict.fromkeys(s["job_id"] for s in self.steps.values()))
         return {
@@ -443,7 +475,9 @@ class MockMissionManager:
             "steps": steps,
             "jobs": [{"job_id": j, "status": self.job_status(j)} for j in job_ids],
             "robot": {**self.robot, "at": self.at_wp, "moving_to": self.move["to"] if self.move else None},
-            **({"bag_slots": self.bag_slots()} if self.bag_sensors else {}),
+            **({"bag_slots": dict(self.bag_slots(), observed_after_arrival=self.waiting)}
+               if self.bag_sensors else {}),
+            **({"unloading_alert": alert} if alert else {}),
         }
 
     # ---------------------------------------------------------------- 주행 흉내 (auto_run)

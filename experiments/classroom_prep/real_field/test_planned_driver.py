@@ -211,6 +211,22 @@ def test_expired_or_missing_plan_does_not_create_new_grant(run):
     assert not run.nav.sent
 
 
+def test_logistics_blocks_planning_and_even_a_fresh_plan_grant(run):
+    assert run.owner.can_plan('S1')
+    token = run.owner.reserve_logistics('loading')
+    assert not run.owner.can_plan('S1')
+    with pytest.raises(NavigationError):
+        run.owner.grant('id', 'S1', plan_id=run.id, path=run.path, plan_stamp=run.t)
+    assert run.owner.reservation() is None
+    assert not run.nav.sent
+    run.t += .05
+    run.owner.step(initial_observation(run.t, 'rev', run.pose))
+    assert run.owner.finish_logistics('loading', token, reconciled=True)
+    assert run.owner.can_plan('S1')
+    run.begin()
+    assert run.owner.reservation().goal_uuid == run.gid
+
+
 def test_logistics_excludes_local_grant_until_proven_idle_after_restart(tmp_path):
     db = tmp_path/'lock.db'
     t = Trial(db)
