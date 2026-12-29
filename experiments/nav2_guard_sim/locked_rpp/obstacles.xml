@@ -1,0 +1,5 @@
+<library path="observed_obstacles">
+  <class type="moveit_field::ObservedObstacles" base_class_type="nav2_costmap_2d::Layer">
+    <description>ObstacleLayer plus an independent single-scan observation grid.</description>
+  </class>
+</library>
