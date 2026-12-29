@@ -1,4 +1,4 @@
-"""Offline plan-bound budget rehearsal for FieldNavigation. No ROS, socket or device."""
+"""Plan-bound limits shared by the owner and the isolated memory bench."""
 from dataclasses import dataclass
 import math
 import re
@@ -69,9 +69,8 @@ def sample_current(now, stamp):
     return _fresh(_ns(now), _ns(stamp))
 
 
-class BudgetBench:
-    """Only valid as BOTH driver and transport on a dedicated BENCH ledger."""
-    status_gid = b'b' * 16
+class LegMonitor:
+    """One non-renewable allowance. The driver independently enforces it."""
 
     def __init__(self, free_segment):
         # Includes endpoints and robot footprint. Point-only checks let sparse
@@ -80,9 +79,10 @@ class BudgetBench:
             raise ValueError('provide a map-frame swept-segment validator')
         self._free_segment = free_segment
         self._used = set()
-        self._last = self.budget = self.goal_id = None
-        self.state = 'idle'
-        self.revoked = False
+        self.reset()
+
+    def reset(self):
+        self._last = self.budget = self.remaining = None
 
     @staticmethod
     def valid_grant(plan_id, path):
@@ -126,11 +126,26 @@ class BudgetBench:
                     or sample.turn_rad < prev.turn_rad):
                 return False
         self._last = sample
+        self.remaining = length
         return self.budget.fits(max(sample.observed_m, sample.issued_m), sample.turn_rad,
                                 now-self.budget.started, length)
 
     def current(self, now):
-        return self._last is not None and sample_current(now, self._last.stamp)
+        if self._last is None or not sample_current(now, self._last.stamp):
+            return False
+        live = getattr(self._free_segment, 'current', None)
+        return live is None or live() is True
+
+
+class BudgetBench(LegMonitor):
+    """Only valid as BOTH driver and transport on a dedicated BENCH ledger."""
+    status_gid = b'b' * 16
+
+    def __init__(self, free_segment):
+        super().__init__(free_segment)
+        self.goal_id = None
+        self.state = 'idle'
+        self.revoked = False
 
     def available(self):
         return True
@@ -158,5 +173,5 @@ class BudgetBench:
         if not self.revoked or goal_id != self.goal_id:
             return False
         self.state = 'idle'
-        self.budget = self._last = None
+        self.reset()
         return True

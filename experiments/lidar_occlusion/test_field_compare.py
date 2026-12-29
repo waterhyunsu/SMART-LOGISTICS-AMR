@@ -63,3 +63,26 @@ def test_adjacent_far_beam_does_not_establish_recovery(after):
     changed = [scan([.41, 0.])] * 8
     right = [scan([after, 2.])] * 8
     assert changed_cells(left, changed, right)[0].status == 'unknown'
+
+
+def test_shifted_origin_revisit_requires_direct_beam():
+    from .field_compare import revisit_disk
+    from .occlusion import Scan, Sector
+
+    def check(origin, yaw, rays, radius=.025):
+        return revisit_disk(Scan(yaw, 0., 1., tuple(rays)), laser_xy=origin,
+                            target_xy=(1., 0.), radius_m=radius, uncertainty_m=.002,
+                            shadows=(Sector(0., 4.),)).state
+
+    rays = [2.]*360
+    assert check((0., 0.), 0., rays) == 'unknown'
+    assert check((0., 0.), 10., rays) == 'observed'
+    assert check((0., 0.), 10.5, rays, .004) == 'unknown'
+    # The laser moved as well as rotating. The same world target now lies
+    # on beam 350 even though the yaw did not change.
+    rays[350] = float('nan')
+    assert check((0., .176327), 0., rays) == 'unknown'
+    rays[350] = .14
+    assert check((0., .176327), 0., rays) == 'obstacle'
+    rays[350] = 1.01
+    assert check((0., .176327), 0., rays) == 'obstacle'

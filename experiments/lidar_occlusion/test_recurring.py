@@ -93,3 +93,174 @@ def test_boundary_pairs_are_not_joined_or_discarded():
     result = evidence(scan, calibration())
     assert result.other == (0, 1, 358, 359)
     assert result.near == (0, 1, 46, 47, 358, 359)
+
+
+@pytest.mark.parametrize('gap', [45, 48])
+@pytest.mark.parametrize('missing', [0., inf, nan])
+def test_shadow_pair_labels_but_preserves_veto(gap, missing):
+    from .recurring import shadow_pairs
+    templates = calibration()
+    scan = frame(changes={gap: missing})
+    before = scan.ranges
+    pair, = shadow_pairs(scan, templates)
+    assert pair.beams == (46, 47) and pair.missing == (gap,)
+    assert scan.ranges is before and evidence(scan, templates).near == (46, 47)
+    assert not classify(scan, templates)
+    assert not fit({'first': window(changes={gap: missing}), 'second': window()})
+
+
+@pytest.mark.parametrize('changes', [
+    {i: 0. for i in range(37, 46)}, {44: .20}, {45: .01}, {46: .165, 47: .18},
+    {46: .19}, {47: .12}, {48: .22}, {48: inf}, {45: -1.},
+])
+def test_shadow_pair_rejects_obstacles_or_wider_uncertainty(changes):
+    from .recurring import shadow_pairs
+    assert not shadow_pairs(frame(changes={45: inf, **changes}), calibration())
+
+
+def test_shadow_retains_whole_gap_and_never_bridges_a_positive_echo():
+    from .recurring import shadow_pairs
+    missing = dict.fromkeys(range(41, 46), nan)
+    template = calibration()
+    pair, = shadow_pairs(frame(changes=missing), template)
+    assert pair.missing == tuple(range(41, 46))
+    for i in missing:
+        assert not shadow_pairs(frame(changes={**missing, i: .14}), template)
+    assert not shadow_pairs(frame(changes=missing), template * 2)
+
+
+def test_fixed_shadow_needs_three_windows_next_to_measured_pairs():
+    from .recurring import fixed_shadows
+    templates = calibration()
+    scans = [frame(changes={44: nan, 45: nan}) for _ in range(90)]
+    shadow, = fixed_shadows(scans, templates)
+    assert shadow.degrees == (43, 44, 45) and shadow.windows == 3
+    assert not fixed_shadows(scans[:-1], templates)
+    assert not fixed_shadows([scans[0]]*90, templates)
+    assert not fixed_shadows(scans[:60] + window()*3, templates)
+    assert not fixed_shadows(scans[:60] + [frame() for _ in range(30)], templates)
+    assert not fixed_shadows([frame(changes={46: nan, 47: nan}) for _ in scans], templates)
+
+
+def test_intermittent_echo_requires_independently_persistent_blindness():
+    from .recurring import fixed_shadows
+    scans = [frame(changes={45: nan} if i % 30 < 6 else {45: nan, 46: nan, 47: nan})
+             for i in range(90)]
+    assert fixed_shadows(scans, calibration())
+    scans[:10] = [frame() for _ in range(10)]
+    assert not fixed_shadows(scans, calibration())
+
+
+@pytest.mark.parametrize("distance", [.25, .75, 1.15])
+def test_target_in_previously_blind_flank_is_not_a_post(distance):
+    """A real return inside yesterday's shadow must supersede missing data."""
+    from .recurring import shadow_pairs
+    templates = calibration()
+    missing = dict.fromkeys(range(41, 46), nan)
+    blind = frame(changes=missing)
+    pair, = shadow_pairs(blind, templates)
+    for index in pair.missing:
+        scan = frame(changes={**missing, index: distance})
+        labelled = {i for p in shadow_pairs(scan, templates) for i in p.beams}
+        labelled.update(i for p in classify(scan, templates) for i in p)
+        assert index not in labelled
+        assert scan.ranges[index] == distance
+        if distance == .25:
+            assert index in evidence(scan, templates).near
+
+
+def test_stationary_labels_keep_obstacle_and_gap():
+    from .recurring import stationary_labels
+    scan = frame(changes={48: 0., 51: .25, 80: .01})
+    labels = stationary_labels(scan, iter(calibration()))
+    assert labels['raw_near'] == (46, 47, 51, 80)
+    assert labels['pairs'] == ()
+    assert labels['shadow_pairs'] == (((46, 47), (48,)),)
+    assert labels['unexplained'] == (51, 80)
+    assert scan.ranges[48] == 0.
+    assert stationary_labels(scan, ())['unexplained'] == labels['raw_near']
+
+
+def test_residual_history_is_not_a_mask():
+    from .recurring import ResidualHistory, stationary_labels
+    scan = frame(changes={47: 0., 48: .175, 55: .25})
+    labels = stationary_labels(scan, calibration())
+    windows = {'a': window(), 'b': window(yaw=25.)}
+    assert ResidualHistory(windows).support(scan, calibration()) == {
+        46: {'a': 10, 'b': 10}, 48: {'a': 10, 'b': 10}}
+    assert labels['unexplained'] == (46, 48, 55)
+    assert not ResidualHistory({'a': window()}).support(scan, ())
+    assert not ResidualHistory({'a': window(), 'b': window()[:4]}).support(scan, ())
+    with pytest.raises(ValueError):
+        ResidualHistory({'a': windows['a'], 'b': windows['a']})
+    with pytest.raises(ValueError):
+        ResidualHistory({'a': [scan]}).support(scan, ())
+
+
+def test_history_rejects_partial_sweeps_and_under_range():
+    from dataclasses import replace
+    from .recurring import ResidualHistory
+    history = ResidualHistory({'a': window(), 'b': window()})
+    assert not history.support(frame(count=120), ())
+    assert not history.support(replace(frame(), minimum=.18), ())
+    partial = ResidualHistory({'a': window(), 'b': window(count=120)})
+    assert not partial.support(frame(), ())
+
+
+def test_post_labels_do_not_clear_or_bridge_ranges():
+    from .recurring import post_labels_1228, stationary_labels
+
+    rays = [inf]*360
+    for i, r in [(304, .155), (57, .163), (120, .164), (123, .195),
+                 (124, .180), (122, .214), (305, .74), (306, 1.1), (303, .25),
+                 (56, nan), (160, .163)]:
+        rays[i] = r
+    scan = Scan(0., 0., 1., tuple(rays), .16)
+    before = stationary_labels(scan, ())
+    assert post_labels_1228(scan) == {304: 'front_right', 57: 'front_left',
+                                      120: 'rear_left', 123: 'rear_left'}
+    assert scan.ranges == tuple(rays)
+    assert stationary_labels(scan, ()) == before
+    assert set(before['raw_near']) == {304, 57, 120, 123, 124, 122, 303, 160}
+
+
+def test_post_view_cannot_clear_a_blind_centre():
+    from .recurring import post_views_1228
+    rays = [2.]*360
+    rays[304] = .158
+    for side in (.74, 1.1, .25, .15, inf, nan):
+        rays[292] = side
+        view = post_views_1228(Scan(0., 0., 1., tuple(rays), .16))['front_right']
+        assert view.behind == 'unknown' and view.candidates == (304,)
+        assert view.other_near == ((292,) if side <= .30 else ())
+        assert view.nearby_surface_m == (side if .16 <= side <= 2. else 2.)
+    with pytest.raises(ValueError):
+        post_views_1228(frame(), flank_deg=nan)
+
+
+def test_shadow_flanks_do_not_fill_centre():
+    from .recurring import shadow_evidence_1228
+    rays = [inf]*360
+    rays[304], rays[297], rays[311] = .158, .74, 1.1
+    for r, count in ((nan, 0), (inf, 0), (.214, 1), (1.1, 1)):
+        rays[305] = r
+        e = shadow_evidence_1228(Scan(0., 0., 1., tuple(rays), .16))['front_right']
+        assert (e.left_m, e.right_m) == (1.1, .74)
+        assert (e.centre_samples, e.centre_returns) == (5, count)
+        assert e.view.behind == 'unknown'
+        assert e.view.other_near == ((305,) if r == .214 else ())
+
+
+def test_two_residuals_stay_blocking():
+    from .recurring import post_labels_1228, post_residuals_1228, post_views_1228
+    rays = [inf]*360
+    rays[57:59] = [.164, .162]
+    rays[121:124] = [.164, 1.782, .213]
+    rays[90] = .164
+    s = Scan(0., 0., 1., tuple(rays), .16)
+    assert post_residuals_1228(s) == {
+        57: 'adjacent_similar_unverified', 90: 'unexplained',
+        123: 'separate_return_unverified'}
+    assert set(post_labels_1228(s)) == {58, 121}
+    assert post_views_1228(s)['front_left'].other_near == (57,)
+    assert post_views_1228(s)['rear_left'].other_near == (123,)

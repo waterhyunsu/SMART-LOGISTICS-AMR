@@ -58,7 +58,7 @@ def comparison(snapshot):
     initial = {key: value for key, value in waypoints.items() if not key.endswith("5")}
     fifo = build_order(initial, prerequisites, costs, "HOME", greedy=False)
     started = perf_counter()
-    best, _ = find_best_order(initial, prerequisites, costs, "HOME")
+    best, _ = find_best_order(initial, prerequisites, costs, "HOME", return_to="HOME")
     elapsed_initial = perf_counter() - started
 
     # Hold the same active delivery during both counterfactuals and compare
@@ -71,7 +71,8 @@ def comparison(snapshot):
     loaded = [key[1:] for key in finished if key.startswith("P") and f"D{key[1:]}" not in finished]
     no_replan = (*best[through_first_delivery:], "P5", "D5")
     started = perf_counter()
-    replanned, _ = find_best_order(remaining, prerequisites, costs, departure, satisfied=finished)
+    replanned, _ = find_best_order(
+        remaining, prerequisites, costs, departure, satisfied=finished, return_to="HOME")
     elapsed_replan = perf_counter() - started
     return {
         "cost_revision": revision,

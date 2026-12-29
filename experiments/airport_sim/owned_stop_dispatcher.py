@@ -31,6 +31,7 @@ class OwnedStopDispatcher(Nav2Dispatcher):
         self.directory = Path(os.environ["MOVEIT_SIM_LEDGER"])
         self.states = {}
         self.proofs = {}
+        self._last_hold = {}
         self.consumed = set()
         self.cancels = {}
         self.pending_seals = set()
@@ -201,4 +202,14 @@ class OwnedStopDispatcher(Nav2Dispatcher):
             # A lookup can observe a writer gap between odometry callbacks.
             proof.reset_window()
             return False
-        return proof.confirmed(self.node.get_clock().now().nanoseconds, time.monotonic())
+        now = self.node.get_clock().now().nanoseconds
+        reason = proof.hold_reason(now, time.monotonic())
+        if reason is None:
+            self._last_hold.pop(gid, None)
+            return True
+        if self._last_hold.get(gid) != reason:
+            self._last_hold[gid] = reason
+            age = now - proof.samples[-1][0] if proof.samples else None
+            self.log.warn(f"SIM stop hold {gid} reason={reason} "
+                          f"samples={len(proof.samples)} pose_age_ns={age}")
+        return False

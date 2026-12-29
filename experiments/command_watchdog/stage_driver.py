@@ -149,6 +149,32 @@ bool DynamixelSDKWrapper::transmit(
   bool first_periodic_read_ = true;
   std::unique_ptr<moveit_guard::DriverGuard> guard_;''')
     cpp = dest/'src/turtlebot3.cpp'
+    # Construct the odometry controller before opening OpenCR. Its DDS
+    # discovery can outlast the 180 ms deadline. Never reset a live guard.
+    replace(node, '  explicit TurtleBot3(const std::string & usb_port);',
+            '  TurtleBot3();\n  void start_board(const std::string & usb_port);')
+    replace(cpp, 'TurtleBot3::TurtleBot3(const std::string & usb_port)', 'TurtleBot3::TurtleBot3()')
+    replace(cpp, '''  init_dynamixel_sdk_wrapper(usb_port);
+  check_device_status();
+
+  add_motors();
+  add_wheels();
+  add_sensors();
+  add_devices();''', '''  add_wheels();
+}
+
+void TurtleBot3::start_board(const std::string & usb_port)
+{
+  if (dxl_sdk_wrapper_) throw std::logic_error("OpenCR already initialized");
+  if (!rclcpp::ok()) throw std::runtime_error("Shutdown before board startup");
+  init_dynamixel_sdk_wrapper(usb_port);
+  check_device_status();
+  add_motors();
+  add_devices();
+  add_sensors();''')
+    replace(main, 'std::make_shared<robotis::turtlebot3::TurtleBot3>(usb_port)',
+            'std::make_shared<robotis::turtlebot3::TurtleBot3>()')
+    replace(main, '  executor.spin();', '  turtlebot3->start_board(usb_port);\n  executor.spin();')
     # cmd_vel_callback is the last function in this exact, checked source.
     cpp.write_text(cpp.read_text().split('void TurtleBot3::cmd_vel_callback()')[0] +
                    '''void TurtleBot3::cmd_vel_callback()
@@ -166,14 +192,32 @@ bool DynamixelSDKWrapper::transmit(
     throw std::runtime_error("Initial joint state read failed");
   }
   sensors_.push_back(''')
-    # The controller is constructed after this timer starts. Keep the first
+    # Discovery may still delay the executor. Keep the first
     # overdue read, then base the next deadline on that successful read once.
-    replace(cpp, '      rclcpp::Time now = this->now();', '''      guard_->check_sources(*this);
+    replace(cpp, '      rclcpp::Time now = this->now();', '''      static thread_local int64_t previous_end = 0;
+      const auto begin = moveit_guard::sample().mono;
+      const auto idle = begin - (previous_end ? previous_end : initial_read_started_);
+      try {
+        guard_->check_sources(*this);
+      } catch (const rclcpp::exceptions::RCLError &) {
+        // SIGINT can invalidate the graph during a publisher query.
+        if (rclcpp::ok()) throw;
+        return;
+      }
       const auto read_started = moveit_guard::sample().mono;
       rclcpp::Time now = this->now();''')
     replace(cpp, '      for (const auto & sensor : sensors_) {',
-            '''      if (!guard_->feedback(read_started, now.nanoseconds())) {
-        RCLCPP_ERROR(this->get_logger(), "Stale OpenCR feedback; trial locked");
+            '''      const auto read_end = moveit_guard::sample().mono;
+      const bool accepted = guard_->feedback(read_started, now.nanoseconds());
+      if (idle >= 90000000 || read_end - begin >= 25000000 || !accepted) {
+        RCLCPP_WARN(this->get_logger(),
+          "OpenCR us idle=%ld graph=%ld read=%ld accepted=%d",
+          long(idle/1000), long((read_started-begin)/1000), long((read_end-read_started)/1000),
+          int(accepted));
+      }
+      previous_end = moveit_guard::sample().mono;
+      if (!accepted) {
+        RCLCPP_ERROR(this->get_logger(), "Guard locked; feedback rejected");
         return;
       }
       if (first_periodic_read_) {
@@ -181,6 +225,20 @@ bool DynamixelSDKWrapper::transmit(
         first_periodic_read_ = false;
       }
       for (const auto & sensor : sensors_) {''')
+    replace(cpp, '''      for (const auto & sensor : sensors_) {
+        sensor->publish(now, dxl_sdk_wrapper_);
+      }''', '''      size_t index = 0;
+      for (const auto & sensor : sensors_) {
+        const auto before = moveit_guard::sample().mono;
+        sensor->publish(now, dxl_sdk_wrapper_);
+        const auto elapsed = moveit_guard::sample().mono - before;
+        if (elapsed >= 15000000) {
+          RCLCPP_WARN(this->get_logger(), "OpenCR sensor=%zu publish_us=%ld",
+            index, long(elapsed/1000));
+        }
+        ++index;
+      }
+      previous_end = moveit_guard::sample().mono;''')
     # OpenCR calibrates at power-up. Its extra calibration write can block
     # longer than a serial transaction. Never exempt it from the watchdog.
     text = cpp.read_text()

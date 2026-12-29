@@ -174,6 +174,8 @@ def main(args=None, *, fail_on_loss=False):
     )
     try:
         connect(node, fail_on_loss=fail_on_loss)
+        if fail_on_loss:
+            print('MOVEIT_IMU_READY', flush=True)
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass

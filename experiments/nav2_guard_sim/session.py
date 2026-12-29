@@ -58,6 +58,7 @@ class Session:
         self.accepted_at = None
         self.reason = None
         self.timing = {}
+        self.clock_observed = None
 
     def stop(self, reason, **details):
         if not self.reason:
@@ -142,7 +143,7 @@ class Session:
             self.stop('no command', phase=phase)
         return not self.reason
 
-    def command(self, wall, sim, stamp, pair):
+    def command(self, wall, sim, stamp, pair, *, entered=None):
         """None discards a repeated smoother tick without extending either deadline."""
         if not self.check(wall, sim, phase='incoming'):
             return ZERO
@@ -163,10 +164,58 @@ class Session:
             # Never forward its velocity or use its arrival to keep driving.
             self.duplicates += 1
             return None
+        # /clock callbacks cannot run during a synchronous graph lookup. Keep
+        # the earlier of the entry and admission deadlines. Subtracting both
+        # delays would double count them when simulated time also advanced.
+        deadline = wall + COMMAND_LEASE - max(0., sim - stamp)
+        if entered is not None:
+            received, clock = entered
+            if not (self.started[0] <= received <= wall and self.started[1] <= clock <= sim):
+                return self.stop('clock', phase='incoming')
+            deadline = min(deadline, received + COMMAND_LEASE - max(0., clock - stamp))
+            if wall >= deadline:
+                return self.stop('command', phase='incoming', expired_wall=True, expired_sim=False,
+                                 wall_over_ms=milliseconds(wall - deadline),
+                                 sim_over_ms=milliseconds(sim - (stamp + COMMAND_LEASE)))
         self.accepted_at = wall
         self.duplicates_at_accept = self.duplicates
-        self.last_command = wall + COMMAND_LEASE - max(0., sim - stamp), stamp
+        self.last_command = deadline, stamp
         return pair
+
+    def _peak(self, key, seconds):
+        if isfinite(seconds) and seconds >= 0:
+            self.timing[key] = max(self.timing.get(key, 0.), milliseconds(seconds))
+
+    def observe_command(self, wall, epoch_ns, sim, stamp, info):
+        """Diagnostics only. DDS timestamps must never affect the lease."""
+        if not self.started or self.reason:
+            return
+
+        self._observe_dds(epoch_ns, info, '')
+        if self.last_command and stamp > self.last_command[1]:
+            self._peak('max_update_gap_ms', wall - self.accepted_at)
+            self._peak('max_sim_age_ms', sim - stamp)
+
+    def observe_sensor(self, topic, epoch_ns, info, checked_after):
+        """Keep bridge DDS timing separate from the graph and validation work."""
+        if not self.started or self.reason:
+            return
+
+        self._peak(topic + '_max_validation_ms', checked_after)
+        self._observe_dds(epoch_ns, info, topic + '_')
+
+    def _observe_dds(self, epoch_ns, info, prefix):
+        # MessageInfo can be a mapping or an object depending on the binding.
+        if isinstance(info, dict):
+            received = info.get('received_timestamp', 0)
+            source = info.get('source_timestamp', 0)
+        else:
+            received = getattr(info, 'received_timestamp', 0)
+            source = getattr(info, 'source_timestamp', 0)
+        if type(received) is int and 0 < received < 2**64:
+            self._peak(prefix + 'max_receive_to_callback_ms', (epoch_ns - received) * 1e-9)
+            if type(source) is int and 0 < source < 2**64:
+                self._peak(prefix + 'max_source_to_receive_ms', (received - source) * 1e-9)
 
 
 class CircuitSession(Session):
@@ -187,22 +236,3 @@ class CircuitSession(Session):
             return False  # A duplicate stamp is not proof of a host stall.
         return (wall is not None and sim is not None and wall >= limit
                 and 0 <= sim <= limit-50)
-
-    def observe_command(self, wall, epoch_ns, sim, stamp, info):
-        """Diagnostics only. DDS timestamps must never affect the lease."""
-        if not self.started or self.reason:
-            return
-
-        def peak(key, seconds):
-            if isfinite(seconds) and seconds >= 0:
-                self.timing[key] = max(self.timing.get(key, 0.), milliseconds(seconds))
-
-        received = info.get('received_timestamp', 0)
-        source = info.get('source_timestamp', 0)
-        if received > 0:
-            peak('max_receive_to_callback_ms', (epoch_ns - received) * 1e-9)
-            if source > 0:
-                peak('max_source_to_receive_ms', (received - source) * 1e-9)
-        if self.last_command and stamp > self.last_command[1]:
-            peak('max_update_gap_ms', wall - self.accepted_at)
-            peak('max_sim_age_ms', sim - stamp)

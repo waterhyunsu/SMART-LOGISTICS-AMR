@@ -190,3 +190,38 @@ def test_round_trip_uses_world_pose_and_wrapped_heading_at_both_stops():
         with pytest.raises(RuntimeError):
             arrival_error((x, 0.), theta, (0., 0.), 0., True)
     assert arrival_error((.2, 0.), 0., (0., 0.), 0., False) == (.2, 0.)
+
+
+def test_cancel_timeout_evidence_distinguishes_preemption_and_incomplete_goals():
+    paths = Paths()
+    paths.states = {b'old': 4}
+    paths.begin_leg()
+    paths.states.update({b'replaced': 6, b'active': 2, b'cancel': 5})
+    required = {b'active', b'cancel'}
+    assert paths.outcome(required) == {
+        'follow_path_states': [2, 5, 6], 'required_states': [2, 5], 'active_count': 1}
+    paths.states[b'active'] = 6
+    assert paths.outcome(required)['required_states'] == [5, 6]
+    assert not paths.finished(5, required)
+
+
+@pytest.mark.parametrize('terminal,changed', [(6, 5), (5, 4), (4, 2)])
+def test_same_leg_terminal_status_cannot_be_rewritten(terminal, changed):
+    paths = Paths()
+    paths.record(path_state(b'goal', terminal))
+    paths.record(path_state(b'goal', terminal))
+    with pytest.raises(RuntimeError, match='terminal FollowPath status changed'):
+        paths.record(path_state(b'goal', changed))
+    assert paths.states[b'goal'] == terminal
+
+
+def test_mixed_cancellation_is_not_a_missing_response():
+    paths = Paths()
+    paths.record(path_state(b'first', 5))
+    required = {b'first', b'second'}
+    assert paths.mismatch(5, required) == 'required_goal_missing'
+    paths.record(path_state(b'second', 2))
+    assert paths.mismatch(5, required) == 'still_active'
+    paths.record(path_state(b'second', 6))
+    assert paths.mismatch(5, required) == 'required_terminal_mismatch'
+    assert not paths.finished(5, required)

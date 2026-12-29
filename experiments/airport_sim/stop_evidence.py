@@ -1,5 +1,6 @@
 """Independent stop evidence for a sealed FollowPath generation in the airport SIM."""
 from collections import deque
+import math
 
 from report_runs import stationary_window
 
@@ -35,7 +36,8 @@ class StopEvidence:
     def position(self, stamp_ns, pose, received, sim_now_ns):
         if not self.quiet:
             return
-        if sim_now_ns <= 0:
+        if (sim_now_ns <= 0 or stamp_ns <= 0 or not math.isfinite(received)
+                or len(pose) != 3 or not all(map(math.isfinite, pose))):
             self.reset_window()
             return
         if self.last_clock_ns is not None and sim_now_ns < self.last_clock_ns:
@@ -48,20 +50,32 @@ class StopEvidence:
             return
         if self.samples and (stamp_ns <= self.samples[-1][0] or
                              stamp_ns - self.samples[-1][0] > 250_000_000 or
-                             received - self.received > .25):
+                             not 0 <= received - self.received <= .25):
             self.samples.clear()
         self.samples.append((stamp_ns, pose))
         self.received = received
         while self.samples and stamp_ns - self.samples[0][0] > 2_250_000_000:
             self.samples.popleft()
 
-    def confirmed(self, sim_now_ns, steady_now):
-        if not self.quiet or not self.samples:
-            return False
-        if not (0 <= steady_now - self.received <= .25 and
-                0 <= sim_now_ns - self.samples[-1][0] <= 250_000_000):
-            return False
+    def hold_reason(self, sim_now_ns, steady_now):
+        """Report the blocking condition without extending or consuming the proof."""
+        if not self.quiet:
+            return 'motion_goal_unresolved'
+        if not self.samples:
+            return 'no_world_pose'
+        if not 0 <= steady_now - self.received <= .25:
+            return 'receipt_clock_or_age'
+        age = sim_now_ns - self.samples[-1][0]
+        if age < 0:
+            return 'pose_ahead_of_clock'
+        if not age <= 250_000_000:
+            return 'pose_stale'
         try:
-            return "max_yaw_drift_rad" in stationary_window(list(self.samples))
-        except ValueError:
-            return False
+            if "max_yaw_drift_rad" not in stationary_window(list(self.samples)):
+                return 'missing_heading'
+        except ValueError as error:
+            return str(error)
+        return None
+
+    def confirmed(self, sim_now_ns, steady_now):
+        return self.hold_reason(sim_now_ns, steady_now) is None

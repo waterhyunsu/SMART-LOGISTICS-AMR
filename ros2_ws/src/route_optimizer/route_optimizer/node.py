@@ -73,6 +73,7 @@ def optimize_route(
     cost_revision=COST_REVISION,
     waypoint_ids=WAYPOINTS,
     max_payload_bags=0,
+    return_to=None,
 ):
     response.request_id = request.request_id
     response.mission_id = request.mission_id
@@ -123,6 +124,7 @@ def optimize_route(
             request.start_waypoint_id,
             satisfied=satisfied,
             order_allowed=order_allowed,
+            return_to=return_to,
         )
     except RouteUnavailable as error:
         response.failure_reason = str(error)
@@ -134,15 +136,26 @@ def optimize_route(
     return response
 
 
+def bind_service(path, max_payload_bags):
+    """Bind the same HOME policy as MissionManager for a saved snapshot."""
+    revision, waypoint_ids, costs = (
+        load_snapshot(path) if path else (COST_REVISION, WAYPOINTS, COST)
+    )
+    return revision, partial(
+        optimize_route,
+        costs=costs,
+        cost_revision=revision,
+        waypoint_ids=waypoint_ids,
+        max_payload_bags=max_payload_bags,
+        return_to="HOME" if path else None,
+    )
+
+
 class RouteOptimizer(Node):
     def __init__(self):
         super().__init__("route_optimizer")
 
         path = self.declare_parameter("cost_snapshot_path", "").value
-        revision, waypoint_ids, costs = (
-            load_snapshot(path) if path else (COST_REVISION, WAYPOINTS, COST)
-        )
-
         max_payload_bags = self.declare_parameter(
             "max_payload_bags",
             0,
@@ -151,13 +164,7 @@ class RouteOptimizer(Node):
         if max_payload_bags < 0:
             raise ValueError("max_payload_bags must be nonnegative")
 
-        callback = partial(
-            optimize_route,
-            costs=costs,
-            cost_revision=revision,
-            waypoint_ids=waypoint_ids,
-            max_payload_bags=max_payload_bags,
-        )
+        revision, callback = bind_service(path, max_payload_bags)
         self.service = self.create_service(OptimizeRoute, "optimize_route", callback)
         self.get_logger().info(f"Using cost revision: {revision}")
 

@@ -1,5 +1,6 @@
 import json
 from math import inf, nan
+from types import SimpleNamespace
 
 import pytest
 
@@ -326,3 +327,91 @@ def test_dashboard_stop_blocks_pending_write():
         with trial.admission(circuit, prepared(), lambda: 1., lambda: sent.append(ZERO)):
             pytest.fail('stop was already accepted')
     assert sent == [ZERO]
+
+
+@pytest.mark.parametrize('entry,after,deadline', [
+    ((1.03, 1.08), (1.08, 1.08), 1.15),  # /clock frozen during graph reads
+    ((1.03, 1.03), (1.08, 1.13), 1.15),  # simulated age grew more than wall delay
+])
+def test_graph_lookup_never_extends_incoming_lease_or_charges_delay_twice(entry, after, deadline):
+    s = prepared()
+    pair = (.1, .2)
+    assert s.command(*after, 1., pair, entered=entry) == pair
+    assert s.last_command == pytest.approx((deadline, 1.))
+    assert not s.check(deadline + .001, after[1])
+    assert s.reason == 'command' and s.timing['expired_wall']
+
+
+def test_first_command_expiring_during_graph_lookup_never_authorizes_output():
+    s = prepared()
+    assert s.command(1.14, 1.08, 1., (.1, .2), entered=(1., 1.08)) == ZERO
+    assert s.reason == 'command' and s.last_command is None
+    assert s.command(1.15, 1.09, 1.09, (.1, .2)) == ZERO
+
+
+@pytest.mark.parametrize('info', [
+    {'source_timestamp': 900000000, 'received_timestamp': 901000000},
+    SimpleNamespace(source_timestamp=900000000, received_timestamp=901000000),
+])
+def test_plain_trial_also_records_dds_delays_without_changing_command_deadlines(info):
+    s = prepared()
+    assert s.command(1., 1., 1., (.1, .2)) != ZERO
+    before = s.last_command
+    s.observe_command(1.1, 906000000, 1.08, 1.06, info)
+    assert s.timing['max_source_to_receive_ms'] == 1.
+    assert s.timing['max_receive_to_callback_ms'] == 5.
+    assert s.last_command == before
+
+
+def test_missing_dds_timestamps_leave_deadlines_unchanged():
+    s = prepared()
+    s.observe_command(1.1, 906000000, 1.08, 1.06, {'received_timestamp': None})
+    assert not s.timing and s.last_command is None and not s.reason
+
+
+def test_observed_clock_gap_survives_short_final_spin(monkeypatch):
+    s = prepared()
+    assert s.command(1., 1., 1., (.1, .2)) != ZERO
+    wall, cpu = iter((1., 1.13, 1.13, 1.14, 1.14, 1.182)), iter((2., 2.001, 2.004, 2.005))
+    monkeypatch.setattr(trial, 'monotonic', lambda: next(wall))
+    monkeypatch.setattr(trial, 'thread_time', lambda: next(cpu))
+    zeros = []
+    for _ in range(3):
+        trial.guarded_spin(s, lambda _: None, lambda: 1., lambda: zeros.append(True))
+    assert zeros == [True] and s.reason == 'odom'
+    assert s.timing['max_clock_gap_ms'] == 182.
+    assert s.timing['spin_ms'] == 42.
+    assert s.timing['max_spin_ms'] == 130.
+    assert s.timing['peak_spin_cpu_ms'] == 1.
+    assert s.timing['peak_spin_sim_ms'] == 0.
+
+
+def test_gc_measurement_preserves_policy_and_cleans_up_on_exception(monkeypatch):
+    s = prepared()
+    monkeypatch.setattr(trial, "gc", SimpleNamespace(callbacks=[], isenabled=trial.gc.isenabled,
+                                                     get_threshold=trial.gc.get_threshold))
+    previous = list(trial.gc.callbacks)
+    policy = trial.gc.isenabled(), trial.gc.get_threshold()
+    monkeypatch.setattr(trial, 'monotonic', iter((1., 1.002, 1.01, 1.011)).__next__)
+    with pytest.raises(RuntimeError, match='finish'):
+        with trial.observe_gc(s):
+            record = trial.gc.callbacks[-1]
+            for generation in [1, 0]:
+                record('start', dict(generation=generation))
+                record('stop', dict(generation=generation))
+            raise RuntimeError('finish')
+    assert trial.gc.callbacks == previous
+    assert policy == (trial.gc.isenabled(), trial.gc.get_threshold())
+    assert s.timing == dict(max_gc_ms=2., peak_gc_generation=1)
+
+
+def test_sensor_dds_timing_cannot_renew_sample_or_mix_command_metrics():
+    s = prepared()
+    s.sample('odom', 1.01, 1.01)
+    info = dict(source_timestamp=900000000, received_timestamp=901000000)
+    s.observe_sensor('odom', 906000000, info, .185)
+    s.observe_sensor('imu', 906000000, {}, .002)
+    assert s.timing == dict(odom_max_validation_ms=185., imu_max_validation_ms=2.,
+                            odom_max_receive_to_callback_ms=5., odom_max_source_to_receive_ms=1.)
+    assert not s.check(1.195, 1.02)
+    assert s.reason == 'odom'

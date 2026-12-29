@@ -11,13 +11,32 @@ from launch.actions import (
     DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, OpaqueFunction,
     RegisterEventHandler, SetEnvironmentVariable, Shutdown,
 )
-from launch.event_handlers import OnProcessExit
+from launch.event_handlers import OnProcessExit, OnProcessIO
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 REQUIRED = ('turtlebot3_ros', 'waffle_pi.yaml', 'experiments/imu_drift/ros_node.py',
             'experiments/imu_drift/yaw.py')
+
+
+def after_ready(driver):
+    """Only start once, from this corrector's stdout, after both subscriptions exist."""
+    pending = b''
+    started = False
+
+    def receive(event):
+        nonlocal pending, started
+        if started:
+            return None
+        lines = (pending + event.text).split(b'\n')
+        pending = lines.pop()[-64:]
+        if any(line.rstrip(b'\r') == b'MOVEIT_IMU_READY' for line in lines):
+            started = True
+            return [driver]
+        return None
+
+    return receive
 
 
 def build(root, namespace, use_sim_time, usb_port, params):
@@ -36,6 +55,14 @@ def build(root, namespace, use_sim_time, usb_port, params):
         return IncludeLaunchDescription(PythonLaunchDescriptionSource(str(path)),
                                         launch_arguments=kwargs.items())
 
+    corrector = ExecuteProcess(
+            cmd=[sys.executable, '-B', '-s', '-c',
+                 'from experiments.imu_drift.ros_node import main; main(fail_on_loss=True)'],
+            cwd=str(root), output='screen')
+    driver = Node(executable=str(root / 'turtlebot3_ros'), arguments=['-i', usb_port],
+             parameters=[params, {'namespace': '', 'enable_stamped_cmd_vel': True}],
+             ros_arguments=['-r', 'diff_drive_controller:imu:=/moveit/imu_corrected'],
+             output='screen')
     # Shut down the whole group on any child exit, including a latched sensor fault.
     # Do not arm, respawn or issue a velocity command from launch.
     return [
@@ -46,14 +73,8 @@ def build(root, namespace, use_sim_time, usb_port, params):
                 namespace='', use_sim_time='false'),
         include('ld08_driver', 'ld08.launch.py', namespace='', port='/dev/ttyUSB0',
                 frame_id='base_scan'),
-        ExecuteProcess(
-            cmd=[sys.executable, '-B', '-s', '-c',
-                 'from experiments.imu_drift.ros_node import main; main(fail_on_loss=True)'],
-            cwd=str(root), output='screen'),
-        Node(executable=str(root / 'turtlebot3_ros'), arguments=['-i', usb_port],
-             parameters=[params, {'namespace': '', 'enable_stamped_cmd_vel': True}],
-             ros_arguments=['-r', 'diff_drive_controller:imu:=/moveit/imu_corrected'],
-             output='screen'),
+        RegisterEventHandler(OnProcessIO(target_action=corrector, on_stdout=after_ready(driver))),
+        corrector,
     ]
 
 

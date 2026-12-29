@@ -1,4 +1,5 @@
 // In-memory trace tests. No ROS, serial writes, network or wall clock.
+#include "approval.hpp"
 #include "session.hpp"
 #include <iostream>
 #include <limits>
@@ -159,6 +160,9 @@ void vetoes() {
   veto([](Input& i){ i.clearance_ok=false; }, Reason::obstacle);
   veto([](Input& i){ i.scan->coverage_ok=false; }, Reason::obstacle);
   veto([](Input& i){ i.scan->raw_near_hits=1; }, Reason::obstacle);
+  veto([](Input& i){ i.scan->raw_near_hits=i.scan->post_candidates=1; }, Reason::post_unverified);
+  veto([](Input& i){ i.scan->raw_near_hits=2; i.scan->post_candidates=1; }, Reason::obstacle);
+  veto([](Input& i){ i.scan->post_candidates=1; }, Reason::sensor);
   veto([](Input& i){ i.ack--; }, Reason::ack);
   veto([](Input& i){ i.ack_at=0; }, Reason::ack);
   veto([](Input& i){ i.telemetry_ok=false; }, Reason::sensor);
@@ -358,6 +362,32 @@ void original_v5() {
 }  // namespace
 
 int main() {
+  {
+    const Trial trial(planned);
+    const auto now=trial.now.mono;
+    auto rejects=[&](LegApproval & gate, const Input & in){
+      try { gate.check(in,now,false); }
+      catch (const std::invalid_argument &) { return true; }
+      return false;
+    };
+    LegApproval once(planned);
+    once.check(trial.approve(),now,false);
+    CHECK(rejects(once,trial.approve()));
+    LegApproval revoked(planned);
+    revoked.check(Input{},now,true);
+    CHECK(rejects(revoked,trial.approve()));
+    for (int i=0;i<5;++i) {
+      auto in=trial.approve();
+      if (i==0) in.manual->requested=now-100*ms;
+      if (i==1) in.manual->goal=Goal{9};
+      if (i==2) in.manual->plan_id=Goal{9};
+      if (i==3) in.scan->raw_near_hits=1;
+      if (i==4) in.sample->velocity[1]=1;
+      LegApproval gate(planned);
+      CHECK(rejects(gate,in));
+      CHECK(rejects(gate,trial.approve()));
+    }
+  }
   valid_trace(); approvals(); vetoes(); expiration(); tight_turns(); budgets(); planned_leg(); original_v5();
   std::cout << "In-memory checks passed: controlled updates, independent loss and "
                "budget checks, latched rejection, original v5 one-second cap.\n";

@@ -2,7 +2,64 @@
 
 [session.hpp](session.hpp)는 목표 한 건을 시작하고 끝내는 동안 매 감시 주기마다 허용할 속도를 계산한다. 기존 v5 설치본, 1초 단발 규칙, 가상 포트 시험의 제한을 바꾸지 않는다. 이 디렉터리의 코드는 기본 브링업에서 로드하지 않는다.
 
-[ros_input.hpp](ros_input.hpp)는 Jazzy 메시지와 보드 읽기 결과를 검사한다. [driver_cycle.hpp](driver_cycle.hpp)는 장치의 쓰기 잠금을 얻은 뒤 입력을 다시 확인하고 속도를 선택한다. 이전 쓰기 응답은 실제 호출의 성공과 완료 시각으로 결정한다. 쓰기 실패 시 0 전송을 시도하고 잠근다. 장치를 여는 코드, 실제 구독과 감시 스레드, 현장 승인 발급은 포함하지 않는다. 현재 시험은 메모리 장치에 한정한다.
+[ros_input.hpp](ros_input.hpp)는 Jazzy 메시지와 보드 읽기 결과를 검사한다. [driver_cycle.hpp](driver_cycle.hpp)는 장치의 쓰기 잠금을 얻은 뒤 입력을 다시 확인하고 속도를 선택한다. 이전 쓰기 응답은 실제 호출의 성공과 완료 시각으로 결정한다. 쓰기 실패 시 0 전송을 시도하고 잠근다. [leg_worker.hpp](leg_worker.hpp)는 별도 스레드에서 한 목표의 쓰기와 만료를 감시한다. 실제 장치 열기, ROS 구독과 현장 승인 발급은 포함하지 않는다.
+
+## 구동부 연결 시험 [초안-팀합의필요]
+
+기존 1초 제한은 한 번 승인한 속도 한 개에 적용된다. 아래 시험에서는 목표 한 건에만 유효한 최초 거리·시간 한도를 주고, 새 명령이 들어올 때도 한도와 누적량을 유지한다. 명령 자체의 200ms 수명과 이전 쓰기 응답 검사는 유지된다. 기본 브링업과 v5 설치본은 변경하지 않았다.
+
+- `OpenCRFrame`은 별도 시험용 Waffle Pi 2.3.7 드라이버와 같은 레지스터를 읽는다. 단일 읽기 스레드에서 `read_data_set()` 직후 읽기 시작 시각과 원래 메시지 시각을 기록한다. 통신 실패, 읽는 동안 보드 시각 변화, 오류·버튼·교정 중·토크 꺼짐·전압 이상은 거부한다. `match`에 같은 시각의 양륜·보정 IMU·오도메트리를 넣는다. 센서 출처와 정지 수단, 통행 여유 등 독립 조건은 자동으로 참이 되지 않는다.
+- [FeedbackJoin](feedback_join.hpp)은 목표별로 고정한 센서 GID 4개와 원본 보드 읽기를 대조하는 기체 안의 수신부다. 단일 실행 흐름에서 `capture` 후 `raw`, `joints`, `corrected`, `odometry`로 실제 발행자와 메시지를 전달한다. 서로 다른 토픽끼리는 순서가 바뀌어도 된다. 각 토픽은 가장 오래된 미수신 시각과 정확히 일치해야 한다. 외부에서 확인한 단일 발행자와 그래프 GID를 `Input`에 넣고 `take(기체_단조시각_ns, input)`이 참인 경우에만 새 관측으로 쓴다. 거짓이면 대기 중이므로 이전 표본을 재사용하지 않는다. 누락·중복·출처 변경·180ms 만료·원본과 보정 IMU의 불일치 등으로 예외가 나면 감시자도 즉시 `invalidate()`한다. 메모리 시험에서 처음부터 철회한 목표에 0 응답과 이후 새 정지 표본 4개가 모일 때만 정지를 확인했다.
+- `LegWorker(device, binding, plan, initial)`의 장치는 해당 감시자만 속도를 쓰는 `write_guarded` 계약을 제공해야 한다. 첫 완전한 관측이 순번 1이다. 후속 관측은 `submit(sequence, input)`으로 전달한다. 이전 쓰기가 완료되지 않은 상태에서 다음 입력을 넣거나 순번을 건너뛰면 잠근다. 상태 확인 `receipt()`는 처리 중에는 빈 값이고, 처리 후 순번·초기 계획·양륜 정지 근거를 반환한다. `healthy()`는 SDK 잠금 안에서도 대기하지 않는다.
+- 감시 스레드는 입력이 없을 때 약 5ms마다 이전 명령과 관측, 쓰기의 기한을 확인한다. 기한이 지나면 0 쓰기를 시도하고 오류로 잠근다. 정상 철회는 `revoke()`로 깨운 뒤 새 명령 없이 관측을 계속 넣어 정지 근거를 확인한다. 변환 실패나 통신 장애는 `invalidate()`로 차단한다. 정지 확인 전 감시자를 닫아도 0 전송을 시도하고 오류를 유지한다.
+- 실물에서는 C가 실제 SDK와 독립 정지 장치, 현장 승인, 기체에서 대조한 최신 센서와 신호를 연결하고 D와 속도 출력 경로를 확인해야 한다. 기존 속도 발행자나 다른 쓰기 스레드와 함께 사용할 수 없다. 호스트 프로세스 정지나 직렬 통신 자체가 막혔을 때의 제동은 이 시험으로 확인할 수 없다.
+
+실차 연결 전에는 관제 예약 시각과 Nav2 실행 시작 시각을 분리해야 한다. 현재 가상 장치가 주입하는 사전 0 명령과 승인, 승인 직후의 새 0은 실차에서 독립적으로 확인해야 한다. 기존 `stage_driver.py`는 단발용 `DriverGuard`만 생성한다. 이 수신부와 `LegWorker`를 기본 브링업에 연결하거나 기존 감시자와 동시에 실행하지 않았다.
+
+저장소 루트에서 다른 시뮬레이터를 끈 상태로 실행한다. 전용 소켓과 새 가상 직렬 포트만 만들며 실제 포트를 지정할 수 없다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+MOVEIT_TEST_GUARD_PTY=1 python3 -m pytest -q experiments/command_watchdog/continuous/test_leg_worker.py
+python3 -m pytest -q experiments/classroom_prep/real_field/test_bench_watchdog.py
+```
+
+1. **메모리 시험 5건**. [leg_bench.cpp](leg_bench.cpp)의 `--leg 목표UUID 상태GID 계획UUID 지도버전 최초경로m`는 합성 입력 전용이다. 한 줄에 `tick 잔여거리m 전진m/s 회전rad/s` 또는 `revoke`를 쓰면 합성 시각이 50ms씩 진행하고 JSON 한 줄을 반환한다. 최초 이동 직전에만 합성 승인과 새 0을 별도 시각에 주입한다. 승인과 피드백을 만드는 부분은 이 시험 프로그램에만 있다. 1.2m를 40초간 적분하고 정지 후 재입력, 한도 초과, 안쪽 바퀴 정체, 정지 확인 전 입력 종료를 검사했다. 호스트의 실제 시간 경과는 평가하지 않는다.
+2. **가상 포트 시험 12건**. [leg_worker_test.cpp](leg_worker_test.cpp)는 상위 프로세스의 [MockOpenCR](../mock_opencr.py)과 통신한다. Python이 24바이트 속도 쓰기 및 레지스터 읽기를 모의 보드에 전달한다. 실제 SDK와 모터는 사용하지 않는다. 호스트 시계로 1초를 넘겨 곡선 속도를 56회 갱신하고, 철회 직후 새 입력 없이 0을 쓴 뒤 새 양륜 정지 4개를 확인했다. 순번 누락, 이전 쓰기 중 추가 입력, 토크 상태 이상, 입력 중단, 조기 종료, 0 응답 유실, 정지 확인 뒤 재입력, 만료된 첫 읽기, 선택 전 철회, 보드 표본 누락·재사용에서는 0과 잠금을 확인했다.
+
+[관제 연결용 가상 장치](../../classroom_prep/real_field/bench_watchdog.py)에서는 철회 즉시 C++에 `revoke`를 전송한다. 다음 관제 주기가 없어도 0 쓰기는 진행된다. 첫 `stopped()`에서 그 응답을 한 번만 소비한다. 쓰기부터 한 줄의 응답을 모두 받을 때까지 호스트 단조 시계로 150ms를 넘기면 실패한다. 합성 시계가 멈추거나 응답 일부만 도착해도 이 기한은 연장되지 않는다. 승인·정지 판정의 근거는 여전히 모의 데이터다.
+
+### 실차 관제 연동에 남은 계약 [초안-팀합의필요]
+
+[PlannedDriver](../../classroom_prep/real_field/planned_driver.py)와 기체의 `LegWorker` 사이에 [LocalWatchdog](../../classroom_prep/real_field/local_watchdog.py)와 [serve_leg](local_link.hpp)를 추가했다. 같은 Linux 호스트에서 상위 프로그램이 넘겨준 전용 AF_UNIX SOCK_SEQPACKET 소켓 쌍만 사용한다. `field_runtime.local_control_session`은 한 목표용이다. 종료 뒤 복귀하려면 새 예약과 별도 연결이 필요하다. 소켓 경로 공개, 자동 승인, TCP 전달은 지원하지 않는다.
+
+C++ 측은 독립적으로 확인한 바인딩과 계획, SDK 및 관측 콜백이 필요하다. 관제 요청은 속도와 승인을 제공하지 않는다. 각 응답 대기는 최대 75ms로 제한한다. 시험용 콜백은 가상 포트 전용이다. [정지 검사](stationary_link.cpp)는 inspect 요청만 처리해 120회 읽고 종료한다. 정지 검사 결과로 제동을 증명할 수 없다. 실차 입력 콜백·감독 프로세스·장치 독립 정지 검증은 미완료이며 기본 브링업에는 연결하지 않는다.
+
+| 관제 | 기체와 대조할 값 |
+|---|---|
+| `bind` | 목표 UUID, 상태 발행자 GID 전체, 계획 UUID, 지도 버전, 최초 경로 길이, 계산한 거리·시간 한도를 고정한다. 실차의 승인과 센서 확인은 별도다. |
+| `exchange` | 첫 순번 1부터 `Heartbeat.seq`와 `Receipt.sequence`를 일치시킨다. 순번마다 새 보드 표본이 필요하다. `issued`는 관측값이며 기체 속도 명령을 대신할 수 없다. |
+| `revoke`와 `stopped` | 철회만으로 시도한 0 쓰기는 입력 순번과 보드 읽기를 갱신하지 않는다. 다음 `stopped` 순번에는 명령·승인 없이 새로 결합한 표본을 `submit`하고 그 응답을 사용한다. |
+| `Feedback`과 `release` | `StopReport`의 `zero_ack_at`, `last_read_at`, `checked_at`을 각각 `zero_ack_ns`, `read_ns`, `checked_ns`로 전달한다. `pending`은 대기, `fault`는 잠금이다. `confirmed`도 양륜 근거만 뜻한다. 해제 전에는 새 응답과 목표 종료·미송신·정지 근거를 다시 대조한다. |
+
+`Heartbeat.stamp`와 `Feedback.stamp`는 관제 프로세스의 단조 시계 초 단위다. 보드 읽기 시작·쓰기 완료·0 응답과 `PlanSample.stamp`는 기체 단조 시계 ns 단위다. ROS 헤더는 원본 시스템 시각을 유지한다. 장비 간 단조 시계를 직접 빼거나 수신 시각으로 원본 수명을 늘리지 않는다. 전달 지연의 상한과 시계 오차를 확인할 수 없으면 잠근다.
+
+철회 직후부터 0 쓰기 응답 전까지 장치 생존 신호를 갱신하지 않는다. SDK가 속도 바이트를 이미 선택한 다음 철회되거나 기한이 지나면 진행 중인 1회 쓰기는 직렬 포트에 도달할 수 있다. 응답 시 이를 감지하면 즉시 0을 다시 시도하고 잠근다. 그 0 쓰기는 정상 정지 근거로 쓰지 않는다. 통신 자체가 막힌 경우의 정지는 기체의 독립 정지 장치로 확인해야 한다.
+
+### 감속 끝단과 속도 단위 대조 [초안-팀합의필요]
+
+[실차 설정 초안](../../../ros2_ws/src/amr_navigation/config/nav2_real_overrides.yaml)의 20Hz, 감속 0.50m/s²·1.00rad/s²를 예로 들면 (0.03, −0.10)에서 정지를 요청할 때 (0.005, −0.05)를 거쳐 (0, 0)에 이를 수 있다. 첫 감속값의 전진 성분은 OpenCR 0.01 단위보다 작고 두 출력의 원본 시각은 같을 수 있다. 양의 최소 속도로 올리거나 새 시각을 붙이면 안 된다. 작은 성분 하나만 잘라내도 회전 경로가 달라진다.
+
+[호환성 검사](smoother_compat.py)의 `assess_tail`은 비교용 함수다. 원래 목표와 상하위 발행자가 맞고, 상위 정지 요청과 동일한 시각을 유지한 채 방향 반전 없이 줄어든 명령만 철회로 분류한다. 실제 연결 시 상위 정지가 확인되는 즉시 `revoke()`를 호출하고 감속 꼬리를 추가 구동에 쓰지 않는다. 근거가 없거나 시각 역행·재가속·일반 주행 중 단위 미만 입력은 `invalidate()` 대상이다. 양쪽 모두 0을 요구하고, 정상 해제에는 별도 정지 근거가 필요하다. 이 분류기는 주행 승인·제동 확인·명령 변환을 하지 않으며 드라이버에 배포하지 않았다.
+
+저장소 루트에서 D의 [기록 형식](../../../ros2_ws/src/amr_navigation/amr_navigation/sim_trace.py)에 맞는 파일을 읽는다. 원본 경로, 위치, 개별 메시지, 발행자 식별자는 출력하지 않는다.
+
+```bash
+python3 -m pytest -q experiments/command_watchdog/continuous/test_smoother_compat.py
+python3 -m experiments.command_watchdog.continuous.smoother_compat "$NORMAL" "$ROUND_TRIP" "$INTERRUPT"
+```
+
+기존 Gazebo 일반 도착·왕복·취소 세 기록에서 명령 848개 중 실차 속도 범위 밖 830개, 범위 안에서 단위 미만 성분이 있는 명령 3개를 확인했다. 시각 역행은 0개, 같은 시각 반복은 17개였고 그중 16개는 크기가 줄었다. 속도와 시각은 중복 집계한다. 모든 행의 발행자 GID가 비어 있고 상위 정지 명령·목표 UUID·수신 벽시계가 없어 정상 감속으로 확정할 수 없다. SIM 속도를 실차 값으로 축소하지 않았다.
 
 ## 입력 계약
 
@@ -69,3 +126,107 @@ A의 BENCH에서 같은 목표와 상태 발행자에 대한 정지 결과를 �
 - `"$work/route_budget" --estimate 4.5`는 `Session`과 같은 산식으로 예산 JSON을 출력한다. 6.65rad 회전 제한은 두 시도 방식 모두 유지한다. 경로를 임의 분할하거나 정지·재승인을 생략하지 않는다. 이 시험은 Nav2나 드라이버를 실행하지 않으며 통과 결과는 현장 허용값으로 사용할 수 없다.
 
 합성 시각 및 응답을 사용한다. 실제 목표 도착, 무선·직렬 장애 시 제동, 감시 프로세스 정지, 기구 여유는 실물 검증 전이다.
+
+### 구간 감시기와 SDK를 한 쓰기 경로로 검증
+
+기본 socketpair 시험에 더해, 별도 빌드의 Jazzy SDK 래퍼가 MockOpenCR의
+새 PTY만 읽고 쓰는 경로를 검사한다. `LegWorker → DriverCycle → write_guarded`
+하나만 사용한다. 같은 장치에 C의 별도 OpenCrBridge 작업자를 같이 띄우지 않는다.
+실차 드라이버의 쓰기 권한 전환이나 장치 독립 제동을 검증하는 시험은 아니다.
+
+Jazzy 환경에서 저장소 루트를 기준으로 `TB3_SOURCE`는 해시 검사를 통과하는
+turtlebot3_node 소스 폴더, `DXL_CPP`는 linux64 라이브러리를 빌드한
+DynamixelSDK의 c++ 폴더로 지정한다. 원본 드라이버는 수정하지 않는다.
+
+```bash
+MOVEIT_TEST_SDK_LEG=1 python3 -m pytest -q \
+  experiments/command_watchdog/continuous/test_leg_worker.py -k single_writer
+```
+
+정상 조건은 비영 명령 56회, 1초 초과 갱신, 철회 후 0 응답과 새 양륜 정지
+표본 4개를 확인한다. 나머지 8개는 순번 건너뜀, 표본 누락·재사용, 정지 후
+재입력, 만료된 첫 표본, 입력 단절, 종료와 정지 응답 유실이다. 정상 동작의
+시간 초과는 실패로 보존한다. ROS 센서와 진행량은 합성 입력이다.
+
+간헐적 응답 누락을 조사할 때는 같은 시험 환경에서 아래처럼 별도 프로세스로
+호스트 지연을 대조할 수 있다. 5ms마다 깨어나 15ms 초과 간격 또는 2ms 초과
+시계 편차를 기록한다. 시험 실패 구간과 겹친 시각을 표시하며 pytest의 실패
+코드는 유지한다. 겹친 시간만으로 SDK 오류나 기체의 고장 원인을 단정하지 않는다.
+
+```bash
+MOVEIT_TEST_SDK_LEG=1 python3 -m experiments.command_watchdog.continuous.pty_timing \
+  -q experiments/command_watchdog/continuous/test_leg_worker.py -k single_writer
+```
+
+### 기체의 Jazzy SDK와 UTM 비교
+
+기존 시험용 원본은 `TB3_SOURCE`로 지정한다. 설치된 Jazzy의 `libdynamixel_sdk.so`를 사용하려면 아래처럼 실행한다. 소스 빌드를 쓰는 UTM에서는 `MOVEIT_TEST_JAZZY_SDK`를 해제하고 기존처럼 `DXL_CPP`를 지정한다. 두 경우 모두 테스트가 생성한 가상 포트만 사용한다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+export ROS_AUTOMATIC_DISCOVERY_RANGE=OFF
+MOVEIT_TEST_SDK_LEG=1 MOVEIT_TEST_GUARD_PTY=1 MOVEIT_TEST_JAZZY_SDK=1 \
+python3 -m experiments.command_watchdog.continuous.pty_timing -q \
+    experiments/command_watchdog/continuous/test_leg_worker.py
+```
+
+시간 민감 시험은 같은 VM에서 먼저 단독으로 측정하고 병행 부하는 별도 결과로 보관한다. 실패 시 요청·응답 크기, 회차, 가장 최근 읽기와 쓰기 확인 이후의 시간, 독립 프로세스의 관측 공백을 확인한다. `reason`은 `session.hpp`의 Reason 순번이다. SDK 응답 없음과 VM 전체 실행 지연은 함께 일어날 수 있다. 병행 실패를 성공으로 바꾸거나 자동으로 구동 권한을 되살리지 않는다.
+
+### 12월 28일 · 직접 Nav2 입력 준비와 75cm 가상 포트 시험
+
+[NavFrame](nav_frame.hpp)은 한 목표에 고정된 발행자, 실행 중 UUID, 원본 시각, 속도, 스캔과 같은 보드 읽기에서 나온 네 센서 메시지를 검사한다. 새 입력이 이전 입력을 덮어쓰거나 정지 이후 명령이 오면 해당 수신기를 폐기한다. 호출자는 변환 예외 발생 즉시 작업자를 무효화해야 한다. 현재 연결 대상은 가상 포트 시험이다. 실차에서 쓸 구독자·승인·정지 감독 프로세스를 대신하지 않는다.
+
+기존 SDK 가상 포트 환경에서 아래 옵션으로 장기 시험을 실행한다.
+
+```bash
+MOVEIT_TEST_GUARD_PTY=1 MOVEIT_TEST_SDK_LEG=1 MOVEIT_TEST_TWO_LEGS=1 \
+  python3 -m pytest -q experiments/command_watchdog/continuous/test_leg_worker.py
+```
+
+전진 75cm와 복귀에 서로 다른 목표 ID와 새 가상 포트를 사용한다. 복귀 시작은 명목상 도착점이다. 복귀 시 제자리 반 바퀴, 직진, 원래 방향 정렬 순으로 가상 엔코더를 적분한다. 각 구간의 0 응답 이후 정지 표본을 검사한다. 바퀴당 모의 단위는 8 tick/s, 바퀴 반경 33mm, 윤거 287mm를 사용한다. 이 옵션은 PTY에서만 사용한다. 실제 Nav2 경로 추종, 마찰, 제동 거리, 기체의 물리적 복귀 오차는 측정하지 않는다.
+
+#### 실패 시각을 #68과 비교하는 방법
+
+저장소 루트에서 위 SDK 환경을 준비하고 외부 장치 없이 실행한다. 시간 초과를 통과로 재분류하지 않는다.
+
+```bash
+MOVEIT_TEST_GUARD_PTY=1 MOVEIT_TEST_SDK_LEG=1 MOVEIT_TEST_TWO_LEGS=1 \
+  python3 -m experiments.command_watchdog.continuous.pty_timing \
+  -q --tb=short experiments/command_watchdog/continuous/test_leg_worker.py \
+  -k 'two_pty_legs or host_kill'
+```
+
+- 시험의 20ms는 읽기 시작부터 다음 읽기 시작까지의 목표 주기다. 매번 직전 실제 시작에 맞추므로 지각분을 보충하는 연속 쓰기가 없다. 새 양륜 읽기가 두 비영 쓰기 사이에 없으면 실패한다.
+- `cycle_fail`의 `wake_age_us`는 직전 읽기 시작부터 다음 주기 기상까지, `ack_age_us`는 직전 성공 보고에 반영된 쓰기 응답부터 예외 처리까지다. 보고 조회·오류 출력 시간도 들어갈 수 있어 SDK 호출 시간과 구분한다.
+- `write`는 실패 직전 최대 네 건의 호출 순번이다. 정지용 0 쓰기도 포함되어 상위 입력 순번과 다를 수 있다. 한 행 안에서 시작 → 잠금 후 선택 진입 → 판정 종료 → SDK 반환의 단조 시각(ns)을 비교한다. `ok=1`도 기한 내 수신이나 실제 제동을 보증하지 않는다.
+- 실행기는 타이머 공백이 없는 통과 건도 출력한다. 실패 시 `cycle_ms`와 `ack_age_ms`를 비교하고, 같은 주기 안에 시작과 반환이 모두 기록된 쓰기만 `writes_in_cycle`에 집계한다. `max_decision_to_return_ms`는 이 중 판정 종료부터 반환까지 가장 긴 시간이다. 정지 쓰기와 스케줄링 대기도 포함할 수 있고 주기 경계에 걸친 쓰기는 빠지므로 통신 왕복 시간으로 해석하지 않는다. 완전한 행이 없으면 `unknown`이다.
+- `probe_overlap_ms`는 직전 성공 표본부터 실패 처리 시각까지의 구간을 우선한다. 해당 기록이 없을 때만 읽기 또는 보고 오류 구간을 사용한다. 타이머 중첩만으로 원인을 확정하지 않는다.
+- `test_virtual_out_and_back_75cm`은 별도 50ms 고정 시계로 직진·반회전·정지를 검증한다. 실제 시계와 PTY로 측정한 시험과 별도로 집계한다.
+
+[scan_audit](scan_audit.cpp)는 동일한 원본 스캔 변환기로 근접점과 최대 시각 간격을 집계한다. 신뢰하는 동일 세션의 Jazzy LaserScan CDR 앞에 각 메시지의 바이트 수를 little-endian uint32로 붙여 표준 입력으로 전달한다. 여러 기록을 시각 역순으로 이어 붙이지 않는다. 종료 코드 0은 해석 성공만 뜻하며 출력의 motion_authorized는 항상 false다. [재생 시험](test_scan_audit.py)에 빌드와 입력 예시가 있다.
+
+## #69 보정 IMU와 Nav2 승인 연결 재현 (BENCH 전용)
+
+[시험](live/test_nav_pty.py)은 실제 Jazzy bt_navigator를 격리된 네임스페이스에 띄운다. 계획 요청과 이동 요청에서 서로 다른 UUID를 받아 [가상 보드 실행 파일](live/nav_pty.cpp)에 전달한다. 계획 서버는 고정 경로를 반환하며 FollowPath 서버는 요청만 기록한다. 실제 주행 제어기와 연결하지 않는다.
+
+1. 같은 SDK 읽기에서 원본 IMU와 양륜 상태를 발행한다. 정지 상태에서 2초 이상 작은 방향 오차를 누적시켜 ExactPairs의 보정량이 실제로 바뀌는지 확인한다. 같은 시각의 보정 IMU와 바퀴를 받은 TurtleBot3 Odometry의 방향을 보정 결과와 비교한다.
+2. Nav2 실행 중인 목표와 상태 발행자 GID를 확인한다. 별도 로컬 소켓에서 목표·계획 UUID와 단조 시각이 맞는 승인을 한 번만 받는다. 시험의 승인과 무관하게 68번째 주기부터 합성 속도를 넣는다.
+3. 정상 승인 시 가상 바퀴의 이동과 철회 후 정지를 확인한다. 승인 누락·목표 불일치·계획 불일치·만료는 처음부터 속도 0, 주행 중 중복 승인은 마지막 속도 0을 요구한다. 상위 목표와 하위 FollowPath 취소도 확인한다. 의도한 거절 전에 주기가 끊기면 실패로 집계한다.
+
+저장소 루트에서 Jazzy와 시험용 Python 환경을 준비한다. TB3_SOURCE는 stage_driver가 검증하는 TurtleBot3 패키지 원본, DXL_INCLUDE는 dynamixel_sdk 폴더의 상위 경로, DXL_LIBRARY는 해당 SDK 공유 라이브러리 절대 경로다. 실차 실행 환경과 분리해 실행한다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+work=$(mktemp -d)
+live=experiments/command_watchdog/continuous/live
+python3 -m experiments.command_watchdog.stage_driver "$TB3_SOURCE" "$work/node"
+cmake -S "$live" -B "$work/build" -DPython3_EXECUTABLE=/usr/bin/python3 \
+  -DMOVEIT_DRIVER_INCLUDE="$work/node/include" \
+  -DMOVEIT_DXL_INCLUDE="$DXL_INCLUDE" -DMOVEIT_DXL_LIBRARY="$DXL_LIBRARY"
+cmake --build "$work/build" --target nav_pty
+export PYTHONPATH="$PWD:$PWD/ros2_ws/src/mission_manager:$PWD/web_control:$PYTHONPATH"
+export MOVEIT_NAV_PTY="$work/build/nav_pty" WEB_CONTROL_NO_APP=1
+python3 -m pytest -q "$live/test_nav_pty.py"
+```
+
+가상 직렬 포트와 시험용 속도 토픽만 사용한다. 라이다, 위치 신뢰도, 시야 확보, 보드 정지 보장, 작업자 승인은 시험 입력이다. 이 프로그램을 REAL 실행기로 사용하지 않는다. Gazebo 공항 시험과 관제 BENCH는 각각 별개이며 세 결과를 합쳐 실차 왕복 성공으로 해석하지 않는다.

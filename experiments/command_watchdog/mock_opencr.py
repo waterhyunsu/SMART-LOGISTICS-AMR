@@ -3,6 +3,7 @@
 No hardware port or ROS graph is opened. Logs record packets received, not
 physical motion. Wheel feedback is synthetic, with no dynamics or braking model.
 """
+import math
 import os
 import pty
 import select
@@ -16,13 +17,23 @@ _MARK = _HEADER[:3]
 _ID = 200
 
 
+def _crc_entry(byte):
+    value = byte << 8
+    for _ in range(8):
+        value = ((value << 1) ^ (0x8005 if value & 0x8000 else 0)) & 0xffff
+    return value
+
+
+# Build once before the virtual board starts. Avoid eight Python iterations
+# per byte while the SDK is waiting for a reply on the PTY.
+_CRC_TABLE = tuple(map(_crc_entry, range(256)))
+
+
 def _crc(data):
     """DYNAMIXEL Protocol 2.0 CRC-16, over the stuffed wire packet."""
     value = 0
     for byte in data:
-        value ^= byte << 8
-        for _ in range(8):
-            value = ((value << 1) ^ (0x8005 if value & 0x8000 else 0)) & 0xffff
+        value = ((value << 8) & 0xffff) ^ _CRC_TABLE[(value >> 8) ^ byte]
     return value
 
 
@@ -35,7 +46,13 @@ def _status(data=b"", error=0):
 class MockOpenCR:
     """Create a fresh PTY pair in a with block. Pass only board.port to the test."""
 
-    def __init__(self):
+    def __init__(self, *, waffle_geometry=False, model_heartbeat=False):
+        # Optional reference behavior for loss of every host process. Never
+        # credit the host writer for a modeled firmware stop.
+        self._model_heartbeat = model_heartbeat
+        self._last_change = None
+        self.firmware_stops = []
+        self._waffle_geometry = waffle_geometry
         self.commands = []
         self.heartbeats = []
         self.wheels = []
@@ -51,6 +68,7 @@ class MockOpenCR:
         self._stop = threading.Event()
         self._memory = bytearray(256)
         self._memory[7] = _ID
+        self._memory[148] = 1
         self._memory[149] = 1  # Mock torque flag only.
         struct.pack_into("<ii", self._memory, 42, 1220, 85)
         struct.pack_into("<f", self._memory, 80, 9.81)
@@ -82,14 +100,26 @@ class MockOpenCR:
         os.close(self._master)
         os.close(self._slave)
 
+    def _expire(self, now):
+        if self._last_change is None or now - self._last_change < .5 or self._memory[14]:
+            return
+        self._update_wheels(now)
+        self._velocity = (0, 0)
+        self._update_wheels(now)
+        self._memory[15] = 0
+        self._last_change = None
+        self.firmware_stops.append(now)
+
     def _serve(self):
         pending = bytearray()
         while not self._stop.is_set():
+            if self._model_heartbeat:
+                self._expire(time.monotonic())
             # A slow reply must not block observation of earlier stop packets.
             if self._delayed and time.monotonic() >= self._delayed[0]:
                 os.write(self._master, self._delayed[1])
                 self._delayed = None
-            if not select.select([self._master], [], [], .05)[0]:
+            if not select.select([self._master], [], [], .005 if self._model_heartbeat else .05)[0]:
                 continue
             pending.extend(os.read(self._master, 4096))
             while len(pending) >= 7:
@@ -126,6 +156,8 @@ class MockOpenCR:
     def _handle(self, instruction, params):
         now = time.monotonic()
         memory = self._memory
+        if self._model_heartbeat:
+            self._expire(now)
         if instruction == 2 and len(params) == 4:
             address, length = struct.unpack("<HH", params)
             if not length or address + length > len(memory):
@@ -134,7 +166,12 @@ class MockOpenCR:
             if self.freeze_clock or self.delay_read:
                 self.first_fault = self.first_fault or now
             if not self.freeze_clock:
-                struct.pack_into("<II", memory, 10, (us // 1000) & 0xffffffff, us & 0xffffffff)
+                struct.pack_into("<I", memory, 10, (us // 1000) & 0xffffffff)
+            # ROS2 OpenCR addresses 14/15 are debug and connection, not micros.
+            if self._model_heartbeat:
+                memory[15] = int(self._last_change is not None or bool(memory[14]))
+            else:
+                memory[15] = int(bool(self.heartbeats) and now-self.heartbeats[-1] < .5)
             self._update_wheels(now)
             self.wheels.append((now, *self._velocity))
             reply = _status(memory[address:address + length])
@@ -155,8 +192,19 @@ class MockOpenCR:
                 self.commands.append((now, linear, angular))
                 self._update_wheels(now)
                 if not self.hold_wheels or linear or angular:
-                    self._velocity = (linear * 25 - angular * 3, linear * 25 + angular * 3)
+                    if self._waffle_geometry:
+                        # Match _update_wheels' 8 ticks/s per simulated register unit.
+                        # Waffle Pi, 33 mm radius, 287 mm separation, 4096 ticks/turn.
+                        unit = 8 * math.tau * .033 / 4096
+                        self._velocity = tuple(round((linear + side*.1435*angular)*.01/unit)
+                                               for side in (-1, 1))
+                    else:
+                        self._velocity = (linear * 25 - angular * 3, linear * 25 + angular * 3)
+                if self._model_heartbeat and self._last_change is None and not memory[14]:
+                    self._velocity = (0, 0)
             if address == 19:
+                if self._model_heartbeat and len(data) == 1 and data[0] != memory[19]:
+                    self._last_change = now
                 self.heartbeats.append(time.monotonic())
             memory[address:address + len(data)] = data
             # Lost acknowledgment: the write may already have taken effect.

@@ -50,6 +50,14 @@ bool covariance(const std::array<double, N> & c) {
     if (!std::isfinite(c[i]) || (i % stride == 0 && c[i] < 0)) return false;
   return true;
 }
+
+inline void require_imu(const sensor_msgs::msg::Imu & m) {
+  if (m.header.frame_id != "imu_link" || !unit(m.orientation) ||
+      !finite3(m.angular_velocity) || !finite3(m.linear_acceleration) ||
+      !covariance(m.orientation_covariance) || !covariance(m.angular_velocity_covariance) ||
+      !covariance(m.linear_acceleration_covariance))
+    throw std::invalid_argument("invalid IMU");
+}
 }  // namespace detail
 
 // TwistStamped has no action ID. Cross-check the reservation against the
@@ -62,17 +70,10 @@ struct GoalEvidence {
   action_msgs::msg::GoalStatusArray status;
 };
 
-inline Twist command(const geometry_msgs::msg::TwistStamped & msg, const GoalEvidence & proof,
-                     const rmw_gid_t & sender) {
+inline void require_executing(const GoalEvidence & proof, int64_t stamp) {
   using Status = action_msgs::msg::GoalStatus;
-  const auto & v = msg.twist.linear;
-  const auto & w = msg.twist.angular;
-  const auto stamp = detail::stamp(msg.header);
-  if (proof.reserved == Goal{} || gid(proof.status_sender) != proof.expected_navigator ||
-      (msg.header.frame_id != "base_link" && msg.header.frame_id != "base_footprint") ||
-      !detail::finite3(v) || !detail::finite3(w) ||
-      v.y != 0 || v.z != 0 || w.x != 0 || w.y != 0)
-    throw std::invalid_argument("unbound or nonplanar velocity");
+  if (proof.reserved == Goal{} || gid(proof.status_sender) != proof.expected_navigator)
+    throw std::invalid_argument("unbound navigator");
   bool found = false;
   for (const auto & entry : proof.status.status_list) {
     const auto & info = entry.goal_info;
@@ -87,6 +88,18 @@ inline Twist command(const geometry_msgs::msg::TwistStamped & msg, const GoalEvi
     found = true;
   }
   if (!found) throw std::invalid_argument("no executing navigator goal");
+}
+
+inline Twist command(const geometry_msgs::msg::TwistStamped & msg, const GoalEvidence & proof,
+                     const rmw_gid_t & sender) {
+  const auto & v = msg.twist.linear;
+  const auto & w = msg.twist.angular;
+  const auto stamp = detail::stamp(msg.header);
+  require_executing(proof, stamp);
+  if ((msg.header.frame_id != "base_link" && msg.header.frame_id != "base_footprint") ||
+      !detail::finite3(v) || !detail::finite3(w) ||
+      v.y != 0 || v.z != 0 || w.x != 0 || w.y != 0)
+    throw std::invalid_argument("unbound or nonplanar velocity");
   return {proof.reserved, gid(sender), gid(proof.status_sender), stamp, v.x, w.z};
 }
 
@@ -112,18 +125,28 @@ inline Scan scan(const sensor_msgs::msg::LaserScan & msg, bool independently_cov
       declared < emitted-epsilon || declared > emitted+step+epsilon)
     throw std::invalid_argument("inconsistent scan geometry");
 
-  unsigned hits = 0;
+  unsigned hits = 0, candidates = 0;
   bool has_data = false;
-  for (float r : msg.ranges) {
+  for (size_t i = 0; i < n; ++i) {
+    const float r = msg.ranges[i];
     // Even a positive value below range_min must not become free space.
-    if (r > 0 && r <= .30f) ++hits;
+    if (r > 0 && r <= .30f) {
+      ++hits;
+      // Sensor-frame profile from recurring.post_labels_1228, not a free ray.
+      const double a = std::nearbyint(std::remainder(msg.angle_min + i*step, turn)*360/turn);
+      const double mm = std::nearbyint(double(r)*1000);
+      if ((a >= -58 && a <= -54 && mm >= 155 && mm <= 165) ||
+          (a >= 56 && a <= 59 && mm >= 162 && mm <= 163) ||
+          (a >= 120 && a <= 121 && mm == 164) ||
+          (a >= 122 && a <= 124 && mm >= 192 && mm <= 196)) ++candidates;
+    }
     if (r > 0 && r >= msg.range_min && r <= msg.range_max) has_data = true;
   }
   // Do not derive coverage from an empty near set. Even a full sweep may
   // contain unseen regions. The independent coverage verdict is mandatory.
   const bool usable = independently_covered && has_data && msg.range_min <= .30f &&
                       n * step >= 355./360.*turn && step <= turn/180.+epsilon;
-  return {detail::stamp(msg.header), usable, hits};
+  return {detail::stamp(msg.header), usable, hits, candidates};
 }
 
 struct BoardRead {
@@ -160,12 +183,7 @@ inline Sample sample(const sensor_msgs::msg::JointState & joints,
         joints.velocity[j] != scale * board.velocity[i])
       throw std::invalid_argument("inconsistent wheel feedback");
   }
-  if (corrected.header.frame_id != "imu_link" || !detail::unit(corrected.orientation) ||
-      !detail::finite3(corrected.angular_velocity) || !detail::finite3(corrected.linear_acceleration) ||
-      !detail::covariance(corrected.orientation_covariance) ||
-      !detail::covariance(corrected.angular_velocity_covariance) ||
-      !detail::covariance(corrected.linear_acceleration_covariance))
-    throw std::invalid_argument("invalid corrected IMU");
+  detail::require_imu(corrected);
 
   const auto & p = odom.pose.pose.position;
   const auto & q = odom.pose.pose.orientation;
@@ -179,4 +197,47 @@ inline Sample sample(const sensor_msgs::msg::JointState & joints,
   return {board.read_at, board.board_ms, wheel_time, imu_time, odom_time, board.ticks,
           board.velocity, p.x, p.y, yaw};
 }
+
+// Capture from the staged Waffle Pi 2.3.7 wrapper immediately after its
+// read_data_set(), on the sole reader thread. The wrapper latches guard_fault
+// on a failed read while leaving the preceding register image in memory.
+class OpenCRFrame {
+  BoardRead board_{};
+  int voltage_cv_{};
+
+public:
+  template<class Device>
+  OpenCRFrame(Device & device, int64_t read_started_ns, int64_t header_ns) {
+    if (device.guard_fault.load() || read_started_ns <= 0 || header_ns <= 0)
+      throw std::invalid_argument("invalid OpenCR read");
+    const auto board_ms = device.template get_data_from_device<uint32_t>(10, 4);
+    voltage_cv_ = device.template get_data_from_device<int32_t>(42, 4);
+    if (device.template get_data_from_device<uint8_t>(18, 1) != 0 ||
+        device.template get_data_from_device<uint8_t>(26, 1) != 0 ||
+        device.template get_data_from_device<uint8_t>(27, 1) != 0 ||
+        device.template get_data_from_device<uint8_t>(59, 1) != 0 ||
+        device.template get_data_from_device<uint8_t>(149, 1) != 1 ||
+        voltage_cv_ < 1120 || voltage_cv_ > 1300)
+      throw std::invalid_argument("OpenCR interlock");
+    board_ = {read_started_ns, board_ms, header_ns,
+              {device.template get_data_from_device<int32_t>(136, 4),
+               device.template get_data_from_device<int32_t>(140, 4)},
+              {device.template get_data_from_device<int32_t>(128, 4),
+               device.template get_data_from_device<int32_t>(132, 4)}, true};
+    if (device.template get_data_from_device<uint32_t>(10, 4) != board_ms ||
+        device.guard_fault.load()) throw std::invalid_argument("inconsistent OpenCR read");
+  }
+
+  // Source identities and independent telemetry health remain mandatory.
+  const BoardRead & board() const {return board_;}
+
+  void match(Input & in, const sensor_msgs::msg::JointState & joints,
+             const sensor_msgs::msg::Imu & corrected, const nav_msgs::msg::Odometry & odom) const {
+    in.board_ok = in.torque_on = in.buttons_clear = false;
+    in.sample.reset();
+    in.sample = sample(joints, corrected, odom, board_);
+    in.voltage_cv = voltage_cv_;
+    in.board_ok = in.torque_on = in.buttons_clear = true;
+  }
+};
 }  // namespace moveit_guard::continuous::ros_input

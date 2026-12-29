@@ -89,7 +89,12 @@ def probe(node, board, child, ns, fault, correction):
         require(child.poll() is None, "driver exited during discovery")
         ready = len(board.commands) >= 40 if fault in NO_START else len(board.heartbeats) >= 3
         if ready and pub.get_subscription_count() == 1:
-            break
+            # DDS can match before the ROS graph resolves the endpoint owner.
+            # Wait only during discovery, before pinning the GID or sending.
+            infos = node.get_subscriptions_info_by_topic(topic)
+            require(len(infos) <= 1, "multiple test subscriptions")
+            if infos and not infos[0].node_name.startswith("_NODE_NAME_UNKNOWN_"):
+                break
         time.sleep(.05)
     else:
         raise RuntimeError(f"discovery timeout, corrected={correction.delivered}, "
@@ -103,7 +108,7 @@ def probe(node, board, child, ns, fault, correction):
         sub = infos[0]
         require((sub.node_namespace, sub.node_name, sub.topic_type) ==
                 ("/", "turtlebot3_node", "geometry_msgs/msg/TwistStamped"),
-                "not the private test subscription")
+                f"not the private test subscription {sub.node_namespace}/{sub.node_name} {sub.topic_type}")
         gid = bytes(sub.endpoint_gid)
         require(any(gid), "missing subscription GID")
         return gid

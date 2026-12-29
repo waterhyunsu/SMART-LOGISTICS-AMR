@@ -1,6 +1,6 @@
 """Run a fixed synthetic goal with an optional separate HOME leg. The only output endpoint is a local Gazebo bridge."""
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import gc
 import json
 from math import atan2, cos, hypot, isfinite, remainder, sin, tau
@@ -10,7 +10,7 @@ import signal
 import threading
 import subprocess
 from tempfile import TemporaryDirectory
-from time import monotonic, time_ns
+from time import monotonic, thread_time, time_ns
 from uuid import uuid4
 
 from .isolation import require_isolation
@@ -94,15 +94,57 @@ class Paths:
             goal = bytes(entry.goal_info.goal_id.uuid)
             if goal in self.previous and entry.status != self.previous[goal]:
                 raise RuntimeError('previous FollowPath status changed')
+            before = self.states.get(goal)
+            if before in (4, 5, 6) and entry.status != before:
+                raise RuntimeError('terminal FollowPath status changed')
             self.states[goal] = entry.status
 
     def active(self):
         return {goal for goal, state in self.states.items() if state not in (4, 5, 6)}
 
+    def outcome(self, required):
+        """Summarize only this leg and the goals active at cancel, without IDs."""
+        return dict(follow_path_states=self.current_states(),
+                    required_states=sorted(self.states.get(goal, -1) for goal in required),
+                    active_count=len(self.active()))
+
+    def mismatch(self, expected, required):
+        """Classify a blocked leg without accepting aborts as cancel receipts."""
+        if any(self.states.get(goal) in (4, 5, 6) and self.states[goal] != expected
+               for goal in required):
+            return 'required_terminal_mismatch'
+        if self.active():
+            return 'still_active'
+        if required - self.states.keys():
+            return 'required_goal_missing'
+        return 'expected_terminal_missing'
+
     def finished(self, expected, required):
         return (not self.active() and expected in self.current_states()
                 and all(goal not in self.previous and self.states.get(goal) == expected
                         for goal in required))
+
+
+@contextmanager
+def observe_gc(session):
+    """Measure collections during navigation without changing the GC policy."""
+    start = None
+
+    def observe(phase, info):
+        nonlocal start
+        if phase == 'start':
+            start = monotonic()
+        elif phase == 'stop' and start is not None:
+            duration = milliseconds(monotonic() - start)
+            if duration > session.timing.get('max_gc_ms', 0.):
+                session.timing.update(max_gc_ms=duration, peak_gc_generation=info['generation'])
+            start = None
+
+    gc.callbacks.append(observe)
+    try:
+        yield
+    finally:
+        gc.callbacks.remove(observe)
 
 
 def guarded_spin(session, spin, now, zero):
@@ -114,11 +156,26 @@ def guarded_spin(session, spin, now, zero):
     if not session.check(wall, sim, phase='before_spin'):
         zero()
         return
+    cpu = thread_time()
     spin(session.wait_budget(wall, sim))
     end = monotonic()
-    session.timing['spin_ms'] = milliseconds(end - wall)
-    if not session.reason and not session.check(end, now(), phase='post_spin'):
+    after = now()
+    # The deadline check and stop take precedence over diagnostics.
+    if not session.reason and not session.check(end, after, phase='post_spin'):
         zero()
+    timing = session.timing
+    timing['spin_ms'] = milliseconds(end - wall)
+    if timing['spin_ms'] > timing.get('max_spin_ms', 0.):
+        timing.update(max_spin_ms=timing['spin_ms'],
+                      peak_spin_cpu_ms=milliseconds(thread_time() - cpu),
+                      peak_spin_sim_ms=milliseconds(after - sim))
+    previous_wall, previous_sim = session.clock_observed or (wall, sim)
+    gap = milliseconds(end - previous_wall)
+    timing['max_clock_gap_ms'] = max(timing.get('max_clock_gap_ms', 0.), gap)
+    if after != previous_sim:
+        session.clock_observed = end, after
+    elif session.clock_observed is None:
+        session.clock_observed = previous_wall, previous_sim
 
 
 @contextmanager
@@ -166,7 +223,6 @@ def arrival_error(position, heading, target, yaw, round_trip):
 def verify(node, process, interrupt, round_trip=False, circuit=None):
     if interrupt and round_trip:
         raise ValueError('interrupted sessions cannot have a return leg')
-    import rclpy
     from action_msgs.msg import GoalStatus, GoalStatusArray
     from geometry_msgs.msg import Twist, TwistStamped
     from lifecycle_msgs.msg import State
@@ -198,8 +254,8 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
     def now():
         return node.get_clock().now().nanoseconds * 1e-9
 
-    def spin(timeout):
-        rclpy.spin_once(node, timeout_sec=timeout)
+    # Keep the trial's single executor attached across callbacks.
+    spin = node.executor.spin_once
 
     def zero():
         output.publish(Twist())
@@ -211,7 +267,8 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
                 raise RuntimeError('unexpected simulator publisher on ' + topic)
 
     def watch(topic):
-        def receive(msg):
+        def receive(msg, info):
+            entered, epoch = monotonic(), time_ns()
             check_source('/' + topic)
             stopped = False
             if topic == 'odom':
@@ -225,7 +282,10 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
                     session.stop('invalid imu')
             elif not any(isfinite(r) and 0 < msg.range_min <= r <= msg.range_max for r in msg.ranges):
                 session.stop('invalid scan')
-            session.sample(topic, monotonic(), seconds(msg.header.stamp), stopped=stopped)
+            # Validation cannot renew a sample. Account for time in graph
+            # lookups against its lease even if /clock stopped advancing.
+            session.sample(topic, entered, seconds(msg.header.stamp), stopped=stopped)
+            session.observe_sensor(topic, epoch, info, monotonic() - entered)
         return receive
 
     def command(msg, info):
@@ -238,8 +298,9 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
                     raise RuntimeError('nonzero command between goals')
                 shutdown_rejected += 1
             return
-        if circuit:
-            session.observe_command(monotonic(), time_ns(), now(), seconds(msg.header.stamp), info)
+        entered = monotonic(), now()
+        stamp = seconds(msg.header.stamp)
+        session.observe_command(entered[0], time_ns(), entered[1], stamp, info)
         wall, sim = command_clock(node, origin, session, now, zero)
         if (interrupt and writes and wall - writes[0][0] >= 1.5
                 and sim - writes[0][1] >= 1.15):
@@ -250,8 +311,7 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
         v, w = msg.twist.linear, msg.twist.angular
         if any((v.y, v.z, w.x, w.y)):
             raise RuntimeError('unexpected velocity axes')
-        stamp = seconds(msg.header.stamp)
-        pair = session.command(wall, sim, stamp, (v.x, w.z))
+        pair = session.command(wall, sim, stamp, (v.x, w.z), entered=entered)
         if pair is None:
             return
         if session.reason == 'stamp':
@@ -353,7 +413,8 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
             raise RuntimeError('invalid or repeated NavigateToPose goal ID')
         goal_ids.add(identifier)
         result = handle.get_result_async()
-        wait(lambda: result.done() or session.reason, session.goal_timeout + 3, 'motion')
+        with observe_gc(session):
+            wait(lambda: result.done() or session.reason, session.goal_timeout + 3, 'motion')
         stopped_at = monotonic()
         session.stop('result')
         session.stopped = 0
@@ -384,7 +445,13 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
         status = reply.status
         if status != (GoalStatus.STATUS_CANCELED if interrupt or stalled else GoalStatus.STATUS_SUCCEEDED):
             raise RuntimeError(f'unexpected result: {status}')
-        wait(lambda: paths.finished(status, required), 3, 'FollowPath terminal state')
+        try:
+            wait(lambda: paths.finished(status, required), 3, 'FollowPath terminal state')
+        except RuntimeError as exc:
+            exc.add_note(json.dumps(dict(navigate_status=status,
+                                         blocked_by=paths.mismatch(status, required),
+                                         **paths.outcome(required))))
+            raise
         wait(lambda: settled(stopped_at), 4, 'stationary')
         if not paths.finished(status, required):
             raise RuntimeError('unexpected FollowPath after terminal state')
@@ -416,7 +483,7 @@ def verify(node, process, interrupt, round_trip=False, circuit=None):
         return report
 
     try:
-        wait(lambda: client.server_is_ready() and endpoints(node) and settled(0),
+        wait(lambda: settled(0) and client.server_is_ready() and endpoints(node),
              55, 'discovery')
         states(State.PRIMARY_STATE_ACTIVE)
         wait(manager.service_is_ready, 5, 'manager')
@@ -553,6 +620,14 @@ def stop_gazebo(server):
                 server.wait(timeout=4)
 
 
+def start_launch(env, log):
+    # We signal the launch PID, not a foreground terminal group. In interactive
+    # mode Jazzy assumes Ctrl+C has already reached every child and skips them.
+    return subprocess.Popen(['ros2', 'launch', '--noninteractive', str(WORLD)],
+                            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                            env=env, start_new_session=True)
+
+
 def finish_launch(launch, gazebo):
     """Keep Gazebo alive until ROS (including the bridge) has drained."""
     try:
@@ -579,6 +654,7 @@ def check_launch(log, returncode, round_trip):
 
 def main():
     import rclpy
+    from rclpy.executors import SingleThreadedExecutor
     from rclpy.parameter import Parameter
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -600,12 +676,22 @@ def main():
         args.round_trip = True
     os.environ['GZ_PARTITION'] = 'guard_sim_' + uuid4().hex
     require_isolation()
-    rclpy.init(args=[])
-    node = rclpy.create_node('guard_trial', parameter_overrides=[Parameter('use_sim_time', value=True)])
-    try:
+    with ExitStack() as cleanup:
+        rclpy.init(args=[])
+        cleanup.callback(rclpy.try_shutdown)
+        node = rclpy.create_node('guard_trial', parameter_overrides=[
+            Parameter('use_sim_time', value=True)])
+        cleanup.callback(node.destroy_node)
+        # rclpy.spin_once(node) would add/remove the node and wake its wait set
+        # on every call. Keep one private executor from discovery through drain.
+        executor = SingleThreadedExecutor(context=node.context)
+        cleanup.callback(executor.shutdown)
+        if not executor.add_node(node):
+            raise RuntimeError('simulation executor rejected the trial node')
+        cleanup.callback(executor.remove_node, node)
         until = monotonic() + 3.
         while monotonic() < until:
-            rclpy.spin_once(node, timeout_sec=.05)
+            executor.spin_once(timeout_sec=.05)
             if node.get_node_names() != ['guard_trial']:
                 raise RuntimeError('simulation domain is already occupied')
         with args.log.open('x') as log, TemporaryDirectory(prefix='guard-world-') as tmp:
@@ -615,9 +701,9 @@ def main():
                 env['MOVEIT_CIRCUIT_CONFIG'] = str(circuit.config.resolve())
             world_dir = circuit.config.resolve().parent if circuit else Path(tmp)
             env['MOVEIT_GUARD_WORLD_DIR'] = str(world_dir)
-            p = subprocess.Popen(['ros2', 'launch', str(WORLD)], stdout=log, stderr=log,
-                                 env=env, start_new_session=True)
+            p = start_launch(env, log)
             gazebo = None
+            failure = None
             try:
                 gazebo = start_gazebo(p, world_dir / 'trial.sdf', log)
                 server = circuit.serve() if circuit else None
@@ -633,13 +719,31 @@ def main():
                         threading.Event().wait(2.)
                         server.shutdown()
                         server.server_close()
+            except BaseException as exc:
+                failure = exc
+                raise
             finally:
-                finish_launch(p, gazebo)
-        check_launch(args.log.read_text(errors='replace'), p.returncode, args.round_trip)
+                # A motion failure and a bridge crash can occur in the same
+                # run. Keep the motion evidence and check the launch log too.
+                try:
+                    try:
+                        finish_launch(p, gazebo)
+                    except Exception as teardown:
+                        # A Gazebo timeout must not hide a preceding ROS crash.
+                        log.flush()
+                        try:
+                            check_launch(args.log.read_text(errors='replace'), p.returncode,
+                                         args.round_trip)
+                        except RuntimeError as ros_error:
+                            raise RuntimeError(f'{teardown} / {ros_error}') from teardown
+                        raise
+                    log.flush()
+                    check_launch(args.log.read_text(errors='replace'), p.returncode, args.round_trip)
+                except Exception as shutdown:
+                    if failure is None:
+                        raise
+                    failure.add_note(f'additional launch/teardown failure: {shutdown}')
         print(json.dumps(evidence, allow_nan=False))
-    finally:
-        node.destroy_node()
-        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

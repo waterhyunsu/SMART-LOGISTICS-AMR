@@ -41,6 +41,7 @@ struct Scan {
   int64_t stamp = 0;  // source wall ns
   bool coverage_ok = false;
   unsigned raw_near_hits = 0;  // all raw positives <= 0.30 m, including candidate pairs
+  unsigned post_candidates = 0;  // subset only, never subtract from the stop count
 };
 struct Input {
   Binding sources;  // verified identities, not the configured expectations
@@ -60,7 +61,7 @@ struct Input {
 
 enum class State { locked, approved, ready, driving, ended };
 enum class Reason { none, clock, watchdog, ack, identity, sensor, obstacle, interlock,
-                    approval, command, timeout, distance, turn, stop, stall, plan };
+                    approval, command, timeout, distance, turn, stop, stall, plan, post_unverified };
 
 namespace detail {
 // Charge the larger of issued travel and observed travel, including coast-down.
@@ -276,8 +277,13 @@ private:
     if (!in.interlocks_ok || !in.localized || !in.torque_on || !in.buttons_clear ||
         !in.board_ok || in.voltage_cv < 1120 || in.voltage_cv > 1300)
       return end(Reason::interlock);
-    if (!in.clearance_ok || (in.scan && (!in.scan->coverage_ok || in.scan->raw_near_hits)))
+    if (in.scan && in.scan->post_candidates > in.scan->raw_near_hits)
+      return end(Reason::sensor);
+    if (!in.clearance_ok || (in.scan && !in.scan->coverage_ok))
       return end(Reason::obstacle);
+    if (in.scan && in.scan->raw_near_hits)
+      return end(in.scan->raw_near_hits == in.scan->post_candidates
+                 ? Reason::post_unverified : Reason::obstacle);
     if (in.ack != sequence_ || (!sequence_ && in.ack_at) ||
         (sequence_ && (in.ack_at < previous_.mono || in.ack_at > t.mono)))
       return end(Reason::ack);
