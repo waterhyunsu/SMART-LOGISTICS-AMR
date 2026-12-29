@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MOVEIT 직원용 운반 접수</title>
+  <link rel="stylesheet" href="/kiosk.css">
+</head>
+<body>
+<!-- 고정 키오스크 (직원용): 첫 화면 → 운반 현황 확인 / 운반 등록. 실행(출발) 승인은 PC 관제, 적재·하역 확인은 로봇 휴대폰 -->
+<header><div class="brand">MOVE<i>IT</i></div><span id="mode">직원용</span><h1 id="title">가방 운반</h1><button class="back hide" id="back">‹ 처음으로</button><div class="conn off" id="conn">연결 중</div></header>
+<main>
+  <div class="here"><span id="here-lbl">로봇 현재 위치</span> <b id="here">-</b></div>
+  <section class="home" id="v-home">
+    <button class="big" id="to-list"><b>운반 현황 확인</b><span id="home-count">운반 현황 확인 중</span></button>
+    <button class="big main" id="to-new" disabled><b>운반 등록</b><span id="home-new">서버 연결 중</span></button>
+  </section>
+  <section class="order hide" id="v-new">
+    <h2>어디서 가져갈까요?</h2><div class="stops" id="pick"></div>
+    <h2>어디로 보낼까요?</h2><div class="stops" id="drop"></div>
+    <button class="go" id="go" disabled>지점을 골라 주세요</button>
+    <p class="msg" id="msg" role="status"></p>
+  </section>
+  <section class="list hide" id="v-list"><h2>운반 현황 <span id="count"></span></h2><div id="jobs"></div></section>
+</main>
+<div class="done hide" id="done" role="dialog" aria-label="등록 완료"><div class="card">
+  <div class="k">운반 번호</div><div class="no" id="done-no"></div><div class="rt" id="done-rt"></div>
+  <p>운반을 등록했습니다. 운행은 관제에서 관리합니다.</p>
+  <div class="two"><button class="go sub" id="done-list">현황 보기</button><button class="go" id="done-ok">확인</button></div>
+</div></div>
+<script src="/common.js"></script>
+<script src="/kiosk.js"></script>
+</body>
+</html>
