@@ -18,6 +18,7 @@ def test_private_recording_no_output_in_checkout(tmp_path):
     dest = tmp_path/'run'
     c = loc.Capture(dest)
     msg = NS(header=NS(frame_id='base_scan'), angle_min=0., angle_increment=.01,
+             angle_max=.035, scan_time=.1, time_increment=.00044,
              range_min=.1, range_max=7., ranges=[.17, float('inf'), float('nan'), 5.])
     c.scan(msg, 1)
     msg.header.frame_id = 'map'
@@ -26,6 +27,9 @@ def test_private_recording_no_output_in_checkout(tmp_path):
     c.finish([], {})
     doc = json.loads((dest/'capture.json').read_text())
     assert doc['scans'][0]['ranges'] == [.17, None, None, 5.]
+    scan = doc['scans'][0]
+    assert scan['frame_id'] == 'base_scan'
+    assert (scan['angle_max'], scan['scan_time'], scan['time_increment']) == (.035, .1, .00044)
     assert doc['motion_authorized'] is False
     assert dest.stat().st_mode & 0o077 == 0
 

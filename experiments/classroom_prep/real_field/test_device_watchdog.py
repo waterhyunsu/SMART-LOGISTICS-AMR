@@ -17,12 +17,12 @@ TICKET = MockGoal('cmd', 'navigation-cmd', 'cmd', 1, 'S1', 'attempt', GOAL, 'map
 
 
 class Session:
-    def __init__(self, *, direct=False):
+    def __init__(self, *, direct=False, onboard=False):
         control, self.c = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         proof, self.p = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.c.settimeout(.2)
         self.p.settimeout(.2)
-        self.port = DeviceWatchdog(control, proof, direct=direct)
+        self.port = DeviceWatchdog(control, proof, direct=direct, onboard=onboard)
         self.binding = Binding(LegBudget(GOAL, PLAN, 'map_1', .75, *estimate(.75),
                                          time.monotonic()), b'g'*16)
 
@@ -273,12 +273,12 @@ def test_malformed_sensor_packets_close_both_links(link, bad):
 
 
 @pytest.fixture
-def dual(monkeypatch):
+def dual(monkeypatch, request):
     from types import SimpleNamespace
     from . import device_watchdog
     now = [2_000_000_000]
     monkeypatch.setattr(device_watchdog, 'time', SimpleNamespace(monotonic_ns=lambda: now[0]))
-    obj = Session(direct=True)
+    obj = Session(direct=True, onboard=getattr(request, 'param', False))
     try:
         yield obj, now
     finally:
@@ -320,4 +320,22 @@ def test_direct_proof_charges_original_age_even_with_a_fresh_wheel(dual):
     assert obj.port.observe(obs, TICKET, wheel_ns=1_975_000_000)
     now[0] += 30_000_000
     assert not obj.port._proof(obj.binding, 'bind', 0)
+    obj.closed()
+
+
+@pytest.mark.parametrize('dual', [True], indirect=True)
+@pytest.mark.parametrize('age', [None, 100, -1, 95])
+def test_onboard_requires_independent_lifecycle_clock(dual, age):
+    obj, now = dual
+    obs = initial_observation(1.88, 'map_1', (0., 0., 0.))
+    start = None if age is None else now[0]-age*10**6
+    allowed = obj.port.observe(obs, TICKET, wheel_ns=1_990_000_000, lifecycle_ns=start)
+    if age == 95:
+        assert allowed and obj.port._proof(obj.binding, 'bind', 0)
+        assert obj.p.recv(512).decode().split()[-2:] == ['1990000000', str(start)]
+        assert obj.port.observe(obs, TICKET, wheel_ns=1_995_000_000, lifecycle_ns=start)
+        now[0] += 5_000_000
+        assert not obj.port._proof(obj.binding, 'preflight', 1)
+    else:
+        assert not allowed
     obj.closed()

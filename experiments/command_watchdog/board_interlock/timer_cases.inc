@@ -8,8 +8,8 @@ static void submit_echo() {
   echo_ok = error == 0;
 }
 static void timer_run(const std::string &test) {
-  if (test == "wrap") now = UINT32_MAX - 164;
-  if (test=="settle_wrap") now = UINT32_MAX - 250;
+  if (test == "wrap") now = UINT32_MAX - 144;
+  if (test=="settle_wrap" || test=="guard_stop_wrap") now = UINT32_MAX - 230;
   motor_driver.torque = false;
   motor_driver.ticks[0] = motor_driver.ticks[1] = 0;
   if (test == "existing") motor_driver.ticks[0] = motor_driver.ticks[1] = 5;
@@ -18,7 +18,18 @@ static void timer_run(const std::string &test) {
   if (test == "tripped") motor_driver.ticks[0] = motor_driver.ticks[1] = 255;
   if (test == "button_at_boot") buttons = 1;
   if (test == "moving_boot") motor_driver.speed[0] = 2;
+  if (test == "boot_timing" || test == "boot_timing_expired") motor_driver.fault=test;
   begin_wheel_torque(check_wheel_reset(true));
+  if (test == "boot_timing_expired") {
+    assert(!motor_driver.torque_ons && !wheel_torque_authorized);
+    assert(!motor_driver.motion_attempts && !motor_driver.port_open);
+    return;
+  }
+  if (test == "boot_timing") {
+    assert(wheel_torque_authorized && motor_driver.torque_ons == 1);
+    assert(!motor_driver.motion_attempts);
+    return;
+  }
   if (test == "tripped" || test == "wrong_model" || test == "asymmetric" ||
       test == "button_at_boot" || test == "ignore_timer" || test == "moving_boot") {
     assert(!motor_driver.torque_ons && !wheel_torque_authorized);
@@ -31,6 +42,44 @@ static void timer_run(const std::string &test) {
   assert(wheel_torque_authorized && motor_driver.torque_ons == 1);
   assert(motor_driver.ticks[0] == 5 && motor_driver.ticks[1] == 5);
   const auto heartbeat = []{ ++control_items.heart_beat; };
+  if (test=="parked_right_speed" || test=="parked_ticks_only") {
+    // A previous link has timed out. No host zero, approval or motion command.
+    for (int i=0; i<5; ++i) step(now+20, heartbeat);
+    for (int i=0; i<27; ++i) step(now+20, read_status);
+    assert(!control_items.is_connect_ros2_node && control_items.heart_beat==5);
+    assert(wheel_status.phase==WheelStatus::locked && !wheel_status.event);
+    assert(!unconfirmed_stop && !bus_fault.latched() && !motor_driver.motion_attempts);
+    assert(!motor_driver.goal[0] && !motor_driver.goal[1]);
+    const auto right=control_items.present_position[1];
+    const auto attempts=motor_driver.attempts, reads=motor_driver.reads;
+    // The fixture mirrors encoder positions. Keep the same right delta in
+    // both cases and vary only the reported right speed.
+    motor_driver.position+=2;
+    motor_driver.speed[1]=test=="parked_right_speed" ? -3 : 0;
+    step(now+20, read_status);
+    assert_locked();
+    assert(!control_items.cmd_vel_linear[0] && !control_items.cmd_vel_angular[2]);
+    assert(!control_items.present_velocity[0] && control_items.present_position[1]==right-2);
+    assert(!motor_driver.motion_attempts && !wheel_status.event);
+    if (test=="parked_ticks_only") {
+      assert(!control_items.present_velocity[1] && wheel_status.phase==WheelStatus::locked);
+      assert(!unconfirmed_stop && !bus_fault.latched() && motor_driver.port_open);
+      return;
+    }
+    // observe_wheels rejects nonzero speed while inactive. The terminal fault
+    // records 0xa006 even though no earlier motion was commanded.
+    assert(control_items.present_velocity[1]==-3 && unconfirmed_stop && !zero_transmitted);
+    assert(bus_fault.result()==bus_stop::Result::prior_stop_unconfirmed);
+    assert(bus_fault.left()==bus_stop::Wheel::unknown && bus_fault.right()==bus_stop::Wheel::unknown);
+    assert(wheel_status.phase==WheelStatus::inhibited && !motor_driver.port_open);
+    assert(!motors_connected && !wheel_torque_authorized && !control_items.motor_torque_enable_state);
+    motor_driver.speed[1]=0;
+    for (int i=0; i<6; ++i) step(now+20, read_status);
+    assert(control_items.heart_beat==5 && control_items.present_velocity[1]==-3);
+    assert(motor_driver.reads==reads+1 && motor_driver.attempts==attempts);
+    assert(wheel_status.phase==WheelStatus::inhibited && !wheel_status.event);
+    return;
+  }
   step(now+1, heartbeat);
   step(now+1);
   step(now+1, heartbeat);
@@ -84,10 +133,129 @@ static void timer_run(const std::string &test) {
   step(now+1, zero);
   step(now+1, read_status);
   assert(wheel_status.phase==WheelStatus::ready);
+  if (test=="pulse_both_moving") {
+    // One 0.01 m/s host command. No refresh after the accompanying heartbeat.
+    step(now+20, []{
+      assert(write_axis(ADDR_CMD_VEL_LINEAR_X, 1));
+      assert(write_axis(ADDR_CMD_VEL_ANGULAR_Z, 0));
+    });
+    step(now, heartbeat);
+    const uint32_t pulse=now;
+    assert(wheels_armed && motor_driver.moving);
+    const auto sample=[&](uint32_t elapsed, int32_t left, int32_t right) {
+      motor_driver.speed[0]=left;
+      motor_driver.speed[1]=right;
+      step(pulse+elapsed, read_status);
+      assert(control_items.present_velocity[0]==left && control_items.present_velocity[1]==right);
+    };
+    sample(34,0,0);
+    sample(54,1,1);
+    sample(77,5,4);
+    sample(97,9,7);  // Synthetic last bus update to match the observed cache.
+    const auto reads=motor_driver.reads, writes=motor_driver.attempts;
+    step(pulse+100);
+    assert_locked();
+    assert(!motor_driver.goal[0] && !motor_driver.goal[1] && bus_fault.zero_sent());
+    // Residual magnitudes are unknown. Deliberately differ from the cache.
+    motor_driver.speed[0]=motor_driver.speed[1]=1;
+    step(pulse+101);
+    assert(bus_fault.result()==bus_stop::Result::both_unconfirmed);
+    assert(bus_fault.left()==bus_stop::Wheel::moving && bus_fault.right()==bus_stop::Wheel::moving);
+    assert((0xa000u | unsigned(bus_fault.right())<<8 | unsigned(bus_fault.left())<<4 |
+            unsigned(bus_fault.result()))==0xa449u);
+    assert(!motor_driver.port_open && !motors_connected && !wheel_torque_authorized);
+    motor_driver.speed[0]=motor_driver.speed[1]=0;
+    for (unsigned elapsed : {150u, 550u, 700u}) {
+      step(pulse+elapsed, read_status);
+      assert(wheel_status.phase==WheelStatus::inhibited && !wheel_status.event);
+      assert(control_items.cmd_vel_linear[0]==1 && control_items.cmd_vel_angular[2]==0);
+      assert(control_items.present_velocity[0]==9 && control_items.present_velocity[1]==7);
+      assert(motor_driver.reads==reads+1 && motor_driver.attempts==writes+1);
+    }
+    return;
+  }
   step(now+20, motion);
   assert(motor_driver.moving && wheels_armed);
   step(now, heartbeat);  // Align both last valid times for the boundary case.
   const uint32_t last=now;
+  if (test.find("guard_stop_")==0) {
+    const auto writes=motor_driver.attempts;
+    if (test=="guard_stop_boundary" || test=="guard_stop_wrap" ||
+        test=="guard_stop_ignored") {
+      // The zero write finishes when the periodic control slot is due.
+      // A second write or a same-ms read could refresh an unconfirmed goal.
+      if (test=="guard_stop_wrap") assert(last > UINT32_MAX - 20);
+      motor_driver.send_delay=1;
+      motor_driver.ignore_zero=test=="guard_stop_ignored";
+      const auto reads=motor_driver.reads;
+      step(last+19, zero);
+      assert_locked();
+      assert(unconfirmed_stop && zero_transmitted && now==last+20);
+      assert(motor_driver.attempts==writes+1);
+      step(last+20, read_status);
+      assert(motor_driver.reads==reads && motor_driver.attempts==writes+1);
+      assert(wheel_status.phase==WheelStatus::stopping && !wheel_status.event);
+      step(last+21, read_status);
+      assert_locked();
+      if (!motor_driver.ignore_zero) {
+        assert(!unconfirmed_stop && !bus_fault.latched() && motor_driver.port_open);
+        assert(wheel_status.phase==WheelStatus::locked && !wheel_status.event);
+        return;
+      }
+      assert(motor_driver.moving && motor_driver.reads==reads+1);
+    } else {
+      // The motor timer was sampled just before the ordinary host zero.
+      // Its freshness cannot replace the last pre-stop heartbeat.
+      const bool late_read=test=="guard_stop_read_crosses_expiry";
+      step(last+(late_read ? 79 : 80), zero);
+      assert_locked();
+      assert(unconfirmed_stop && zero_transmitted);
+      const auto reads=motor_driver.reads;
+      if (test=="guard_stop_usb_loss") {
+        port_dxl_slave.tx_ok=false;
+        step(last+81, read_status);
+      } else if (late_read) {
+        motor_driver.read_delay=1;
+        step(last+99);
+      } else {
+        if (test=="guard_stop_new_beat") step(last+81, heartbeat);
+        step(last+100);
+      }
+      assert(motor_driver.reads==reads+(late_read ? 1 : 0));
+    }
+    assert(bus_fault.result()==bus_stop::Result::prior_stop_unconfirmed);
+    assert(unconfirmed_stop && !wheel_torque_authorized && !motor_driver.port_open);
+    const auto reads=motor_driver.reads;
+    step(now+20, heartbeat);
+    step(now+1, zero);
+    step(now+1, submit_echo);
+    assert_locked();
+    assert(!echo_ok && !wheel_status.event && motor_driver.reads==reads);
+    assert(motor_driver.attempts==writes+1);
+    return;
+  }
+  if (test=="stop_feedback_expired" || test=="ignored_zero_feedback_expired") {
+    // The ordinary zero was transmitted. A stalled loop misses its readback.
+    // Reissuing even a zero or a read would refresh the motor bus watchdog.
+    motor_driver.ignore_zero = test=="ignored_zero_feedback_expired";
+    const auto attempts=motor_driver.attempts;
+    step(last+1, zero);
+    assert_locked();
+    assert(unconfirmed_stop && zero_transmitted && motor_driver.attempts==attempts+1);
+    const auto reads=motor_driver.reads;
+    step(last+100);
+    step(last+101);
+    assert(motor_driver.attempts==attempts+1 && motor_driver.reads==reads);
+    assert(bus_fault.result()==bus_stop::Result::prior_stop_unconfirmed);
+    assert(!motor_driver.port_open && !wheel_torque_authorized && !motors_connected);
+    step(last+120, heartbeat);
+    step(last+121, zero);
+    step(last+122, submit_echo);
+    assert_locked();
+    assert(!echo_ok && unconfirmed_stop && motor_driver.reads==reads &&
+           motor_driver.attempts==attempts+1);
+    return;
+  }
   if (test.find("settle_")==0) {
     // Simulate residual speed with both motor goals at zero on readback.
     const unsigned attempts=motor_driver.attempts;

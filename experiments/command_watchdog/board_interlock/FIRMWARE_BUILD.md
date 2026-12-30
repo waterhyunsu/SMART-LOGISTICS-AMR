@@ -49,9 +49,35 @@ UTM Ubuntu 24.04 ARM64에서 Arduino CLI 1.3.1, GNU Arm Embedded 13.2.1, newlib,
 - 목표별 운영자 승인 후 [호스트](../continuous/board_grant.hpp)가 112·116의 상태와 요청 번호를 함께 읽는다. 정지 표본 4회 이상, 새 양축 0과 하트비트가 필요하다. 요청 번호는 144에 단일 4바이트 쓰기로 한 번만 돌려준다. 같은 번호의 승인 응답과 이후 새 0 명령을 대조한 뒤에만 이동 명령이 가능하다. 번호는 해당 부팅에서만 유효하며 사용자 인증 수단이 아니다. 재기동 후 이전 예약은 폐기한다.
 - 보드의 명령·하트비트 만료 100ms와 [모터 통신 감시](https://emanual.robotis.com/docs/en/dxl/x/xm430-w210/#bus-watchdog98) 5×20ms는 각각 다른 시점부터 센다. 모터 조회도 감시 시간을 갱신하므로 단절 시 최종 정지 처리 후 고장 상태에서 반복 조회를 멈춘다. 계속 패킷을 보내는 고장에는 모터 감시만으로 대응할 수 없다. 물리적 전원 차단과 실측 제동 시간은 별도로 확인한다.
 
+<a id="stop-profiles"></a>
+## 12월 30일 정지 진단 빌드와 첫 양륜 응답
+
+위 재현 환경에서 새 출력 폴더를 사용한다. 두 빌드 모두 [부팅 진단](boot_observation.patch)과 [정지 진단](stop_observation.patch)을 포함한다. 기존 `--motor-timer` 단독 빌드와 구분한다. `--settling-trial`은 함께 사용할 수 없다.
+
+```bash
+b=experiments/command_watchdog/board_interlock
+t=$(mktemp -d)
+for profile in installed guarded; do
+  python3 "$b/firmware_build.py" "$OPENCR_SRC" "$OPENCR_DXL_SRC" "$t/$profile" \
+    --gcc "$ARM_PREFIX" --motor-timer --stop-profile "$profile"
+  sha256sum "$t/$profile/build/turtlebot3_waffle.ino.bin"
+done
+```
+
+| 빌드 | ARM 바이너리 SHA-256 | 기체 적용 |
+|---|---|---|
+| `installed` | `b7c86d179a93103acae9f7ef9f37e210008f3af08e72f47c83434c022c63e423` | 15시 13분 설치 기록과 일치 |
+| `guarded` | `12061baa9984a1f3fbac1660927afd2424ac9287ff54dd3396f366509721dec5` | 미설치 |
+
+[모의 보드](timer_cases.inc)에서 주행 후 19ms에 보낸 정상 정지 명령의 0 쓰기가 20ms에 끝나면 기존 루프가 같은 회차에 0을 다시 썼다. 또 정지 직전에 모터 감시값을 읽은 경우 마지막 하트비트의 100ms 만료 시각에도 모터를 조회했다. [수정 후보](stop_guard.patch)는 다음을 적용한다.
+
+- 0 전송 직후에는 주기적 재전송을 막는다. 0 전송과 같은 밀리초에 돌아온 조회 차례는 모터 통신 없이 다음 루프로 넘긴다. 기존 정규 읽기 한 번에서 양륜의 목표와 실제 속도가 모두 0이어야 정상 잠금으로 돌아간다.
+- 첫 조회 전후에 하트비트·양축·0 전송의 유효 시간을 검사한다. 100ms 만료, 확인 도중 새 하트비트나 USB 응답 실패, 누락된 응답, 잔류 목표·속도는 미확인 잠금으로 끝낸다. 새 승인 없이 움직일 수 없으며 고장 잠금 뒤에는 모터를 다시 조회하지 않는다.
+- 명령 상실에 따른 고장 정지 경로는 유지한다. 0 전송 후 최대 한 번의 관측에서 `0xa449`가 기록되면 양륜 목표는 0이고 측정 속도는 둘 다 0이 아니었다. `0xa006`은 미확인 사유를 구분하지 않는다. `0xa55a`도 한 시점의 관측이다. 실제 제동 시간과 거리, 통신 단절 시 정지는 [미확인]이다.
+
 ## 정상 제동의 첫 잔속 표본 · 선택형 오프라인 후보
 
-**기체에 설치하지 않았다.** 기존 `--motor-timer`만으로 재빌드한 파일은 12월 29일 설치 기록과 SHA-256이 일치했다. 아래 추가 옵션은 [정상 정지 처리](settling.hpp)와 [Waffle 루프 변경](settling.patch)을 임시 사본에만 적용한다. 위 재현 환경에서 새 출력 경로를 사용한다.
+**기체에 설치하지 않았다.** 12월 29일 당시 소스에서 `--motor-timer`만으로 재빌드한 파일의 SHA-256이 그날 설치 기록과 일치했다. 현재 기체의 12월 30일 설치본은 위 `--stop-profile installed`로 재현한다. 아래 추가 옵션은 [정상 정지 처리](settling.hpp)와 [Waffle 루프 변경](settling.patch)을 임시 사본에만 적용한다. 위 재현 환경에서 새 출력 경로를 사용한다.
 
 ```bash
 python3 "$b/firmware_build.py" "$OPENCR_SRC" "$OPENCR_DXL_SRC" "$t/settling" --gcc "$ARM_PREFIX" --motor-timer --settling-trial

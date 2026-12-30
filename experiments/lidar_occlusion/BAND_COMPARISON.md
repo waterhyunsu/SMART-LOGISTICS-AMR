@@ -90,6 +90,6 @@ python3 -m experiments.lidar_occlusion.motion_replay "$A" "$B" "$C" "$D"
 python3 -m experiments.lidar_occlusion.motion_replay --audit "$build/scan_audit" --profile "$PROFILE" "$A" "$B" "$C" "$D"
 ```
 
-[재생 도구](motion_replay.py)는 stationary_amcl의 스캔과 오도메트리를 기록별로 처리한다. PROFILE이 있을 때만 C++의 동일한 기하 분류를 적용한다. 원본에 광선 시간 간격이 없으면 동시 관측으로 가정한다. 기본 22cm 반경과 라이다 X −6.4cm는 계산 예시다. 998장 원본에서 odom이 앞뒤로 없는 51장을 제외했다. 기둥 보정 전 947장 중 현재 또는 과거 점유 944장, 미관측 3장, 회전 제안 0장이다. 근접 반사가 있었던 734장과 집계 기준이 다르다.
+[재생 도구](motion_replay.py)는 stationary_amcl의 스캔과 오도메트리를 기록별로 처리한다. 12월 30일 수정 후 PROFILE은 시야를 좁히는 데만 쓴다. C++ 기하 일치점 수는 `profile_matches`로 집계하고 점유 판정에는 원본을 그대로 사용한다. C++ 분리 결과 자체는 `--scan-only`로 대조한다. 원본에 광선 시간 간격이 없으면 동시 관측으로 가정한다. 기본 22cm 반경과 라이다 X −6.4cm는 계산 예시다. 998장 원본에서 odom이 앞뒤로 없는 51장을 제외했다. 기둥 보정 전 947장 중 현재 또는 과거 점유 944장, 미관측 3장, 회전 제안 0장이다. 근접 반사가 있었던 734장과 집계 기준이 다르다.
 
 실차 기본 /scan은 그대로다. 현장 반영 시 두 출력의 발행자와 시각, 실제 외곽, /moveit/observed_occupancy와의 일치 및 연속 갱신을 확인한다. 장애물용 출력만 Nav2의 공간 지우기에 연결하거나 시야용 출력만 장애물 입력으로 쓰지 않는다. 정지 근거와 나머지 [현장 조건](../../docs/FIELD_STATUS.md)을 충족한 뒤 F75, 정지 확인 후 별도 HOME 순서다.

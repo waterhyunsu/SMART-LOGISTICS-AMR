@@ -1,6 +1,6 @@
 """Jazzy messages and fake futures. No ROS context, node, or device traffic."""
 from concurrent.futures import Future
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 import math
 from types import SimpleNamespace
 import unittest
@@ -77,6 +77,86 @@ class Navigation(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.transport.send(POINT)
         self.client.send_goal_async.assert_called_once()
+
+    def test_snapshot_does_not_dispatch_or_consume_an_admission(self):
+        snap = self.transport.snapshot()
+        self.assertEqual(snap, nav.TransportSnapshot(None, None, 'idle', False, False))
+        self.client.server_is_ready.assert_not_called()
+        self.node.get_publishers_info_by_topic.assert_not_called()
+        with self.assertRaises(FrozenInstanceError):
+            snap.state = 'active'
+        self.assertIsNone(self.transport.send(POINT, goal_id=GID, admit=lambda: False))
+        self.assertEqual(self.transport.snapshot(), replace(snap, status_gid=bytes([7])))
+        self.client.send_goal_async.assert_not_called()
+
+    def test_snapshot_never_polls_ready_futures_or_equates_a_result_with_idle(self):
+        self.pending()
+        pending = nav.TransportSnapshot(GID, bytes([7]), 'pending', True, True)
+        self.accept.set_result(self.handle)
+        self.assertEqual(self.transport.snapshot(), pending)
+        self.handle.get_result_async.assert_not_called()
+        self.assertEqual(self.transport.poll(), 'active')
+        active = replace(pending, state='active', pending_dispatch=False)
+        self.finish(GoalStatus.STATUS_SUCCEEDED)
+        self.assertEqual(self.transport.snapshot(), active)
+        self.assertEqual(self.transport.poll(), 'succeeded')
+        result = replace(active, state='succeeded', outstanding=False)
+        self.assertEqual(self.transport.snapshot(), result)
+        self.assertIsNone(self.transport.send(POINT, goal_id='be'*16, admit=lambda: False))
+        self.assertEqual(self.transport.snapshot(), result)
+        self.client.send_goal_async.assert_called_once()
+
+    def test_snapshot_separates_cancel_wait_from_unanswered_dispatch(self):
+        self.pending()
+        self.transport.cancel()
+        waiting = nav.TransportSnapshot(GID, bytes([7]), 'canceling', True, True)
+        self.assertEqual(self.transport.snapshot(), waiting)
+        self.accept.set_result(self.handle)
+        self.assertEqual(self.transport.poll(), 'canceling')
+        self.assertEqual(self.transport.snapshot(), replace(waiting, pending_dispatch=False))
+        self.finish(GoalStatus.STATUS_CANCELED)
+        self.assertEqual(self.transport.poll(), 'canceling')
+        self.assertTrue(self.transport.snapshot().outstanding)
+        self.acknowledge()
+        self.assertEqual(self.transport.poll(), 'canceled')
+        self.assertEqual(self.transport.snapshot(),
+                         nav.TransportSnapshot(GID, bytes([7]), 'canceled', False, False))
+
+    def test_snapshot_keeps_an_unanswered_attempt_after_retirement(self):
+        self.pending()
+        self.transport.retire()
+        self.client.destroy.assert_not_called()
+        uncertain = nav.TransportSnapshot(GID, bytes([7]), 'lost', True, True)
+        self.assertEqual(self.transport.snapshot(), uncertain)
+        self.accept.set_result(self.handle)
+        self.assertEqual(self.transport.snapshot(), uncertain)
+        self.handle.cancel_goal_async.assert_called_once_with()
+
+    def test_retire_removes_completed_client_before_home_on_same_node(self):
+        self.active()
+        self.finish(GoalStatus.STATUS_SUCCEEDED)
+        self.assertEqual(self.transport.poll(), 'succeeded')
+        # Jazzy keeps each action client in the node's waitables until destroy().
+        clients = [self.client]
+        self.client.destroy.side_effect = lambda: clients.remove(self.client)
+        self.transport.retire()
+        self.transport.retire()
+        home_client = Mock()
+        with patch.object(rclpy.action, 'ActionClient', return_value=home_client):
+            home = nav.Nav2Transport(self.node, self.free)
+            clients.append(home_client)
+        self.assertEqual(clients, [home_client])
+        self.assertTrue(home.available())
+        self.assertFalse(self.transport.available())
+        self.assertEqual(self.transport.snapshot().state, 'succeeded')
+        with self.assertRaises(RuntimeError):
+            self.transport.send(POINT)
+
+    def test_retire_idle_client_once(self):
+        self.transport.retire()
+        self.transport.retire()
+        self.client.destroy.assert_called_once_with()
+        self.assertFalse(self.transport.available())
 
     def test_pose_identity_and_no_implicit_second_goal(self):
         self.assertEqual(self.transport.poll(), 'idle')
@@ -236,6 +316,8 @@ class Navigation(unittest.TestCase):
         self.handle.accepted = False
         self.accept.set_result(self.handle)
         self.assertEqual(self.transport.poll(), 'rejected')
+        self.assertEqual(self.transport.snapshot(),
+                         nav.TransportSnapshot(GID, bytes([7]), 'rejected', False, False))
         self.handle.get_result_async.assert_not_called()
 
     def test_wrong_uuid_never_cancels_foreign_goal(self):
@@ -308,6 +390,8 @@ class Navigation(unittest.TestCase):
     def test_send_exception_never_retries(self):
         self.client.send_goal_async.side_effect = RuntimeError()
         self.assertEqual(self.transport.send(POINT, goal_id=GID), GID)
+        self.assertEqual(self.transport.snapshot(),
+                         nav.TransportSnapshot(GID, bytes([7]), 'lost', True, True))
         self.lost()
 
     def test_result_lost(self):
@@ -320,6 +404,8 @@ class Navigation(unittest.TestCase):
         self.active()
         self.finish(GoalStatus.STATUS_ABORTED, 1)
         self.assertEqual(self.transport.poll(), 'aborted')
+        self.assertEqual(self.transport.snapshot(),
+                         nav.TransportSnapshot(GID, bytes([7]), 'aborted', False, False))
 
     def test_status_success_with_error_code_is_not_success(self):
         self.active()

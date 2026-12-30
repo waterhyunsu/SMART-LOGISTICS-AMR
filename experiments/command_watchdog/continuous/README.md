@@ -6,7 +6,7 @@
 
 ## 모터 감시 버전 재개
 
-12월 29일 [설치된 보드 버전과 다음 시험](../../../docs/FIELD_STATUS.md)을 확인한다. OpenCR은 다시 설치하지 않는다. 기체에서 [별도 빌드](live/build_motor_timer.sh)하면 새 비공개 폴더에 `field_owner`와 컴파일 확인용 `live_sdk_bridge`만 만든다. 두 대상에만 `MOVEIT_MOTOR_TIMER`를 정의한다. 기본 v5와 시스템 설정은 유지한다. 빌드 확인은 보드와 ROS 그래프를 열지 않는다.
+12월 30일 [설치된 보드 버전과 다음 시험](../../../docs/FIELD_STATUS.md)을 확인한다. OpenCR은 다시 설치하지 않는다. 기체에서 [별도 빌드](live/build_motor_timer.sh)하면 새 비공개 폴더에 `field_owner`와 컴파일 확인용 `live_sdk_bridge`만 만든다. 두 대상에만 `MOVEIT_MOTOR_TIMER`를 정의한다. 기본 v5와 시스템 설정은 유지한다. 빌드 확인은 보드와 ROS 그래프를 열지 않는다.
 
 저장소 루트에서 `TB3_SOURCE`에 [검토한 원본](../stage_driver.py)의 `turtlebot3_node` 디렉터리를 지정한다. 기본은 기체의 Jazzy 설치 SDK다. 별도 SDK를 쓸 때만 `DXL_INCLUDE`에 `dynamixel_sdk/`의 상위 경로, `DXL_LIBRARY`에 같은 빌드의 공유 라이브러리 경로를 둘 다 내보낸다. 기체에 UTM 실행 파일을 복사하지 않는다.
 
@@ -20,6 +20,8 @@ FIELD_OWNER=$(bash experiments/command_watchdog/continuous/live/build_motor_time
 출력 `field_owner MOVEIT_MOTOR_TIMER`는 호스트 빌드만 확인한다. 기체의 현재 보드 응답이나 실물 제동은 별도로 확인한다.
 
 ### 기체의 #69 기본 센서와 정지 점검
+
+기체에 일부 디렉터리만 복사할 때는 같은 버전의 `experiments/imu_drift/{ros_node,yaw,parked_bias,travel_bias}.py`도 포함한다. 기체의 LDS-02 드라이버는 CP2102를 직접 선택하므로 `ttyUSB0` 하나와 제품 표시를 확인한 뒤 `ros2 run`으로 실행한다. 기본 브링업과 동시에 실행하지 않는다.
 
 **아래 명령은 현장 A·C 확인 후 기체에서만 실행한다.** 라이다가 회전하고 OpenCR을 읽는다. [기체 설정 기록](../../../docs/TURTLEBOT3_BRINGUP.md)에서 확인한 Waffle Pi·LDS-02 조합을 사용한다. 기체의 `ld08_driver` 작업공간을 불러오고 이번 배선과 포트 소유자를 확인한다. `robot.launch.py`, v5, #68, 별도 보드 점검기 및 기존 센서 프로세스는 모두 꺼 둔다. 다른 계정·서비스의 점유는 `fuser`가 놓칠 수 있다. 포트가 다르거나 소유를 확인할 수 없으면 시작하지 않는다.
 
@@ -43,7 +45,7 @@ python3 -m experiments.command_watchdog.continuous.live.field_sensors --inspect 
 - 주행 중 Nav2가 먼저 0을 보냈을 때 `stopping`은 최초 0 쓰기 응답과 시각을 기록한다. 다음에는 철회와 정지 확인만 허용한다. 정지 확인에는 별도로 새 양륜 표본과 보드 잠금이 필요하다. 일시 정지였어도 자동으로 재출발하지 않는다.
 - [모터 감시 빌드](../board_interlock/FIRMWARE_BUILD.md#버튼-없는-모터-감시-빌드)는 보드 버튼 대신 같은 회차의 요청 번호를 한 번만 돌려준다. 초기에 속도가 먼저 나오거나 승인이 만료되면 중단한다. 재연결과 복귀에는 새 예약·승인이 필요하다.
 
-### F75의 두 시각
+### F75의 관측 시각과 판단 시각
 
 전용 `--supervised-f75`에서는 같은 센서 묶음의 가장 오래된 원본 시각과 새 양륜·감독
 판단 시각을 함께 전달한다. 격자와 AMCL 보정 기준 표본을 포함한 원본은 180ms 미만,
@@ -51,6 +53,8 @@ python3 -m experiments.command_watchdog.continuous.live.field_sensors --inspect 
 동안 새 양륜 관측은 여러 번 들어온다. 이전 스캔의 시각을 갱신하거나 다음 바퀴 표본을
 대신 만들지 않는다. 쓰기 중 어느 쪽이든 기한을 넘기면 차단한다. 이전 단일 시각
 통신은 종전대로 100ms 미만이다. [현장 연결 순서](../../classroom_prep/real_field/README.md#direct-f75)
+
+기체 전용 `--supervised-onboard-f75`에서는 Nav2 상태 요청 시각도 별도로 전달한다. 해당 요청이 100ms에 도달하거나 응답이 비활성이면 새 양륜이나 스캔으로 대신할 수 없다. 이전의 두 시각만 전달하는 패킷은 기체 내부 모드에서 거부한다. 각 구간 종료 시 확실히 끝난 Nav2 클라이언트는 해제하고, 취소 응답이나 결과가 불확실한 목표는 다음 구간의 출발 근거로 쓰지 않는다.
 
 ## 구동부 연결 시험 [초안-팀합의필요]
 

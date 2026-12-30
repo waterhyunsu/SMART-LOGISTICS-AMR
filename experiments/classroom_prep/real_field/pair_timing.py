@@ -156,7 +156,8 @@ def analyze(sensors, clock, *, coverage=False):
         events.append(event)
     extra = dict(clock_report=probes.report, unpaired=unpaired) if coverage else {}
     return dict(diagnostic_only=True, motion_authorized=False, counts=dict(counts), **extra,
-                synthetic_transport_only=sensors.get('synthetic_transport_only') is True,
+                synthetic_transport_only=any(
+                    t.get('synthetic_transport_only') is True for t in (sensors, clock)),
                 faults=dict(faults), exceptions=len(events),
                 bounded=sum(e['pi_minus_pc_ms'] is not None for e in events), events=events)
 

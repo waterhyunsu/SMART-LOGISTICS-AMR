@@ -1,0 +1,56 @@
+--- a/src/turtlebot3/turtlebot3.cpp
++++ b/src/turtlebot3/turtlebot3.cpp
+@@ -323,4 +323,25 @@
+
+ #ifdef MOVEIT_MOTOR_TIMER
++// Only the first regular feedback may resolve an ordinary stop. The old
++// heartbeat cannot be renewed while this observation is outstanding.
++static bool awaiting_stop_feedback()
++{
++  return unconfirmed_stop && zero_transmitted;
++}
++
++static bool stop_feedback_permitted()
++{
++  if (!awaiting_stop_feedback()) return true;
++  enforce_wheel_guard(millis());
++  const uint32_t now = millis();
++  if (ordinary_stop && !wheels_armed && !stopped.linked &&
++      now - heartbeat_at_ms < WHEEL_COMMAND_TIMEOUT_MS &&
++      now - linear_at_ms < WHEEL_COMMAND_TIMEOUT_MS &&
++      now - angular_at_ms < WHEEL_COMMAND_TIMEOUT_MS &&
++      now - zero_transmitted_at < WHEEL_COMMAND_TIMEOUT_MS) return true;
++  fail_wheel_bus(true);
++  return false;
++}
++
+ // Offline Waffle diagnostic only. Read both bytes together at 182.
+ // A | right | left | result (high to low nibbles, bus_stop.hpp enums).
+@@ -627,4 +648,5 @@
+ #ifdef MOVEIT_BUS_TRIAL
+     if (bus_fault.latched()) { service_failed_bus(); return; }
++    if (!stop_feedback_permitted()) return;
+     if (motion_attempted && !wheels_armed && (!ordinary_stop || !get_connection_state_with_motors())) {
+       motion_attempted = false;
+@@ -700,5 +722,5 @@
+ #ifdef MOVEIT_BUS_TRIAL
+       stop_on_lock();
+-      if (bus_fault.latched() || !get_connection_state_with_motors()) return;
++      if (awaiting_stop_feedback() || bus_fault.latched() || !get_connection_state_with_motors()) return;
+ #endif
+       motion_attempted = goal_velocity[VelocityType::LINEAR] != 0 ||
+@@ -824,4 +846,8 @@
+
+   if(millis() - pre_time >= interval_ms){
++    if (!stop_feedback_permitted()) return;
++    // A read in the write's own millisecond cannot confirm the zero.
++    // Leave this slot due without touching the motor bus.
++    if (awaiting_stop_feedback() && millis() == zero_transmitted_at) return;
+     pre_time = millis();
+
+@@ -847,4 +873,5 @@
+         return;
+       }
++      if (!stop_feedback_permitted()) return;
+       const bool active = wheels_armed;
+       observe_wheels(started, pair[0], pair[1]);

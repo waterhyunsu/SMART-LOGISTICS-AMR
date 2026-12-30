@@ -30,15 +30,16 @@ class DeviceWatchdog(LocalWatchdog):
 
     requires_executing = True
 
-    def __init__(self, channel, proof_channel, *, direct=False):
+    def __init__(self, channel, proof_channel, *, direct=False, onboard=False):
         super().__init__(channel, mode='REAL')
         if (proof_channel.family != socket.AF_UNIX or proof_channel.type != socket.SOCK_SEQPACKET
                 or os.path.samestat(os.fstat(channel.fileno()), os.fstat(proof_channel.fileno()))):
             raise ValueError('expected a separate local packet socket for proofs')
         proof_channel.getpeername()
-        if type(direct) is not bool:
+        if type(direct) is not bool or type(onboard) is not bool or (onboard and not direct):
             raise ValueError('expected a fixed proof format')
-        self._direct = direct
+        self._direct, self._onboard = direct, onboard
+        self._lifecycle_ns = None
         self._wheel_ns = None
         self._proof_channel = proof_channel
         self._ticket = self._obs = None
@@ -105,7 +106,7 @@ class DeviceWatchdog(LocalWatchdog):
         try:
             from experiments.command_watchdog.continuous.live import sensor_feed
             if self._sensor_types is None:
-                self._sensor_types = sensor_feed.types()
+                self._sensor_types = sensor_feed.types(f75=self._direct)
                 if self._binding or self._channel.send(b'sensors', socket.MSG_DONTWAIT) != 7:
                     raise ValueError('late or unavailable sensor link')
             return sensor_feed.receive(self._proof_channel, self._sensor_types, callback)
@@ -113,7 +114,12 @@ class DeviceWatchdog(LocalWatchdog):
             self.close()
             raise
 
-    def _in_time(self, stamp, wheel, now):
+    def _in_time(self, stamp, wheel, now, lifecycle_ns):
+        if self._onboard:
+            if type(lifecycle_ns) is not int or not _fresh(lifecycle_ns, now):
+                return False
+        elif lifecycle_ns is not None:
+            return False
         if not self._direct:
             return wheel is None and _fresh(stamp, now)
         # Only the F75 owner supplies the exact acquisition time of the
@@ -122,9 +128,10 @@ class DeviceWatchdog(LocalWatchdog):
                 and source_fresh(now, stamp))
 
     def _current(self, now):
-        return self._obs is not None and self._in_time(_ns(self._obs.stamp), self._wheel_ns, now)
+        return self._obs is not None and self._in_time(
+            _ns(self._obs.stamp), self._wheel_ns, now, self._lifecycle_ns)
 
-    def observe(self, obs, ticket, *, wheel_ns=None):
+    def observe(self, obs, ticket, *, wheel_ns=None, lifecycle_ns=None):
         """Called after all field restrictions, before the same owner.step()."""
         if ticket is None and self._ticket is None:
             return True  # No reservation. No evidence is retained.
@@ -132,7 +139,8 @@ class DeviceWatchdog(LocalWatchdog):
         if (self._channel.fileno() < 0 or type(ticket) is not MockGoal
                 or not _id(ticket.goal_uuid) or type(obs) is not Observation
                 or type(ticket.map_revision) is not str or not ticket.map_revision
-                or not self._in_time(_ns(obs.stamp), wheel_ns, now)
+                or not self._in_time(_ns(obs.stamp), wheel_ns, now, lifecycle_ns)
+                or (self._lifecycle_ns is not None and lifecycle_ns < self._lifecycle_ns)
                 or (self._direct and self._obs is not None and
                     (not self._current(now) or wheel_ns <= self._wheel_ns))
                 or not obs.valid(now / 1e9, ticket.map_revision)
@@ -144,7 +152,7 @@ class DeviceWatchdog(LocalWatchdog):
                 or (obs.goal_id != ticket.goal_uuid and not (
                     obs.goal_id is None and obs.idle() and (not self._live or self._revoked)))):
             return self.close()
-        self._wheel_ns = wheel_ns
+        self._wheel_ns, self._lifecycle_ns = wheel_ns, lifecycle_ns
         self._obs, self._ticket, self._used = obs, ticket, False
         return True
 
@@ -190,6 +198,8 @@ class DeviceWatchdog(LocalWatchdog):
                     return self.close()
                 grant, self._grant_ns, self._granted = self._grant_ns, 0, True
         suffix = f' {self._wheel_ns}' if self._direct else ''
+        if self._onboard:
+            suffix += f' {self._lifecycle_ns}'
         packet = (f'proof {binding.leg.goal_id} {binding.leg.plan_id} {phase} '
                   f'{seq} {stamp} {grant}{suffix}').encode('ascii')
         try:

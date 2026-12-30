@@ -47,15 +47,39 @@ inline PostViews split_scan(const PostLaser & raw, const SelfGeometry & model) {
       raw.ranges.size()*step<355./360.*turn)
     throw std::invalid_argument("invalid scan or geometry");
   PostViews out{raw,raw};
+  // LDS-02 may advertise 0..100 m. Do not let either an under-range
+  // return or a no-return sentinel establish free space.
+  const auto measured=[&](float r) {
+    return r>=.16f && r>=raw.range_min && r<8.f && r<raw.range_max;
+  };
+  const auto flank=[&](size_t i) {
+    const auto r=raw.ranges[i];
+    return measured(r) && r>.30f;
+  };
+  const auto n=raw.ranges.size();
+  const bool wraps=std::abs(n*step-turn)<=2e-6;
+  const auto isolated=[&](size_t i) {
+    return (wraps || (i && i+1<n)) && flank((i+n-1)%n) && flank((i+1)%n);
+  };
+  // Bound the whole endpoint inside a surveyed *interior*. Allow 10 mm
+  // LDS range error and a full angular bin (older drivers truncate).
+  const auto interior=[&](double angle, double r) {
+    const double error=.010+r*step;
+    const double x=r*std::cos(angle), y=r*std::sin(angle);
+    return x-error>model.min_x_m && x+error<model.max_x_m &&
+           y-error>model.min_y_m && y+error<model.max_y_m;
+  };
   bool direct=false;
   const float missing=std::numeric_limits<float>::quiet_NaN();
   for (size_t i=0; i<raw.ranges.size(); ++i) {
     const float r=raw.ranges[i];
     const double angle=raw.angle_min+i*step;
-    const bool valid=r>0 && r>=raw.range_min && r<raw.range_max;
+    const bool valid=measured(r);
+    if (!valid) out.visibility.ranges[i]=missing;
     if (model.occluded(angle)) {
       out.visibility.ranges[i]=missing;
-      if (valid && r<=.30f && model.is_self(angle,r))
+      if (valid && r>.16f && r<=.30f && isolated(i) && interior(angle,r) &&
+          model.is_self(angle,r))
         out.obstacles.ranges[i]=missing;
     } else if (valid) {
       direct=true;

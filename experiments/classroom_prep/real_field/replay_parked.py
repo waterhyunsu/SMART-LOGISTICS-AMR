@@ -5,6 +5,7 @@ source=OFFLINE_REPLAY, real_evidence=false, motion_authorized=false. Standard
 LaserScan and Odometry have no provenance fields. Never overwrite the capture.
 """
 import argparse
+from collections import Counter
 import json
 import math
 import os
@@ -54,6 +55,12 @@ def events(data, early_scan_ms):
     return sorted(queue)
 
 
+def scan_fallbacks(timeline):
+    return dict(Counter(key for _, _, kind, row in timeline if kind == 'scan'
+                        for key in ('frame_id', 'angle_max', 'scan_time', 'time_increment')
+                        if key not in row))
+
+
 def make_messages(kind, row):
     from geometry_msgs.msg import TransformStamped
     from nav_msgs.msg import Odometry
@@ -61,11 +68,17 @@ def make_messages(kind, row):
 
     if kind == 'scan':
         msg = LaserScan()
-        msg.header.frame_id = 'base_scan'
+        # Legacy rows used base_scan, a derived last angle and zero ROS
+        # timing defaults. Do not infer ray timing from the interval between scans.
+        msg.header.frame_id = row.get('frame_id', 'base_scan')
         for key in ('angle_min', 'angle_increment', 'range_min', 'range_max'):
             setattr(msg, key, float(row[key]))
         msg.ranges = [float(r) if r is not None else math.nan for r in row['ranges']]
-        msg.angle_max = msg.angle_min + (len(msg.ranges)-1)*msg.angle_increment
+        msg.angle_max = float(row['angle_max']) if 'angle_max' in row else (
+            msg.angle_min + (len(msg.ranges)-1)*msg.angle_increment)
+        for key in ('scan_time', 'time_increment'):
+            if key in row:
+                setattr(msg, key, float(row[key]))
         return msg, None
     _, x, y, yaw = row
     msg, tf = Odometry(), TransformStamped()
@@ -101,7 +114,8 @@ def main():
     timeline = events(json.loads(args.capture.read_text()), args.early_scan_ms)
     print('OFFLINE_REPLAY real_evidence=false motion_authorized=false',
           'events=', len(timeline), 'span_s=', timeline[-1][1]/1e9,
-          'early_scan_ms=', args.early_scan_ms, flush=True)
+          'early_scan_ms=', args.early_scan_ms,
+          'legacy_scan_fallbacks=', scan_fallbacks(timeline), flush=True)
 
     import rclpy
     from nav_msgs.msg import Odometry

@@ -96,11 +96,17 @@ def test_read_frame_cannot_change_the_owners_paired_odometry():
     from .direct_owner import _supervision
     original = messages(WALL)['/odom']
     gid = SOURCES['/odom']
-    def observe(context):
+    from .test_navigation import initial_observation
+    from .field_sensors import SensorSnapshot
+    from .nav2_transport import TransportSnapshot
+    from dataclasses import replace
+    def observe(context, *, sensors, dispatch):
         assert context[0] is None
         context[1].pose.pose.position.x = 9.
-        return SimpleNamespace(odom_gid=gid), None
-    _supervision(observe, (None, original, gid))
+        return replace(initial_observation(4., 'map', (0., 0., 0.)), odom_gid=gid), None
+    _supervision(observe, (None, original, gid),
+                 SensorSnapshot(3.9, 3.98, 11.7, 0, True, gid),
+                 TransportSnapshot(None, None, 'idle', False, False))
     assert original.pose.pose.position.x == 0.
 
 
@@ -131,3 +137,132 @@ def test_amcl_must_match_an_original_scan_after_attach(live):
     with pytest.raises(ValueError, match='original scan'):
         feed.receive(AMCL, pose, POSE_GID, 1)
     assert not feed.poses
+
+
+def test_matching_shadow_source_and_stamp_required(live):
+    from .direct_feed import VIEW
+    from .test_navigation import initial_observation
+    from dataclasses import replace
+    from copy import deepcopy
+    from math import nan, tau
+    feed, endpoints, *_ = live
+    gid = b'v'*16
+    endpoints[VIEW] = SimpleNamespace(node_name='moveit_post_scan', node_namespace='/',
+                                     endpoint_gid=gid, topic_type='sensor_msgs/msg/LaserScan')
+    raw = b'r'*16
+    endpoints['/moveit/scan_raw'] = SimpleNamespace(
+        node_name='ld08_driver', node_namespace='/', endpoint_gid=raw,
+        topic_type='sensor_msgs/msg/LaserScan')
+    feed.track_posts(gid, raw_gid=raw, offset_m=(-.064, 0.), radius_m=.22)
+    obs = initial_observation(4., 'map', (0., 0., 0.))
+    body = messages(WALL+10*MS)['/scan']
+    body.angle_min = 0.
+    body.angle_increment = tau/360
+    body.angle_max = 359*tau/360
+    body.time_increment = 0.
+    body.ranges = [2.]*360
+    body.intensities = []
+    def wheel(dt):
+        sample = messages(WALL+dt*MS)['/odom']
+        feed.paired(sample, SOURCES['/odom'], 4.)
+    wheel(1)
+    feed.scanned(body)
+    wheel(25)
+    assert not feed.restrict_posts(obs).clearance
+    with pytest.raises(ValueError):
+        feed.receive(VIEW, body, b'x'*16, 1)
+    feed.receive(VIEW, deepcopy(body), gid, 1)
+    # LD08 reports angle bins. Even a zero increment cannot prove simultaneity.
+    assert not feed.restrict_posts(obs).clearance
+    assert feed.used_scan == WALL+10*MS
+    assert not feed.restrict_posts(replace(obs, clearance=False)).clearance
+    masked = deepcopy(body)
+    masked.header.stamp.nanosec += 10*MS
+    masked.ranges[20] = .25
+    feed.scanned(masked)
+    assert not feed.restrict_posts(obs).clearance
+    view = deepcopy(masked)
+    view.ranges[20] = nan
+    feed.receive(VIEW, view, gid, 2)
+    verdict = feed.restrict_posts(obs)
+    assert not verdict.clearance and verdict.raw_near_hits == 1
+
+    endpoints['/moveit/scan_raw'].endpoint_gid = b'q'*16
+    masked.header.stamp.nanosec += 5*MS
+    with pytest.raises(ValueError, match='raw LiDAR'):
+        feed.receive(VIEW, masked, gid, 3)
+
+
+def test_direct_owner_context_charges_dispatch_and_real_sensor_veto():
+    from .direct_owner import _supervision
+    from .field_sensors import SensorSnapshot
+    from .nav2_transport import TransportSnapshot
+    from .test_navigation import initial_observation
+    from dataclasses import replace
+
+    gid = SOURCES['/odom']
+    target = 'a'*32
+    data = SensorSnapshot(3.88, 3.99, 11.42, 1, False, gid)
+    waiting = TransportSnapshot(None, b's'*16, 'idle', False, False)
+    sending = TransportSnapshot(target, b's'*16, 'pending', True, True)
+    context = target, messages(WALL)['/odom'], gid
+    obs = replace(initial_observation(4., 'map', (0., 0., 0.)), odom_gid=gid)
+    def read(ctx, *, sensors, dispatch):
+        assert ctx[0] == target and sensors == data
+        return replace(obs, goal_id=dispatch.goal_id), None
+
+    # Reserving a plan is not a goal submission. Incoming vetoes survive.
+    out, _ = _supervision(read, context, data, waiting)
+    # Only the verified LiveSensors.restrict path combines hardware values.
+    assert out == obs
+    bad = replace(obs, raw_near_hits=-1, voltage=13.5)
+    raw, _ = _supervision(lambda *_, **kw: (bad, None), context, data, waiting)
+    assert raw.voltage == 13.5 and raw.raw_near_hits == -1
+    out, _ = _supervision(read, context, data, sending)
+    assert out.goal_id == target and not out.no_pending_dispatch and not out.no_active_goal
+    with pytest.raises(ValueError, match='dispatch'):
+        _supervision(read, context, data, replace(sending, goal_id='b'*32))
+    with pytest.raises(ValueError, match='dispatch'):
+        _supervision(read, context, data, replace(sending, state='lost'))
+    with pytest.raises(ValueError, match='odometry'):
+        _supervision(read, context, replace(data, odom_gid=b'x'*16), sending)
+    with pytest.raises(ValueError, match='dispatch'):
+        _supervision(lambda *_, **kw: (obs, None), context, data, sending)
+
+
+@pytest.mark.parametrize('delay_ms', [1, 101])
+def test_waiting_for_odometry_cannot_turn_ld08_bins_into_timed_rays(live, monkeypatch, delay_ms):
+    from copy import deepcopy
+    import math
+    from . import direct_feed
+    from .test_navigation import initial_observation
+
+    feed, *_ = live
+    feed.track_posts(b'v'*16, raw_gid=b'r'*16, offset_m=(-.064, 0.), radius_m=.22)
+    t = 1_798_600_000_000_000_000
+    body = messages(t)['/scan']
+    body.time_increment = .000438
+    body.angle_min, body.angle_increment = 0., math.tau/228
+    body.angle_max = body.angle_increment*227
+    body.ranges, body.intensities = [2.]*228, []
+    end = t + 100*MS  # Beyond the nominal 99.426 ms scan.
+    monkeypatch.setattr(direct_feed, 'time', SimpleNamespace(time_ns=lambda: t+delay_ms*MS))
+    feed.scanned(body)
+    feed.views.append(deepcopy(body))
+    obs = initial_observation(4., 'map', (0., 0., 0.))
+    for when in (t-MS, t+MS):
+        feed.paired(messages(when)['/odom'], SOURCES['/odom'], 4.)
+    assert not feed.restrict_posts(obs).clearance
+    monkeypatch.setattr(direct_feed, 'time', SimpleNamespace(time_ns=lambda: end+MS))
+    feed.paired(messages(end)['/odom'], SOURCES['/odom'], 4.)
+    assert not feed.restrict_posts(obs).clearance
+    assert feed.used_scan == t
+    assert not feed.posts.fusion.frames
+
+
+def test_raw_feed_without_relay_keeps_independent_verdict(live):
+    from .test_navigation import initial_observation
+
+    feed, *_ = live
+    obs = initial_observation(4., 'map', (0., 0., 0.))
+    assert feed.restrict_posts(obs) is obs

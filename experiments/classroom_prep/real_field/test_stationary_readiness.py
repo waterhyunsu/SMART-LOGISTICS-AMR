@@ -27,8 +27,9 @@ def observation(tmp_path, monkeypatch):
     run.path, run.hashes = tmp_path/'synthetic', ['map']
     run.seed, run.hypotheses = (0., 0., 0.), []
     run.map_seen = run.seed_sent = True
+    run.params({'ros__parameters': {}})
     run.tf = Mock()
-    transform = run.tf.lookup_transform.return_value.transform
+    transform = run.tf.lookup_transform_full.return_value.transform
     transform.translation = SimpleNamespace(x=0., y=0., z=0.)
     transform.rotation = SimpleNamespace(x=0., y=0., z=0., w=1.)
     monkeypatch.setattr(loc, 'raster', lambda path: (run.hashes, (), []))
@@ -114,6 +115,38 @@ def test_drain_scans_are_preserved_without_queuing_new_work(observation):
     assert [c.args[0]-START for c in run.window.push.call_args_list] == [5000*MS, 18999*MS]
 
 
+@pytest.mark.parametrize('tolerance_s', [0., .5, 1.])
+def test_amcl_comparison_uses_matching_map_correction_and_measured_odom(observation, tolerance_s):
+    tf2 = pytest.importorskip('tf2_ros')
+    from geometry_msgs.msg import TransformStamped
+    from rclpy.time import Time
+
+    run, timing = observation
+    run.params({'ros__parameters': {'transform_tolerance': tolerance_s}})
+    run.tf = tf2.Buffer()
+    stamp = run.poses[-1]['stamp_ns']
+
+    def transform(parent, child, when, x):
+        msg = TransformStamped()
+        msg.header.frame_id, msg.child_frame_id = parent, child
+        msg.header.stamp = Time(nanoseconds=when).to_msg()
+        msg.transform.translation.x = x
+        msg.transform.rotation.w = 1.
+        run.tf.set_transform(msg, 'test')
+
+    # The latest AMCL correction cancels odometry at the scan timestamp.
+    # The previous map correction must not be compared with this estimate.
+    if tolerance_s:
+        transform('map', 'odom', stamp, -.09)
+    transform('map', 'odom', stamp + round(tolerance_s*1e9), -.10)
+    transform('odom', 'base_footprint', stamp, .10)
+    assert run.finish([], timing)
+    record = json.loads((run.directory/'localization.json').read_text())
+    assert record['diagnostics']['map_to_odom_stamp_ns'] == stamp + round(tolerance_s*1e9)
+    assert record['diagnostics']['tf_distance_m'] == pytest.approx(0.)
+    assert record['tf_pose'] == pytest.approx([0., 0., 0.])
+
+
 def test_position_and_clock_are_not_interchangeable(observation):
     run, timing = observation
     run.poses[-2]['variance'][1] = .004
@@ -141,9 +174,10 @@ def test_replay_only_cell_centres(observation, model):
     assert base == dict(ros__parameters=dict(laser_model_type='likelihood_field'))
 
 
-def test_only_validated_map_copy_is_shifted(observation):
+@pytest.mark.parametrize("parked", [True, False])
+def test_only_validated_map_copy_is_shifted(observation, parked):
     run, _ = observation
-    run.replay = run.centered = True
+    run.replay, run.parked_alignment, run.centered = not parked, parked, True
     run.source = Mock()
     run.centres = Mock()
     p = SimpleNamespace(x=1., y=-1., z=0.)
@@ -243,3 +277,115 @@ def test_jazzy_covariance_array_produces_serializable_diagnostics(observation):
         msg.header.stamp.sec = sec
         run.pose(msg)
     assert loc.convergence(run.seed, run.poses)['xy_variance_max_m2'] == .001
+
+
+def test_parked_alignment_requires_consistent_independent_windows(observation):
+    run, _ = observation
+    run.seed_sent = False
+    run.geometry = (149, 125, 0., 0., .05)
+    run.hypotheses = [[dict(x=0., y=0., yaw=0.)], [dict(x=.04, y=.0, yaw=.0)]]
+    with pytest.raises(ValueError, match='windows'):
+        run.align_parked()
+    assert not run.centered
+    assert run.prior_std() == (.15, loc.math.radians(12))
+    run.hypotheses[1][0]['x'] = .00625
+    run.align_parked()
+    assert run.prior_std() == pytest.approx((.075, loc.math.radians(6)))
+    params = run.params({'ros__parameters': {}})['amcl']['ros__parameters']
+    assert params['map_topic'] == run.CENTER_MAP != '/map'
+    assert params['max_particles'] == 8000
+    fast = run.params({'ros__parameters': {}}, f75_refresh=True)['amcl']['ros__parameters']
+    assert (fast['min_particles'], fast['max_particles'], fast['max_beams']) == (1500, 2000, 57)
+    assert fast['sigma_hit'] == .2 and params['sigma_hit'] == .075
+    assert run.parked_budget['sigma_hit'] == .2
+    assert fast['map_topic'] == run.CENTER_MAP
+    assert params['laser_model_type'] == 'likelihood_field'
+    assert run.seed == (0., 0., 0.)
+    assert not run.replay
+    run.replay_model = 'beam'
+    with pytest.raises(ValueError):
+        run.params({'ros__parameters': {}})
+
+
+def test_f75_refresh_only_after_matching_pose_and_no_second_client(observation, monkeypatch):
+    from contextlib import ExitStack
+    from geometry_msgs.msg import PoseWithCovarianceStamped
+    from rclpy.time import Time
+    from sensor_msgs.msg import LaserScan
+
+    run, timing = observation
+    run.poses.clear()
+    run.source, run.prior_end = Mock(), START - 1
+    run.parked_alignment = run.centered = True
+    run.geometry = (100, 100, 0., 0., .05)
+    node = Mock()
+    node.resolve_topic_name.side_effect = lambda topic: topic
+    now = START + 6_000*MS
+    monkeypatch.setattr(loc, 'time', SimpleNamespace(time_ns=lambda: now,
+                                                   monotonic_ns=lambda: now - START))
+    pose = PoseWithCovarianceStamped()
+    pose.header.frame_id = 'map'
+    pose.pose.pose.orientation.w = 1.
+    with ExitStack() as stack:
+        run.refresh_stack = stack
+        run.attach(node, run.tf)
+        run.next_update = 0
+        pose.header.stamp = Time(nanoseconds=now).to_msg()
+        with pytest.raises(ValueError, match='forwarded scan'):
+            run.pose(pose)
+        node.create_client.assert_not_called()
+        for i in range(6):
+            scan = LaserScan()
+            stamp = START + (6000+i*100)*MS
+            scan.header.stamp = Time(nanoseconds=stamp).to_msg()
+            now = stamp + 10*MS
+            run.window.push(stamp, scan)
+            run.window.drain(lambda _: True, run._deliver)
+            run.aligned.publish.assert_called_with(scan)
+            if i == 0:
+                node.create_client.assert_not_called()
+            if i == 2:
+                continue
+            pose.header.stamp = scan.header.stamp
+            run.pose(pose)
+        node.create_client.assert_called_once()
+        assert [c.args[0] for c in node.create_timer.call_args_list] == [.005, .05]
+        node.create_client.return_value.call_async.assert_not_called()
+        assert run.finish([], timing) is False
+    node.destroy_timer.assert_called_once()
+    node.destroy_client.assert_called_once()
+    data = json.loads((run.directory/'localization.json').read_text())
+    stats = data['diagnostics']['f75_refresh']
+    assert (stats['forwarded'], stats['poses'], stats['missing']) == (6, 5, 1)
+    assert stats['max_source_gap_ms'] == stats['max_receive_gap_ms'] == 200.
+    assert stats['max_age_ms'] == 10. and stats['expired_before_next'] == 1
+    assert not data['diagnostics']['time_ready']
+    assert data['motion_authorized'] is False
+
+
+def test_default_refresh_uses_only_the_original_client(observation, monkeypatch):
+    from sensor_msgs.msg import LaserScan
+    from rclpy.time import Time
+    run, _ = observation
+    node = Mock()
+    run.attach(node, run.tf)
+    run.next_update = START
+    run.pending = None
+    monkeypatch.setattr(loc, 'time', SimpleNamespace(time_ns=lambda: START))
+    scan = LaserScan()
+    scan.header.stamp = Time(nanoseconds=START).to_msg()
+    run._deliver(scan)
+    assert run.next_update == START + 900*MS
+    node.create_client.return_value.call_async.assert_called_once()
+    node.create_timer.assert_called_once_with(.005, run._flush)
+
+
+def test_refresh_expiry_uses_sensor_age_plus_time_held(observation):
+    run, _ = observation
+    run.forwarded = {START, START + 100*MS}
+    run.poses = [
+        dict(stamp_ns=t, received_ns=t+80*MS, received_mono_ns=t-10*MS)
+        for t in sorted(run.forwarded)]
+    stats = run._refresh_report()
+    assert stats['missing'] == stats['age_ge_180ms'] == 0
+    assert stats['expired_before_next'] == 1

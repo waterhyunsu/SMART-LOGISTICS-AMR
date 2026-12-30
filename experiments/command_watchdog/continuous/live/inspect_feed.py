@@ -69,9 +69,14 @@ def prepare_codecs():
 
 
 def inspect(binary, *peers, audit=None):
-    kinds = prepare_codecs()
     if audit is None:
         audit = Audit()
+    capture(binary, *peers, audit=audit)
+    return summarize(audit, bool(peers))
+
+
+def capture(binary, *peers, audit):
+    kinds = prepare_codecs()
     if Path(binary).name not in ('field_owner', 'field_owner_pty'):
         raise ValueError('unexpected inspector')
     args = [binary, '--inspect-feed']
@@ -96,9 +101,12 @@ def inspect(binary, *peers, audit=None):
         finally:
             if child.poll() is None:
                 child.terminate()  # --inspect-feed has no motion or control interface
+
+
+def summarize(audit, paired):
     result = audit.summary()
-    if peers:
-        # Avoid signal processing and additional disk I/O on the read deadline.
+    if paired:
+        # Process the saved scans only after the sensor children have stopped.
         from experiments.lidar_occlusion.stationary_posts import report
         result['visibility'] = report(audit.scans)
     return result

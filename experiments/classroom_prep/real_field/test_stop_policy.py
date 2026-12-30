@@ -83,3 +83,136 @@ def test_missing_current_drive_or_two_blank_configs_never_match(reviewed):
         obs = observed().with_stop_evidence(current, replace(evidence, drive=unknown))
         assert obs.stop_blockers() == ('drive_unverified',)
         assert not obs.valid(10., 'v')
+
+
+@pytest.fixture
+def reports(tmp_path):
+    from hashlib import sha256
+
+    paths, hashes = {}, {}
+    for key in ('brake_report', 'command_loss_report', 'board_loss_report', 'reconnect_report'):
+        data = b'unit-test\x00' + key.encode() + b'\r\n'
+        paths[key] = tmp_path / key
+        paths[key].write_bytes(data)
+        hashes[key] = sha256(data).hexdigest()
+    return paths, hashes
+
+
+@pytest.mark.parametrize('combined', [False, True])
+def test_reviewed_files_are_checked_by_case(reviewed, reports, combined):
+    from .stop_policy import reviewed_stop_evidence
+
+    drive, example = reviewed
+    paths, hashes = reports
+    if combined:
+        paths = dict.fromkeys(paths, str(paths['brake_report']))
+        hashes = dict.fromkeys(hashes, hashes['brake_report'])
+    result = reviewed_stop_evidence(drive, approved_sha256=hashes, report_paths=paths)
+    assert result == replace(example, **hashes)
+    assert not observed().with_stop_evidence(drive, result).stop_blockers()
+
+
+@pytest.mark.parametrize('by_case', [False, True])
+def test_shared_report_is_read_once_per_review(reviewed, reports, monkeypatch, by_case):
+    from . import stop_policy
+
+    drive, example = reviewed
+    paths, hashes = reports
+    report = paths['brake_report']
+    sources = dict.fromkeys(paths, str(report)) if by_case else report
+    approved = dict.fromkeys(hashes, hashes['brake_report'])
+    reads = []
+    digest = stop_policy.file_digest
+
+    def count_reads(stream, algorithm):
+        reads.append(stream.name)
+        return digest(stream, algorithm)
+
+    monkeypatch.setattr(stop_policy, 'file_digest', count_reads)
+    result = stop_policy.reviewed_stop_evidence(
+        drive, approved_sha256=approved, report_paths=sources)
+    assert result == replace(example, **approved)
+    assert reads == [str(report)]
+    report.write_bytes(b'changed')
+    with pytest.raises(ValueError, match='changed brake_report'):
+        stop_policy.reviewed_stop_evidence(drive, approved_sha256=approved, report_paths=sources)
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_shared_file_still_requires_every_reviewed_case(reviewed, reports, missing):
+    from .stop_policy import reviewed_stop_evidence
+
+    drive, _ = reviewed
+    paths, hashes = reports
+    approved = dict.fromkeys(hashes, hashes['brake_report'])
+    if missing:
+        del approved['reconnect_report']
+    else:
+        approved['reconnect_report'] = hashes['reconnect_report']
+    with pytest.raises(ValueError, match='reconnect_report'):
+        reviewed_stop_evidence(
+            drive, approved_sha256=approved, report_paths=str(paths['brake_report']))
+
+
+@pytest.mark.parametrize('problem', [
+    'incomplete_drive', 'missing_hash', 'missing_path', 'unknown_case', 'wrong_case',
+    'invalid_hash', 'invalid_path', 'changed', 'removed', 'empty', 'directory',
+])
+def test_reviewed_files_reject_incomplete_or_changed_inputs(reviewed, reports, problem):
+    from hashlib import sha256
+    from .stop_policy import reviewed_stop_evidence
+
+    drive, _ = reviewed
+    paths, hashes = reports
+    if problem == 'incomplete_drive':
+        drive = replace(drive, host_sha256='')
+    elif problem == 'missing_hash':
+        del hashes['board_loss_report']
+    elif problem == 'missing_path':
+        del paths['reconnect_report']
+    elif problem == 'unknown_case':
+        hashes['other'] = hashes['brake_report']
+        paths['other'] = paths['brake_report']
+    elif problem == 'wrong_case':
+        paths['command_loss_report'] = paths['board_loss_report']
+    elif problem == 'invalid_hash':
+        hashes['reconnect_report'] = True
+    elif problem == 'invalid_path':
+        paths['board_loss_report'] = None
+    elif problem == 'changed':
+        paths['reconnect_report'].write_bytes(b'changed')
+    elif problem == 'removed':
+        paths['brake_report'].unlink()
+    elif problem == 'empty':
+        paths['board_loss_report'].write_bytes(b'')
+        hashes['board_loss_report'] = sha256(b'').hexdigest()
+    elif problem == 'directory':
+        paths['brake_report'] = paths['brake_report'].parent
+    with pytest.raises(ValueError):
+        reviewed_stop_evidence(drive, approved_sha256=hashes, report_paths=paths)
+
+
+@pytest.mark.parametrize('binary, profile', [
+    (None, '2' * 64), ('1' * 64, None), ('1' * 64, '1' * 64),
+    ('invalid', '2' * 64), ('1' * 64, True), ('', ''),
+])
+def test_post_filter_requires_distinct_binary_and_profile(reviewed, binary, profile):
+    drive, evidence = reviewed
+    incomplete = replace(drive, post_filter_sha256=binary, body_profile_sha256=profile)
+    assert not incomplete.complete()
+    obs = observed().with_stop_evidence(incomplete, replace(evidence, drive=incomplete))
+    assert obs.stop_blockers() == ('drive_unverified',)
+
+
+def test_post_filter_evidence_is_bound_to_exact_pair(reviewed, reports):
+    from .stop_policy import reviewed_stop_evidence
+
+    base, unfiltered = reviewed
+    drive = replace(base, post_filter_sha256='1' * 64, body_profile_sha256='2' * 64)
+    paths, hashes = reports
+    filtered = reviewed_stop_evidence(drive, approved_sha256=hashes, report_paths=paths)
+    assert not observed().with_stop_evidence(drive, filtered).stop_blockers()
+    assert observed().with_stop_evidence(drive, unfiltered).stop_blockers() == ('drive_mismatch',)
+    for current in (base, replace(drive, post_filter_sha256='3' * 64),
+                    replace(drive, body_profile_sha256='4' * 64)):
+        assert observed().with_stop_evidence(current, filtered).stop_blockers() == ('drive_mismatch',)

@@ -217,7 +217,7 @@ def sdk_build(tmp_path_factory):
     stage(Path(os.environ['TB3_SOURCE']), driver)
     if os.getenv('MOVEIT_TEST_JAZZY_SDK') == '1':
         # Use the robot's installed Jazzy SDK with a synthetic PTY only.
-        sdk = Path('/opt/ros/jazzy')
+        sdk = Path(os.environ.get('MOVEIT_JAZZY_SDK_PREFIX', '/opt/ros/jazzy'))
         library = [sdk/'lib/libdynamixel_sdk.so']
     else:
         sdk = Path(os.environ['DXL_CPP']).resolve()

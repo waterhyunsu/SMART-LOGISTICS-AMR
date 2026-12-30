@@ -177,14 +177,15 @@ def test_operator_needs_new_board_prompt_for_each_goal():
     console.request.assert_called_once_with('F75')
 
 
-def test_no_automatic_approval_on_reconnect():
+@pytest.mark.parametrize('options', [{}, {'wifi_clock': True}])
+def test_no_automatic_approval_on_reconnect(options):
     from unittest.mock import Mock
     from .direct_owner import Operator, run_leg
 
     with pytest.raises(ValueError, match='brake_unverified'):
         run_leg(None, None, None, 'HOME', directory=None, drive=None, evidence=None,
                 peer_gids=None, pose_gid=None, grid_gid=None, planner_gid=None,
-                planner_status_gid=None, echo_gid=None, read_frame=None)
+                planner_status_gid=None, echo_gid=None, read_frame=None, **options)
     r, console, terminal = Mock(), Mock(), Mock()
     operator = Operator(r, console, terminal, 'HOME')
     operator.proposal = Mock()
@@ -278,3 +279,93 @@ def test_runtime_rejects_unprompted_direct_approval():
     with pytest.raises(ValueError, match='held'):
         r.approve_motor(GOAL, PLAN)
     r._device.approve_motor.assert_not_called()
+
+
+def test_post_relay_matches_reviewed_files(tmp_path):
+    from dataclasses import replace
+    from hashlib import sha256
+    from pathlib import Path
+    from .direct_owner import _post_relay
+    from .stop_policy import DriveConfig
+
+    drive = DriveConfig('test', '1'*64, '2'*64, '3'*64)
+    files = tmp_path/'post_scan', tmp_path/'profile'
+    for path in files:
+        path.write_bytes(path.name.encode())
+        path.chmod(0o600)
+    with _post_relay(drive, None) as value:
+        assert value is None
+    with pytest.raises(ValueError, match='unreviewed'):
+        with _post_relay(drive, files):
+            pytest.fail()
+    reviewed = replace(drive, post_filter_sha256=sha256(files[0].read_bytes()).hexdigest(),
+                       body_profile_sha256=sha256(files[1].read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match='missing reviewed'):
+        with _post_relay(reviewed, None):
+            pytest.fail()
+    with _post_relay(reviewed, files) as fds:
+        assert [Path(f'/proc/self/fd/{fd}').read_bytes() for fd in fds] == [b'post_scan', b'profile']
+    files[1].write_bytes(b'changed')
+    with pytest.raises(ValueError, match='digest mismatch'):
+        with _post_relay(reviewed, files):
+            pytest.fail()
+
+
+@pytest.mark.parametrize('cleared_before_result', [False, True])
+def test_shadow_only_allows_locked_preview_never_grant(archive, monkeypatch, tmp_path,
+                                                       cleared_before_result):
+    from dataclasses import replace
+    from unittest.mock import Mock
+    from . import test_field_runtime as rig
+    from .direct_owner import Operator
+    from .navigation import NavigationError
+
+    pair = capture(archive)
+    r = Stand()
+    r.revision = pair.revision
+    monkeypatch.setattr(runtime, 'time', SimpleNamespace(monotonic_ns=r.ns, time_ns=r.ns))
+    monkeypatch.setattr(runtime, 'Nav2Transport', lambda *a: r.nav)
+    monkeypatch.setattr(rig, 'grid', raw_grid)
+    with runtime.control_session(
+            r.node, r, pair, r.revision, directory=tmp_path, radius_m=.22,
+            sensor_gids=SOURCES, grid_gid=GRID, planner_gid=PLANNER) as (r.live, direct):
+        owner = r.live.owner
+        terminal = Mock()
+        operator = Operator(r.live, direct, terminal, 'F75')
+        planner = r.live._planner = Mock()
+        for veto in (dict(supervised=False), dict(no_active_goal=False),
+                     dict(raw_near_hits=1), dict(stopped=False), dict(brake_verified=None),
+                     dict(localized=False), dict(comm_loss_verified=False), dict(voltage=11.19)):
+            r.update()
+            r.live.step(replace(r.obs, clearance=False, **veto))
+            assert not owner.can_preview('F75')
+        r.update()
+        r.live.step(replace(r.obs, clearance=False))
+        assert owner.can_preview('F75') and not owner.can_preview('HOME')
+        assert not owner.can_plan('F75') and not owner.context()['ready']
+        operator.poll()
+        planner.begin.assert_called_once()
+        proposal = direct.pending()
+        msg = r.stamp(path())
+        for point, x in zip(msg.poses, (0., .75)):
+            r.stamp(point)
+            point.pose.position.x = x
+        planner.poll.return_value = SimpleNamespace(proposal=proposal, path=msg)
+        with pytest.raises(NavigationError):
+            owner.grant(proposal.command_id, 'F75')
+        if cleared_before_result:
+            r.update()
+            r.live.step(r.obs)
+            assert owner.can_plan('F75')
+        with pytest.raises(RuntimeError, match='0.75'):
+            operator.poll()
+        terminal.confirm.assert_not_called()
+        r.update()
+        r.live.step(r.obs)
+        assert not owner.can_plan('F75')
+        with pytest.raises(ValueError):
+            r.live.approve_after_recheck(proposal)
+        with pytest.raises(ValueError):
+            r.live.approve(proposal)
+        assert not r.nav.sent and owner.reservation() is None
+        planner.recheck.assert_not_called()

@@ -1,0 +1,156 @@
+--- a/src/turtlebot3/motor_timer_setup.hpp
++++ b/src/turtlebot3/motor_timer_setup.hpp
+@@ -4,6 +4,10 @@
+ #pragma once
+ #include "wheel_watchdog.hpp"
+
++// Telemetry from existing reads only. Never used for motion decisions.
++static uint32_t boot_identity[2] = {};
++static uint16_t boot_watchdogs = 0;
++static uint32_t boot_diagnostic = 0;
+ namespace motor_timer {
+ // Require normal status responses (68) and no queued REG_WRITE (69).
+ // inspect() checks both IDs, lengths, status errors and all other fields.
+@@ -37,6 +41,21 @@
+   bool syncRead(const ParamForSyncReadInst_t &request, RecvInfoFromStatusInst_t &reply,
+                 uint32_t timeout) {
+     if (!ready() || !bus.syncRead(request, reply, timeout) || !ready()) return false;
++    if (reply.id_count == 2) {
++      for (unsigned i=0; i<2; ++i) {
++        const auto &part = reply.xel[i];
++        if (part.id!=i+1 || part.error || part.length!=request.length) continue;
++        if (request.addr==0 && request.length==12) {
++          const auto *d=part.data;
++          boot_identity[i]=uint32_t(d[0]) | (uint32_t(d[1])<<8) |
++                           (uint32_t(d[6])<<16) | (uint32_t(d[11])<<24);
++        }
++        if (request.addr==98 && request.length==1) {
++          const unsigned shift=i*8;
++          boot_watchdogs=(boot_watchdogs & ~(0xffu<<shift)) | (uint32_t(part.data[0])<<shift);
++        }
++      }
++    }
+     return request.addr != 64 || status_ready(reply);
+   }
+ };
+@@ -56,7 +75,9 @@
+     return wheel_watchdog::inspect(reader, scratch, clock_ms, 1, ticks,
+                                    wheel_watchdog::Check::torque_off);
+   };
++  boot_diagnostic = 0x300;
+   const auto before = inspect_off();
++  boot_diagnostic = 0x300 | uint32_t(before.result);
+   if (before.result == Result::preflight) return reader.ready();
+   if (before.result != Result::disabled) return false;
+
+@@ -70,10 +91,12 @@
+   packet.p_xels = wheels;
+   packet.xel_count = 2;
+   packet.is_info_changed = true;
++  boot_diagnostic = 0x400;
+   if (!reader.ready() || !bus.syncWrite(&packet) || !reader.ready()) return false;
+
+   // Broadcast has no per-wheel acknowledgement. Verify both from scratch.
+   const auto after = inspect_off();
++  boot_diagnostic = 0x500 | uint32_t(after.result);
+   return after.result == Result::preflight && after.firmware == before.firmware &&
+          reader.ready();
+ }
+--- a/src/turtlebot3/wheel_io.hpp
++++ b/src/turtlebot3/wheel_io.hpp
+@@ -70,6 +70,9 @@
+ static inline bool check_wheel_reset(bool initialized)
+ {
+   WheelReading pair[2]{};
++#ifdef MOVEIT_MOTOR_TIMER
++  boot_diagnostic = 0x100;
++#endif
+   if (initialized && !getPushButton() && verify_wheel_torque(false) &&
+       read_wheel_feedback(pair) && !pair[0].goal && !pair[1].goal &&
+       !pair[0].velocity && !pair[1].velocity) return true;
+@@ -89,6 +92,7 @@
+ {
+ #ifdef MOVEIT_MOTOR_TIMER
+   // A previous calibration can take seconds. Recheck the physical pair.
++  boot_diagnostic = 0x200;
+   WheelReading parked[2]{};
+   if (!timer_start_permitted() || !verify_wheel_torque(false) || !read_wheel_feedback(parked) ||
+       parked[0].goal || parked[1].goal || parked[0].velocity || parked[1].velocity) return false;
+@@ -96,6 +100,7 @@
+   timer_verified = motor_timer::prepare(motor_driver.getDxl(), wheel_reply,
+                                        trial_time, timer_start_permitted);
+   if (!wheel_stop_ready()) return false;
++  boot_diagnostic = 0x600;
+ #endif
+ #ifdef MOVEIT_BUS_TRIAL
+   if (!wheel_stop_ready() || getPushButton() || bus_fault.latched() ||
+@@ -106,6 +111,9 @@
+       !verify_wheel_torque(false)) return false;
+   WheelStop window{};
+   WheelReading pair[2]{};
++#ifdef MOVEIT_MOTOR_TIMER
++  boot_diagnostic = 0x700;
++#endif
+   const uint32_t first_zero = millis();
+   for (unsigned i = 0; i < 4; ++i) {
+ #ifdef MOVEIT_MOTOR_TIMER
+@@ -115,15 +123,36 @@
+ #else
+     delay(20);
+ #endif
++#ifdef MOVEIT_MOTOR_TIMER
++    const uint32_t stage = 0x700 + 16*i;
++    boot_diagnostic = stage | 1 | ((millis()-timer_sample_at) << 16);
++    if (!wheel_stop_ready()) return false;
++    boot_diagnostic = stage | 2;
++    if (getPushButton()) return false;
++    boot_diagnostic = stage | 3;
++    if (!read_wheel_feedback(pair)) return false;
++    const uint32_t why = (pair[0].goal || pair[1].goal) ? 4 :
++                         (pair[0].velocity || pair[1].velocity) ? 5 : 6;
++    boot_diagnostic = stage | why | ((millis()-timer_sample_at) << 16);
++    if (!stationary_window(window, pair[0], pair[1])) return false;
++#else
+     if (!wheel_stop_ready() || getPushButton() || !read_wheel_feedback(pair) ||
+         !stationary_window(window, pair[0], pair[1])) return false;
++#endif
+   }
+ #ifdef MOVEIT_MOTOR_TIMER
++  boot_diagnostic = 0x800 | ((millis()-timer_sample_at) << 16);
+   // Reconfirm both timers before the only torque-on transition.
+   if (!trial_watchdog(wheel_watchdog::Check::torque_off)) return false;
+ #endif
++#ifdef MOVEIT_MOTOR_TIMER
++  boot_diagnostic = 0x900 | ((millis()-first_zero) << 16);
++#endif
+   if (!wheel_stop_ready() || getPushButton() || millis() - first_zero >= WHEEL_COMMAND_TIMEOUT_MS ||
+       !motor_driver.set_torque(true)) return false;
++#ifdef MOVEIT_MOTOR_TIMER
++  boot_diagnostic = 0xa00;
++#endif
+   const uint32_t started = millis();
+ #ifdef MOVEIT_BUS_TRIAL
+   if (!trial_watchdog(wheel_watchdog::Check::active)) return false;
+@@ -140,6 +169,9 @@
+   if (bus_fault.latched()) { service_failed_bus(); return; }
+ #endif
+   wheel_torque_authorized = reset_ok && get_connection_state_with_motors() && qualify_wheel_torque();
++#ifdef MOVEIT_MOTOR_TIMER
++  if (wheel_torque_authorized) boot_diagnostic = 0xb00;
++#endif
+   control_items.motor_torque_enable_state = wheel_torque_authorized;
+   if (!wheel_torque_authorized) {
+     motor_driver.set_torque(false);
+--- a/src/turtlebot3/turtlebot3.cpp
++++ b/src/turtlebot3/turtlebot3.cpp
+@@ -451,6 +451,10 @@
+   // Items to control motors
+ #ifdef MOVEIT_MOTOR_TIMER
+   dxl_slave.addControlItem(WheelStatus::echo_addr, wheel_echo_word);
++  dxl_slave.addControlItem(184, boot_diagnostic);
++  dxl_slave.addControlItem(188, boot_identity[0]);
++  dxl_slave.addControlItem(192, boot_identity[1]);
++  dxl_slave.addControlItem(196, boot_watchdogs);
+ #endif
+   dxl_slave.addControlItem(ADDR_MOTOR_CONNECT, control_items.is_connect_motors);
+   dxl_slave.addControlItem(ADDR_MOTOR_TORQUE, control_items.motor_torque_enable_state);

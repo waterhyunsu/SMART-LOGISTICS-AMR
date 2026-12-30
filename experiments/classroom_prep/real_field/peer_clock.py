@@ -4,11 +4,13 @@ Four wall times measured at the application boundary: PC send, Pi receive,
 Pi send, PC receive. One monotonic clock per host checks for discontinuities.
 """
 import argparse
+from contextlib import contextmanager, nullcontext
 import json
 import os
 import secrets
 import time
 from statistics import median
+from tempfile import NamedTemporaryFile
 
 from .peer_nav import check_env
 
@@ -121,8 +123,42 @@ def report(sent, replies):
                 diagnostic_only=True, motion_authorized=False)
 
 
-def run(mode, seconds, *, trace=None):
+# Mismatched options must never produce a normal, unmarked clock capture.
+_CLOCK_TOPICS = ('/moveit_clock/query', '/moveit_clock/echo')
+_PROBE_TOPICS = ('/moveit_clock/probe20/query', '/moveit_clock/probe20/echo')
+
+
+@contextmanager
+def probe_heartbeat(trace):
+    """Compare repair latency on the two diagnostic writers, never the field graph."""
+    key = 'FASTRTPS_DEFAULT_PROFILES_FILE'
+    if key in os.environ:
+        raise ValueError('unexpected external profile')
+    if trace is not None:
+        trace.update(heartbeat_ms=20, synthetic_transport_only=True)
+    with NamedTemporaryFile(mode='w', suffix='.xml') as profile:
+        profile.write('<dds xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles"><profiles>')
+        for topic in _PROBE_TOPICS:
+            profile.write(f'<data_writer profile_name="{topic}"><times>'
+                          '<heartbeatPeriod><sec>0</sec><nanosec>20000000</nanosec></heartbeatPeriod>'
+                          '</times></data_writer>')
+        profile.write('</profiles></dds>')
+        profile.flush()
+        os.environ[key] = profile.name
+        try:
+            yield _PROBE_TOPICS
+        finally:
+            os.environ.pop(key, None)
+
+
+def run(mode, seconds, *, trace=None, heartbeat_20ms=False):
     check_env(os.environ)
+    profile = probe_heartbeat(trace) if heartbeat_20ms else nullcontext(_CLOCK_TOPICS)
+    with profile as topics:
+        _exchange(mode, seconds, trace, topics)
+
+
+def _exchange(mode, seconds, trace, topics):
     import rclpy
     from std_msgs.msg import UInt64MultiArray as Msg
 
@@ -130,7 +166,7 @@ def run(mode, seconds, *, trace=None):
     rclpy.init(args=[])
     node = rclpy.create_node('moveit_clock_' + mode, start_parameter_services=False,
                              enable_rosout=False)
-    outgoing, incoming = '/moveit_clock/query', '/moveit_clock/echo'
+    outgoing, incoming = topics
     if not source:
         incoming, outgoing = outgoing, incoming
     pub = node.create_publisher(Msg, outgoing, 20)
@@ -210,6 +246,8 @@ def run(mode, seconds, *, trace=None):
                 trace.update(session=echo_session, received=received, unmatched=rejected,
                              request_stages=stages)
             result = dict(received=received, motion_authorized=False)
+        if topics == _PROBE_TOPICS:
+            result.update(heartbeat_requested_ms=20, synthetic_transport_only=True)
         print('CLOCK_REPORT', json.dumps(dict(result, unmatched=rejected)), flush=True)
     finally:
         node.destroy_node()
@@ -226,7 +264,12 @@ def main():
                         help='Pi only: record request DDS stages and local chrony selection')
     parser.add_argument('--chrony-port', type=int, metavar='1..65535',
                         help='query this local chronyc port for echo --source-file only')
+    parser.add_argument('--heartbeat-20ms', action='store_true',
+                        help='Fast DDS diagnostic writers only, not field timing evidence')
     args = parser.parse_args()
+    transport = {'heartbeat_20ms': True} if args.heartbeat_20ms else {}
+    if args.heartbeat_20ms and args.source_file is not None:
+        parser.error('do not mix transport comparison with clock source evidence')
     if args.chrony_port is not None:
         if args.mode != 'echo' or args.source_file is None or not 1 <= args.chrony_port <= 65535:
             parser.error('--chrony-port requires echo --source-file and a port in 1..65535')
@@ -243,13 +286,13 @@ def main():
             trace['selected_after'] = source_selected(trace['peer'], **options)
         return
     if args.timing_file is None:
-        run(args.mode, args.seconds)
+        run(args.mode, args.seconds, **transport)
         return
     if args.mode != 'source':
         parser.error('--timing-file needs the PC source role')
     from .pair_timing import capture_trace
     with capture_trace(args.timing_file, 'clock') as trace:
-        run(args.mode, args.seconds, trace=trace)
+        run(args.mode, args.seconds, trace=trace, **transport)
 
 
 if __name__ == '__main__':

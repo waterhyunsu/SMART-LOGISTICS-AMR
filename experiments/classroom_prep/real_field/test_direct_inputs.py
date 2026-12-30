@@ -224,3 +224,320 @@ def test_owner_does_not_replace_a_conflicting_live_drive_or_record(frame, review
     ):
         with pytest.raises(ValueError, match='conflicting'):
             build(other)
+
+
+@pytest.fixture
+def supervision(frame):
+    from .field_sensors import SensorSnapshot
+    from .nav2_transport import TransportSnapshot
+
+    raw, _ = frame
+    fields = dict(stamp=9.97, revision='v', hw_ready=True, clearance=True, localized=True,
+                  navigation_ready=True, continuous_ready=True, supervised=True,
+                  logistics_idle=True, clock_ok=True, no_active_goal=True, no_pending_dispatch=True)
+    sensors = SensorSnapshot(9.84, 9.99, 11.5, 0, True, raw.odom_gid)
+    dispatch = TransportSnapshot(None, b's'*16, 'idle', False, False)
+    return ('a'*32, wheel_pose(), raw.odom_gid), fields, sensors, dispatch
+
+
+def test_direct_reader_preserves_ages_and_distinguishes_reservation_from_send(supervision):
+    from .direct_inputs import direct_frame_reader
+    from .direct_owner import _supervision
+
+    context, fields, sensors, dispatch = supervision
+    read = direct_frame_reader(lambda ctx: (fields, None))
+    obs, plan = _supervision(read, context, sensors, dispatch)
+    assert plan is None and obs.goal_id is None and obs.pose is None and obs.idle()
+    assert obs.stamp == fields['stamp'] and obs.odom_gid == sensors.odom_gid
+    assert obs.voltage == sensors.voltage and obs.raw_near_hits == sensors.raw_near_hits
+    assert obs.stop_blockers() == ('brake_unverified', 'comm_loss_unverified')
+    pending = replace(dispatch, goal_id=context[0], state='pending',
+                      pending_dispatch=True, outstanding=True)
+    obs, _ = _supervision(read, context, sensors, pending)
+    assert obs.goal_id == context[0] and not obs.no_active_goal and not obs.no_pending_dispatch
+
+
+def test_direct_reader_preserves_vetoes_and_original_replan(supervision):
+    from .direct_inputs import direct_frame_reader
+    from .test_field_inputs import path
+
+    context, fields, sensors, dispatch = supervision
+    fields.update(stopped=False, brake_verified=False, comm_loss_verified=False,
+                  clearance=False, supervised=False, no_pending_dispatch=False)
+    update = (context[0], path(), GID)
+    read = direct_frame_reader(lambda ctx: (fields, update))
+    active = replace(dispatch, goal_id=context[0], state='active', outstanding=True)
+    obs, replan = read(context, sensors=replace(sensors, raw_near_hits=2), dispatch=active)
+    assert replan is update and obs.raw_near_hits == 2
+    assert not obs.stopped and not obs.clearance and not obs.supervised
+    assert not obs.no_pending_dispatch
+    assert obs.brake_verified is False and obs.comm_loss_verified is False
+
+
+@pytest.mark.parametrize('change', [
+    {'stamp': 9.9}, {'stamp': 10.001}, {'supervised': 1}, {'clock_ok': None},
+    {'revision': ''}, {'no_active_goal': None}, {'stopped': 1}, {'goal_id': 'a'*32},
+    {'brake_verified': True}, {'comm_loss_verified': True},
+])
+def test_direct_reader_rejects_invalid_supervision(supervision, change):
+    from .direct_inputs import direct_frame_reader
+
+    context, fields, sensors, dispatch = supervision
+    read = direct_frame_reader(lambda ctx: ({**fields, **change}, None))
+    with pytest.raises(ValueError):
+        read(context, sensors=sensors, dispatch=dispatch)
+
+
+def test_direct_reader_requires_all_three_sources(supervision):
+    from .direct_inputs import direct_frame_reader
+
+    context, fields, sensors, dispatch = supervision
+    for result in (None, (None, None), ({}, None), (fields, (context[0], None, GID))):
+        with pytest.raises(ValueError):
+            direct_frame_reader(lambda ctx: result)(context, sensors=sensors, dispatch=dispatch)
+    read = direct_frame_reader(lambda ctx: (fields, None))
+    for data in (None, replace(sensors, stamp=9.82), replace(sensors, feedback_stamp=9.9),
+                 replace(sensors, feedback_stamp=9.95), replace(sensors, odom_gid=b'x'*16)):
+        with pytest.raises(ValueError):
+            read(context, sensors=data, dispatch=dispatch)
+    for local in (None, replace(dispatch, state='lost'), replace(dispatch, outstanding=None),
+                  replace(dispatch, state='active', goal_id=context[0]),
+                  replace(dispatch, state='active', goal_id='b'*32, outstanding=True)):
+        with pytest.raises(ValueError):
+            read(context, sensors=sensors, dispatch=local)
+    del fields['logistics_idle']
+    with pytest.raises(ValueError):
+        read(context, sensors=sensors, dispatch=dispatch)
+
+
+def test_direct_reader_does_not_override_motion_or_supervisor_vetoes(supervision):
+    from .direct_inputs import direct_frame_reader
+
+    context, fields, sensors, dispatch = supervision
+    read = direct_frame_reader(lambda ctx: (fields, None))
+    for field in tuple(fields):
+        if type(fields[field]) is bool:
+            fields[field] = False
+    fields['stopped'] = True
+    obs, _ = read(context, sensors=replace(sensors, stopped=False), dispatch=dispatch)
+    assert not obs.stopped
+    assert all(getattr(obs, key) is False for key in fields if fields[key] is False)
+
+
+def test_stop_observer_binds_before_dispatch_and_vetoes_early_release(supervision):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from .direct_inputs import direct_frame_reader
+    from .direct_owner import _supervision
+
+    ctx, fields, sensors, dispatch = supervision
+    observer = Mock()
+    observer.odom_gid.return_value = sensors.odom_gid
+    observer.evidence = SimpleNamespace(publishers={})
+    reader = direct_frame_reader(lambda context: (fields, None), stop_observer=observer)
+    _supervision(reader, (None, *ctx[1:]), sensors, dispatch)
+    observer.bind.assert_not_called()
+    for _ in range(2):
+        before, _ = _supervision(reader, ctx, sensors, dispatch)
+        assert before.idle() and before.goal_id is None
+    observer.bind.assert_called_once_with(ctx[0])
+    observer.report.assert_not_called()
+
+    terminal = replace(dispatch, state='succeeded', goal_id=ctx[0])
+    report = dict(goal_id=ctx[0], no_active_goal=False, no_pending_dispatch=False)
+    observer.report.return_value = report
+    waiting, _ = _supervision(reader, ctx, sensors, terminal)
+    assert not waiting.idle() and waiting.goal_id == ctx[0]
+    report.update(no_active_goal=True, no_pending_dispatch=True)
+    with pytest.raises(ValueError, match='parent'):
+        _supervision(reader, ctx, sensors, terminal)
+    observer.evidence.publishers['parent'] = dispatch.status_gid
+    done, _ = _supervision(reader, ctx, sensors, terminal)
+    assert done.idle()
+    fields['no_pending_dispatch'] = False
+    veto, _ = _supervision(reader, ctx, sensors, terminal)
+    assert not veto.idle()
+    observer.report.assert_called_with(local_queue_empty=False)
+    observer.bind.assert_called_once_with(ctx[0])
+    report.update(goal_id='f'*32)
+    with pytest.raises(ValueError, match='report'):
+        _supervision(reader, ctx, sensors, terminal)
+
+
+def test_stop_observer_cannot_bind_after_send_or_reuse_owner(supervision):
+    from unittest.mock import Mock
+    from .direct_inputs import direct_frame_reader
+
+    ctx, fields, sensors, dispatch = supervision
+    observer = Mock()
+    observer.odom_gid.return_value = sensors.odom_gid
+    reader = direct_frame_reader(lambda context: (fields, None), stop_observer=observer)
+    with pytest.raises(ValueError, match='before'):
+        reader(ctx, sensors=sensors, dispatch=replace(dispatch, state='active',
+                                                      goal_id=ctx[0], outstanding=True))
+    observer.bind.assert_not_called()
+    reader(ctx, sensors=sensors, dispatch=dispatch)
+    with pytest.raises(ValueError, match='reservation'):
+        reader(('e'*32, *ctx[1:]), sensors=sensors, dispatch=dispatch)
+    observer.odom_gid.return_value = b'x'*16
+    with pytest.raises(ValueError, match='odometry'):
+        reader(ctx, sensors=sensors, dispatch=dispatch)
+
+
+@pytest.fixture
+def stop_graph(supervision):
+    from amr_navigation.velocity_graph import STAMPED
+
+    _, _, sensors, dispatch = supervision
+    status = 'action_msgs/msg/GoalStatusArray'
+
+    def endpoint(name, gid, kind=STAMPED):
+        return SimpleNamespace(node_name=name, node_namespace='/', topic_type=kind,
+                               endpoint_gid=gid)
+
+    pubs = {
+        '/navigate_to_pose/_action/status': [endpoint('bt_navigator', dispatch.status_gid, status)],
+        '/follow_path/_action/status': [endpoint('controller_server', b'h'*16, status)],
+        '/spin/_action/status': [endpoint('behavior_server', b'i'*16, status)],
+        '/cmd_vel': [endpoint('collision_monitor', b'f'*16)],
+        '/cmd_vel_smoothed': [endpoint('velocity_smoother', b'm'*16)],
+        '/cmd_vel_nav': [endpoint('behavior_server', b'j'*16),
+                         endpoint('controller_server', b'n'*16),
+                         endpoint('behavior_server', b'k'*16)],
+        '/odom': [endpoint('moveit_field_odom', sensors.odom_gid, 'nav_msgs/msg/Odometry')],
+    }
+    subs = {'/cmd_vel_nav': [endpoint('velocity_smoother', b'y'*16)],
+            '/cmd_vel_smoothed': [endpoint('collision_monitor', b'z'*16)]}
+    node = SimpleNamespace(resolve_topic_name=lambda topic: '/' + topic.lstrip('/'),
+                           get_node_names=lambda: [p.node_name for ps in pubs.values() for p in ps],
+                           get_publishers_info_by_topic=lambda topic: pubs.get(topic, []),
+                           get_subscriptions_info_by_topic=lambda topic: subs.get(topic, []))
+    return node, pubs, subs
+
+
+@pytest.mark.parametrize('replace_writer', [False, True])
+def test_native_stop_tracks_same_take_and_waits_for_follow_path(supervision, stop_graph,
+                                                               replace_writer):
+    from unittest.mock import Mock
+    from action_msgs.msg import GoalStatus, GoalStatusArray
+    from geometry_msgs.msg import TwistStamped
+    from .direct_stop import NativeStopReader
+    from .field_runtime import FieldRuntime
+
+    context, fields, sensors, dispatch = supervision
+    parent, child = context[0], 'b'*32
+    final = b'f'*16
+    status_topic = '/navigate_to_pose/_action/status'
+    follow = '/follow_path/_action/status'
+    senders = {status_topic: dispatch.status_gid, follow: b'h'*16, '/cmd_vel': final,
+               '/cmd_vel_smoothed': b'm'*16, '/cmd_vel_nav': b'n'*16, '/odom': sensors.odom_gid}
+    node, pubs, subs = stop_graph
+    node.get_node_names = Mock(wraps=node.get_node_names)
+    reader = NativeStopReader(node, (final, dispatch.status_gid), lambda ctx: (fields, None),
+                              decel_lin=.5, decel_ang=1., frequency=20.)
+    now = [10.]
+    reader.observer._clock = lambda: now[0]
+    runtime = SimpleNamespace(_direct_feed=SimpleNamespace(stop=reader, sources={}))
+    subs['/cmd_vel_nav'].append(SimpleNamespace(
+        node_name='moveit_field_owner', node_namespace='/', endpoint_gid=b't'*16,
+        topic_type='geometry_msgs/msg/TwistStamped'))
+
+    def send(topic, msg, seq=1, gid=None):
+        FieldRuntime.sensor(runtime, topic, msg, gid or senders[topic], seq)
+
+    def status(goal, code):
+        item = GoalStatus(status=code)
+        item.goal_info.goal_id.uuid = list(bytes.fromhex(goal))
+        return GoalStatusArray(status_list=[item])
+
+    reader(context, sensors=sensors, dispatch=dispatch)
+    send(status_topic, status(parent, 2))
+    send(follow, status(child, 2))
+    for i in (1, 2):
+        if i == 2:
+            now[0] += .02
+            send(status_topic, status(parent, 4), i)
+        twist = TwistStamped()
+        twist.header.stamp.sec = i
+        for topic in ('/cmd_vel_nav', '/cmd_vel_smoothed', '/cmd_vel'):
+            send(topic, twist, i)
+    done = replace(dispatch, goal_id=parent, state='succeeded')
+    now[0] += .2
+    waiting, _ = reader(context, sensors=sensors, dispatch=done)
+    assert not waiting.no_active_goal and not waiting.no_pending_dispatch
+    send(follow, status(child, 4), 2)
+    assert node.get_node_names.call_count == 2  # Construction and bind, not each sample.
+    if replace_writer:
+        pubs['/cmd_vel_smoothed'][0].endpoint_gid = b'w'*16
+        with pytest.raises(ValueError, match='publisher changed'):
+            reader(context, sensors=sensors, dispatch=done)
+        return
+    stopped, _ = reader(context, sensors=sensors, dispatch=done)
+    assert node.get_node_names.call_count == 3
+    assert stopped.no_active_goal and stopped.no_pending_dispatch
+    assert stopped.stop_blockers() == ('brake_unverified', 'comm_loss_unverified')
+    assert reader.observer.evidence.publishers['parent'] == dispatch.status_gid
+    assert reader.observer.evidence.publishers['final'] == final
+    with pytest.raises(ValueError):
+        send('/cmd_vel', twist, 3, gid=b'!'*16)
+    with pytest.raises(ValueError):
+        send(follow, status(child, 4), 2)
+    with pytest.raises(ValueError):
+        send(status_topic, status(parent, 4), 4)
+
+
+@pytest.mark.parametrize('bad', [
+    'parent', 'child', 'type', 'namespace', 'extra', 'missing', 'docking',
+    'smoothed', 'duplicate_gid', 'zero_gid', 'subscriber', 'final_gid', 'parent_gid',
+])
+def test_native_stop_rejects_incorrect_source_graph(supervision, stop_graph, bad):
+    from .direct_stop import NativeStopReader
+
+    _, fields, _, dispatch = supervision
+    node, pubs, subs = stop_graph
+    writers = pubs['/cmd_vel_nav']
+    child = pubs['/follow_path/_action/status'][0]
+    if bad == 'parent':
+        pubs['/navigate_to_pose/_action/status'][0].node_name = 'other'
+    elif bad == 'child':
+        child.node_name = 'behavior_server'
+    elif bad == 'type':
+        child.topic_type = 'std_msgs/msg/String'
+    elif bad == 'namespace':
+        writers[1].node_namespace = '/test'
+    elif bad == 'extra':
+        writers[0].node_name = 'extra'
+    elif bad == 'missing':
+        writers.pop(1)
+    elif bad == 'docking':
+        pubs['/dock_robot/_action/status'] = [child]
+    elif bad == 'smoothed':
+        pubs['/cmd_vel_smoothed'][0].node_name = 'other'
+    elif bad == 'duplicate_gid':
+        child.endpoint_gid = writers[0].endpoint_gid
+    elif bad == 'zero_gid':
+        writers[1].endpoint_gid = bytes(16)
+    elif bad == 'subscriber':
+        subs['/cmd_vel_nav'][0].node_name = 'other'
+    elif bad == 'final_gid':
+        pubs['/cmd_vel'][0].endpoint_gid = b'w'*16
+    elif bad == 'parent_gid':
+        pubs['/navigate_to_pose/_action/status'][0].endpoint_gid = b'w'*16
+    with pytest.raises(ValueError):
+        NativeStopReader(node, (b'f'*16, dispatch.status_gid), lambda ctx: (fields, None),
+                         decel_lin=.5, decel_ang=1., frequency=20.)
+
+
+def test_native_stop_excludes_other_upstream_writers_and_rechecks_bind(supervision, stop_graph):
+    from geometry_msgs.msg import TwistStamped
+    from .direct_stop import NativeStopReader
+
+    context, fields, sensors, dispatch = supervision
+    node, pubs, _ = stop_graph
+    reader = NativeStopReader(node, (b'f'*16, dispatch.status_gid), lambda ctx: (fields, None),
+                              decel_lin=.5, decel_ang=1., frequency=20.)
+    with pytest.raises(ValueError):
+        reader.receive('/cmd_vel_nav', TwistStamped(), b'j'*16, 1)
+    pubs['/follow_path/_action/status'][0].endpoint_gid = b'w'*16
+    with pytest.raises(ValueError):
+        reader(context, sensors=sensors, dispatch=dispatch)

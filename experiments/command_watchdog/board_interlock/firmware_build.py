@@ -50,7 +50,18 @@ def verify_dependencies(depfile, core, dxl, exercise=False, buttons=False, timer
              [core / 'turtlebot3_motor_driver.cpp', *shared])
 
 
-def build(opencr, dxl, out, cli, gcc, exercise=False, buttons=False, timer=False, settling=False):
+def apply_stop_profile(library, profile):
+    # Keep the archived diagnostic image reproducible without a private source tree.
+    for name in ('boot_observation.patch', 'stop_observation.patch'):
+        subprocess.run(['git', 'apply', HERE / name], cwd=library, check=True)
+    if profile == 'guarded':
+        subprocess.run(['git', 'apply', HERE / 'stop_guard.patch'], cwd=library, check=True)
+
+
+def build(opencr, dxl, out, cli, gcc, exercise=False, buttons=False, timer=False, settling=False,
+          stop_profile=None):
+    if stop_profile and (not timer or settling):
+        raise ValueError('--stop-profile requires --motor-timer without --settling-trial')
     if settling and not timer:
         raise ValueError('settling requires --motor-timer')
     if sum((exercise, buttons, timer)) > 1:
@@ -87,6 +98,8 @@ def build(opencr, dxl, out, cli, gcc, exercise=False, buttons=False, timer=False
                               + source.read_text())
     for name in HEADERS + (TRIAL_HEADERS if exercise or buttons or timer else ()):
         shutil.copyfile(HERE / name, core / name)
+    if stop_profile:
+        apply_stop_profile(library, stop_profile)
     if exercise or buttons:
         # The monitor has no writer on either offline image. A button
         # cannot replace the independent stop or trigger torque on boot.
@@ -127,6 +140,8 @@ def main():
                        help='build guarded XM430 timer and explicit host approval, no upload')
     parser.add_argument('--settling-trial', action='store_true',
                         help='offline ordinary-stop observation trial, requires --motor-timer')
+    parser.add_argument('--stop-profile', choices=('installed', 'guarded'),
+                        help='offline Dec 30 diagnostic image or guarded first stop observation')
     trial.add_argument('--button-trial', action='store_true',
                        help='compile SW1/SW2 inputs with an inert independent stop, offline only')
     trial.add_argument('--exercise-input', action='store_true',
@@ -138,7 +153,8 @@ def main():
     try:
         build(args.opencr.resolve(), args.dxl.resolve(), args.out.resolve(),
               str(Path(cli).resolve()) if cli else args.cli, args.gcc.resolve(),
-              args.exercise_input, args.button_trial, args.motor_timer, args.settling_trial)
+              args.exercise_input, args.button_trial, args.motor_timer, args.settling_trial,
+              args.stop_profile)
     except ValueError as exc:
         parser.error(str(exc))
 

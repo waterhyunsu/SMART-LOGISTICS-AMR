@@ -1,4 +1,5 @@
 """One local operator and one #69 writer. No network approvals or automatic return."""
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 import math
@@ -8,11 +9,45 @@ import select
 import termios
 import time
 
-from .direct_feed import DirectFeed
+from .direct_feed import DirectFeed, VIEW
 from .direct_inputs import direct_observation
 from .direct_trip import F75Pair
+from .direct_stop import NativeStopReader
 from .field_runtime import checked_image, device_control_session
 from .stop_policy import stop_blockers
+
+
+@contextmanager
+def _owner_callbacks(node, *, states):
+    """Keep one serial executor. A #69 exchange can span a full 20 ms cycle."""
+    import rclpy
+    if states is None:
+        yield lambda: rclpy.spin_once(node, timeout_sec=.001)
+        return
+
+    # Reuse spin_once's executor so late Nav2 acceptance/cancel callbacks
+    # can still run after this leg. Attach once, not for every ready reply.
+    executor = rclpy.get_global_executor()
+    added = executor.add_node(node)
+
+    def spin():
+        # Submit queries before draining callbacks. A timer taken last can
+        # otherwise defer all eight replies until after the next board cycle.
+        states.tick()
+        deadline = time.monotonic_ns() + 9_000_000
+        for i in range(48):
+            executor.spin_once(timeout_sec=0. if i else .001)
+            if time.monotonic_ns() >= deadline:
+                break
+            # Also service clock, AMCL and action callbacks between batches.
+            if i >= 5 and not states.pending():
+                break
+
+    try:
+        yield spin
+    finally:
+        if added:
+            executor.remove_node(node)
 
 
 class Terminal:
@@ -20,7 +55,7 @@ class Terminal:
 
     def __init__(self, path='/dev/tty'):
         self.path = path
-        self.key = None
+        self.key = self.watching = None
 
     def __enter__(self):
         self.fd = os.open(self.path, os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY)
@@ -34,6 +69,16 @@ class Terminal:
 
     def __exit__(self, *args):
         os.close(self.fd)
+
+    def attended(self, leg):
+        """A local watch is separate from route acceptance and the motor grant."""
+        monitor = select.poll()
+        monitor.register(self.fd, select.POLLERR | select.POLLHUP | select.POLLNVAL)
+        if monitor.poll(0) or self.watching not in (None, leg):
+            raise ValueError('lost local supervisor')
+        if self.watching is None and self.confirm('S'+leg, '현장 감독 시작과 다른 진행·대기 목표 없음'):
+            self.watching = leg
+        return self.watching == leg
 
     def confirm(self, key, label):
         if key != self.key:
@@ -76,7 +121,7 @@ class Operator:
                 self.checking = True
         elif self.proposal:
             self.preview = r.poll_plan()
-        elif r.owner.can_plan(self.leg):
+        elif r.can_preview(self.leg):
             self.proposal = self.console.request(self.leg)
             r.begin_plan(self.proposal)
         return None
@@ -107,32 +152,85 @@ class Operator:
         return None
 
 
-def _supervision(read_frame, context):
-    # The callback must never gain a reference to our mutable ROS history.
+def _supervision(read_frame, context, sensors, dispatch):
+    """No extra reader, clock substitution or inferred Nav2 idle from a reservation."""
+    from .navigation import Observation
+    from .field_sensors import SensorSnapshot
+    from .nav2_transport import TransportSnapshot
     goal, odom, gid = context
-    obs, replan = read_frame((goal, deepcopy(odom), gid))
-    if obs.odom_gid != gid:
+    if type(sensors) is not SensorSnapshot or sensors.odom_gid != gid:
+        raise ValueError('sensor and device odometry differ')
+    if (type(dispatch) is not TransportSnapshot or dispatch.state == 'lost'
+            or (dispatch.goal_id is not None and dispatch.goal_id != goal)):
+        raise ValueError('missing or conflicting dispatch')
+    obs, replan = read_frame((goal, deepcopy(odom), gid), sensors=sensors, dispatch=dispatch)
+    if type(obs) is not Observation or obs.odom_gid != gid:
         raise ValueError('supervisor and device odometry differ')
-    return obs, replan
+    if obs.goal_id != dispatch.goal_id:
+        raise ValueError('supervisor and Nav2 dispatch differ')
+    # The independent supervisor's stamp is checked against the wheel budget.
+    # FieldRuntime also charges the oldest sensor before accepting the frame.
+    # LiveSensors.restrict validates voltage and near counts before combining
+    # them. Taking a min/max here could mask an invalid supervisor value.
+    if type(obs.no_active_goal) is not bool or type(obs.no_pending_dispatch) is not bool:
+        raise ValueError('missing dispatch or lower-goal observation')
+    return replace(obs, no_active_goal=obs.no_active_goal and not dispatch.outstanding,
+                   no_pending_dispatch=obs.no_pending_dispatch and not dispatch.pending_dispatch), replan
+
+
+@contextmanager
+def _post_relay(drive, relay_files):
+    """Pin the exact filter and geometry reviewed with this drive. No CLI fallback."""
+    if not drive.complete():
+        raise ValueError('incomplete drive')
+    if drive.post_filter_sha256 is None:
+        if relay_files is not None:
+            raise ValueError('unreviewed post filter')
+        yield None
+        return
+    if type(relay_files) is not tuple or len(relay_files) != 2:
+        raise ValueError('missing reviewed filter and geometry')
+    binary, profile = map(Path, relay_files)
+    with checked_image(binary, drive.post_filter_sha256) as exe, checked_image(
+            profile, drive.body_profile_sha256) as data:
+        yield exe.fileno(), data.fileno()
 
 
 def run_leg(node, executable, pair, leg, *, directory, drive, evidence, peer_gids,
-            pose_gid, grid_gid, planner_gid, planner_status_gid, echo_gid, read_frame):
+            pose_gid, grid_gid, planner_gid, planner_status_gid, echo_gid, read_frame,
+            wifi_clock=False, relay_files=None, laser_offset_m=None, onboard=False):
     """Entry point for the trusted, single-threaded C/D owner, never an HTTP handler.
 
-    read_frame((reservation_uuid_or_None, paired_odom, odom_gid)) returns
+    read_frame((reservation_uuid_or_None, paired_odom, odom_gid), sensors=..., dispatch=...) returns
     (independent C/D Observation, replan_or_None). The reservation identifies
     a request, not evidence of an active goal. The local device supplies
     original ROS localization, velocity, scan and occupancy measurements.
+    For onboard, use a fresh local --onboard echo. For wifi_clock use --wifi.
+    Pin the echo GID before each leg. An onboard request only selects a destination.
     No implicit attestations, cached poses, re-stamping or inferred plan ownership.
     Return only a confirmed arrival. Call separately with the same pair and ledger.
     """
     missing = stop_blockers(None, None, drive, evidence)
     if missing:
         raise ValueError(', '.join(missing))
-    if (type(pair) is not F75Pair or leg not in ('F75', 'HOME') or not callable(read_frame)
+    if (type(wifi_clock) is not bool or type(pair) is not F75Pair or leg not in ('F75', 'HOME')
+            or type(read_frame) is not NativeStopReader or read_frame.node is not node
+            or read_frame.peers != peer_gids or read_frame.observer.evidence is not None
             or not planner_status_gid or not peer_gids):
         raise ValueError('missing direct field inputs')
+    if type(onboard) is not bool or (onboard and wifi_clock):
+        raise ValueError('conflicting onboard and remote drive')
+    updates = nullcontext()
+    if onboard:
+        from .onboard_supervision import OnboardSupervisor
+        if type(read_frame.supervisor) is not OnboardSupervisor:
+            raise ValueError('missing onboard supervisor')
+        from .direct_clock import check_onboard_echo
+        from experiments.nav2_guard_sim.locked_rpp.amcl_updates import f75_amcl_updates
+        from .peer_nav import peer_arguments
+        check_onboard_echo(node, echo_gid)
+        updates = f75_amcl_updates(node)
+        peer_arguments(node, peer_gids, onboard=True)
     pair.load(pair.revision)
     import rclpy
     from experiments.command_watchdog.continuous.live.field_sensors import checked_owner, sensor_session
@@ -141,19 +239,27 @@ def run_leg(node, executable, pair, leg, *, directory, drive, evidence, peer_gid
     path = Path(executable).resolve(strict=True)
     with checked_image(path, drive.host_sha256):
         binary = checked_owner(path)
-    with Terminal() as terminal, sensor_session(node) as pins, device_control_session(
+    if relay_files is not None and laser_offset_m is None:
+        raise ValueError('missing measured base-to-laser offset')
+    with Terminal() as terminal, _post_relay(drive, relay_files) as relay, \
+            sensor_session(node, relay=relay) as pins, device_control_session(
             node, binary, pair, pair.revision, directory=directory, radius_m=pair.radius_m,
-            sensor_gids=pins, peer_gids=peer_gids, grid_gid=grid_gid,
-            direct_leg=leg, host_sha256=drive.host_sha256,
+            sensor_gids={k: pins[k] for k in ('/scan', '/moveit/imu_corrected')},
+            peer_gids=peer_gids, grid_gid=grid_gid, onboard=onboard,
+            direct_leg=leg, host_sha256=drive.host_sha256, post_relay=relay is not None,
             planner_gid=planner_gid, planner_status_gid=planner_status_gid) as (runtime, console), \
-            direct_clock(node, runtime, echo_gid) as tick:
+            direct_clock(node, runtime, echo_gid, wifi=wifi_clock, onboard=onboard) as tick, updates, \
+            _owner_callbacks(node, states=read_frame.supervisor.states if onboard else None) as spin:
         feed = DirectFeed(node, pose_gid, grid_gid, lambda msg, source: runtime.grid(
-            msg, source, revision=pair.revision, layer='raw_occupancy'))
+            msg, source, revision=pair.revision, layer='raw_occupancy'), stop=read_frame)
+        if relay is not None:
+            feed.track_posts(pins[VIEW], raw_gid=pins['/moveit/scan_raw'],
+                             offset_m=laser_offset_m, radius_m=pair.radius_m)
         runtime._direct_feed = feed
         operator = Operator(runtime, console, terminal, leg)
         start, last = time.monotonic(), None
         while rclpy.ok():
-            rclpy.spin_once(node, timeout_sec=.001)
+            spin()
             tick()
             if last is None and time.monotonic() - start >= 120.:
                 raise TimeoutError('no initial paired device frame')
@@ -167,7 +273,16 @@ def run_leg(node, executable, pair, leg, *, directory, drive, evidence, peer_gid
             pose = feed.paired(odom, odom_gid, reference)
             twist = odom.twist.twist
             velocity = (twist.linear.x, twist.angular.z)
-            obs, replan = _supervision(read_frame, context)
+            sensors, dispatch = runtime.direct_sources()
+            if sensors is None:
+                # No observations or approvals before the first complete frame.
+                if time.monotonic() - start >= 120.:
+                    raise TimeoutError('no complete sensor frame')
+                continue
+            if onboard:
+                read_frame.supervisor.stage(runtime, terminal, leg, context, pose, sensors, dispatch)
+            lifecycle_ns = read_frame.supervisor.states.good if onboard else None
+            obs, replan = _supervision(read_frame, context, sensors, dispatch)
             supervision_stamp = obs.stamp
             if pose is None:
                 # Warm-up frames still advance the sensor checks. No authority.
@@ -176,8 +291,43 @@ def run_leg(node, executable, pair, leg, *, directory, drive, evidence, peer_gid
                 obs = direct_observation(obs, drive=drive, evidence=evidence, pose=pose,
                                          pose_gid=pose_gid, expected_pose_gid=pose_gid,
                                          velocity=velocity)
-            runtime.step(obs, replan=replan, supervision_stamp=supervision_stamp)
+            obs = feed.restrict_posts(obs)
+            runtime.step(obs, replan=replan, supervision_stamp=supervision_stamp,
+                         lifecycle_ns=lifecycle_ns)
+            if onboard:
+                read_frame.supervisor.dispatched(context[0], runtime._transport.snapshot())
             result = operator.poll()
             if result:
                 return result
         raise RuntimeError('ROS shutdown during field session')
+
+
+def run_onboard_leg(node, executable, pair, *, directory, drive, evidence, **settings):
+    """The PC selects one leg. Only the robot holds the map, plan and live operator.
+
+    Call from the independent robot-side supervisor after freezing HOME. The
+    client can exit before any planning. Never reopen a completed outbound leg.
+    """
+    from .onboard_goal import inbox
+    from .onboard_supervision import onboard_reader
+    from .onboard_nav import check_env
+    from .previous_goal import previous_f75
+
+    missing = stop_blockers(None, None, drive, evidence)
+    if missing:
+        raise ValueError(', '.join(missing))
+    check_env(os.environ)
+    if type(pair) is not F75Pair or settings.get('wifi_clock', False) is not False:
+        raise ValueError('onboard F75 pair required')
+    if 'read_frame' in settings or 'onboard' in settings or not settings.get('peer_gids'):
+        raise ValueError('the onboard owner supplies its own reader')
+    pair.load(pair.revision)
+    with inbox(directory) as take:
+        leg = take()
+    previous = previous_f75(directory, pair.revision)
+    if (leg not in ('F75', 'HOME') or (leg == 'HOME' and not previous)
+            or (leg == 'F75' and (previous or (Path(directory)/'owner.db').exists()))):
+        raise ValueError('expected F75 followed by a separate HOME request')
+    with onboard_reader(node, settings['peer_gids']) as read_frame:
+        return run_leg(node, executable, pair, leg, directory=directory, drive=drive,
+                       evidence=evidence, read_frame=read_frame, onboard=True, **settings)

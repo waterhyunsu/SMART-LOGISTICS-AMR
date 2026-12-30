@@ -1,5 +1,5 @@
 """Synthetic Jazzy samples. No node or device access."""
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 import math
 
 import pytest
@@ -45,6 +45,41 @@ def batch(inputs, seq=1, *, delta=0, skipped=(), data=None):
 
 def observation(**changes):
     return replace(initial_observation(10., 'v', (0., 0., 0.)), **changes)
+
+
+def test_snapshot_preserves_original_times_and_does_not_consume_the_pair():
+    inputs = LiveSensors(SOURCES)
+    batch(inputs, skipped=['/joint_states', '/moveit/imu_corrected', '/odom'])
+    batch(inputs, delta=50*MS, skipped=['/scan', '/battery_state'])
+    now = WALL + 70*MS, MONO + 70*MS
+    frame = inputs.snapshot(*now)
+    assert (frame.stamp, frame.feedback_stamp) == (10., 10.05)
+    assert frame.voltage == 11.5 and frame.stopped and frame.raw_near_hits == 0
+    assert frame.odom_gid == SOURCES['/odom']
+    with pytest.raises(FrozenInstanceError):
+        frame.stopped = False
+    assert inputs.paired_message() is not None
+    assert inputs.snapshot(*now) == frame
+    assert inputs.restrict(observation(stamp=10.07), *now) == observation(voltage=11.5)
+    assert inputs.snapshot(*now) is None
+
+
+@pytest.mark.parametrize('missing', sorted(REQUIRED))
+def test_snapshot_requires_complete_sensor_inputs(missing):
+    inputs = LiveSensors(SOURCES)
+    batch(inputs, skipped=[missing])
+    assert inputs.snapshot(WALL, MONO) is None
+
+
+def test_snapshot_rejects_expired_or_failed_streams():
+    inputs = LiveSensors(SOURCES)
+    batch(inputs)
+    assert inputs.snapshot(WALL + 179*MS, MONO + 179*MS) is not None
+    assert inputs.snapshot(WALL + 180*MS, MONO + 180*MS) is None
+    inputs = LiveSensors(SOURCES)
+    batch(inputs)
+    assert not inputs.observe('/scan', messages(WALL)['/scan'], b'', 2, WALL, MONO)
+    assert inputs.snapshot(WALL, MONO) is None
 
 
 def test_cdr_round_trip_and_partial_feedback_cannot_reuse_sequence():
@@ -95,6 +130,7 @@ def test_positive_near_returns_latch_even_if_a_clear_scan_arrives_first_at_owner
     ranges[0], ranges[1], ranges[2], ranges[3] = .04, .30, .30001, math.inf
     batch(inputs, data=data)
     batch(inputs, 2, delta=50*MS, skipped=REQUIRED - {'/scan'})
+    assert inputs.snapshot(WALL + 50*MS, MONO + 50*MS).raw_near_hits == 2
     evidence = inputs.restrict(observation(), WALL + 50*MS, MONO + 50*MS)
     assert evidence.raw_near_hits == 2 and not evidence.valid(10.05, 'v')
 
@@ -188,6 +224,7 @@ def test_a_late_stationary_odometry_cannot_hide_motion_in_next_wheel_report():
     assert inputs.observe('/odom', messages(WALL)['/odom'], SOURCES['/odom'], 1,
                           WALL + 60*MS, MONO + 60*MS)
     assert inputs.paired_ready()
+    assert not inputs.snapshot(WALL + 60*MS, MONO + 60*MS).stopped
     assert not inputs.restrict(observation(), WALL + 60*MS, MONO + 60*MS).stopped
 
 
@@ -203,6 +240,11 @@ def test_stop_evidence_veto_for_measured_motion_or_partial_group(source):
     if source == 'partial':
         inputs.restrict(observation(), WALL, MONO)
         batch(inputs, 2, delta=50*MS, skipped=['/odom'])
+    frame = inputs.snapshot(WALL + 50*MS, MONO + 50*MS)
+    if source == 'partial':
+        assert frame is None
+    else:
+        assert not frame.stopped
     obs = inputs.restrict(observation(), WALL + 50*MS, MONO + 50*MS)
     assert obs.hw_ready and not obs.stopped and not obs.idle()
 
@@ -216,3 +258,18 @@ def test_unsupported_rmw_publication_sequence_cannot_seed_the_counter():
 def test_shared_sensor_gid_cannot_identify_two_distinct_streams():
     with pytest.raises(ValueError):
         LiveSensors({**SOURCES, '/odom': SOURCES['/joint_states']})
+
+
+def test_consume_only_incomplete_startup_without_inventing_telemetry():
+    inputs = LiveSensors(SOURCES)
+    batch(inputs, skipped=('/scan',))
+    assert inputs.snapshot(WALL, MONO) is None
+    inputs.consume_startup(WALL, MONO)
+    assert not inputs.paired_ready()
+    batch(inputs, seq=2, delta=40*MS)
+    assert inputs.snapshot(WALL+40*MS, MONO+40*MS)
+    with pytest.raises(ValueError):
+        inputs.consume_startup(WALL+40*MS, MONO+40*MS)
+    assert inputs.paired_ready()
+    with pytest.raises(ValueError):
+        inputs.consume_startup(WALL+250*MS, MONO+250*MS)

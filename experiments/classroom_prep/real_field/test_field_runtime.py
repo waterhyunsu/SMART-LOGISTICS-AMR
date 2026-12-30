@@ -304,6 +304,18 @@ def test_sim_and_memory_endpoints_rejected_before_acceptance(rig, tmp_path):
                                  grid_gid=GRID, planner_gid=PLANNER)
 
 
+def test_ordinary_planner_cannot_fall_back_to_f75_preview(rig, monkeypatch):
+    rig.preview()
+    planner = rig.live._planner = Mock()
+    # Readiness can expire after the UI prepared its proposal.
+    monkeypatch.setattr(rig.live.owner, 'can_preview', lambda _: True)
+    monkeypatch.setattr(rig.live.owner, 'can_plan', lambda _: False)
+    with pytest.raises(ValueError, match='unavailable'):
+        rig.live.begin_plan(rig.proposal)
+    planner.begin.assert_not_called()
+    assert not rig.nav.sent
+
+
 def test_local_planner_result_never_auto_grants_or_switches_target(rig):
     rig.preview()
     planner = rig.live._planner = Mock()

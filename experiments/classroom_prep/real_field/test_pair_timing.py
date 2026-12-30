@@ -185,9 +185,10 @@ def test_sensor_callback_stores_only_timing_metadata(monkeypatch):
     assert wall > 0 and mono > 0
 
 
-def test_synthetic_transport_is_identified_in_report():
+@pytest.mark.parametrize('index', [0, 1])
+def test_synthetic_transport_is_identified_in_report(index):
     s, c = fixtures()
-    s['synthetic_transport_only'] = True
+    (s, c)[index]['synthetic_transport_only'] = True
     result = analyze(s, c)
     assert result['synthetic_transport_only'] and not result['motion_authorized']
 

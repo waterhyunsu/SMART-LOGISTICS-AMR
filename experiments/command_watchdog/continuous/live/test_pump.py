@@ -37,6 +37,9 @@ def test_pump(case):
             for seq in range(1, 11):
                 report = port.exchange(Heartbeat(binding, seq, time.monotonic(), 1.2, (0., 0.)))
                 assert report and report.seq == seq, (seq, board.commands)
+                # bench_node grants at exchange 6. Count per exchange so a
+                # premature refresh cannot hide behind a later missing one.
+                assert len(board.heartbeats) == max(0, seq - 5)
                 time.sleep(.025)
             if case == "normal":
                 port.revoke(leg.goal_id)
@@ -48,7 +51,8 @@ def test_pump(case):
             else:
                 assert port.exchange(Heartbeat(binding, 11, time.monotonic(), 1.2, (0., 0.))) is None
             assert proc.wait(timeout=3) == (0 if case == "normal" else 3)
-            assert len(board.heartbeats) == 10
+            # Neither a stop, release nor a rejected observation renews it.
+            assert len(board.heartbeats) == 5
             assert [(v, w) for _, v, w in board.commands if v or w] == [(3, 0)]*3
             assert board.commands[-1][1:] == (0, 0)
         finally:

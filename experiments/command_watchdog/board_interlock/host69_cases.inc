@@ -373,7 +373,7 @@ void check(const std::string &test) {
 // Owner approval is injected only at tick 6. The Waffle owns all transitions
 // from the physical stop window through the first motion and timeout.
 void check_timer(const std::string &test) {
-  now = UINT32_MAX - 79;
+  now = UINT32_MAX - 59;  // Three 20 ms gaps wrap the mock clock to zero.
   motor_driver.torque=false;
   motor_driver.ticks[0]=motor_driver.ticks[1]=0;
   begin_wheel_torque(check_wheel_reset(true));

@@ -53,7 +53,9 @@ def report(scans, *, supports=()):
         previous = stamp
         complete = scan.step <= ANGLE_DEG and len(scan.ranges)*scan.step >= 355
         totals['partial'] += not complete
-        surveyed = set(review(scan, supports).self_hits) if supports else set()
+        assessment = review(scan, supports)
+        surveyed = set(assessment.self_hits)
+        totals['rear_pair_frames'] += bool(assessment.candidate_pair)
         near = set()
         for j, distance in enumerate(scan.ranges):
             if not 0 < distance <= NEAR_M:
@@ -106,6 +108,7 @@ def report(scans, *, supports=()):
         regions[name] = region
     return dict(frames=len(rows), partial=totals['partial'], ordered=previous is not None,
                 near_frames=totals['near_frames'], raw_near=totals['raw_near'],
+                rear_pair_frames=totals['rear_pair_frames'],
                 in_band=totals['in_band'], boundary=totals['boundary'],
                 residual=sum(residuals.values()), regions=regions,
                 unmatched=[dict(bearing_deg=a, range_mm=mm, count=n)

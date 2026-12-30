@@ -95,3 +95,16 @@ def test_laserscan_like_input_and_zero_returns():
     out = report([scan(1, {i: 0. for i in range(-180, 180)})])
     assert out['raw_near'] == 0 and not out['motion_authorized']
     assert all(region['behind'] == 'unknown' for region in out['regions'].values())
+
+
+@pytest.mark.parametrize('mm', [184, 193, 194, 213, 214])
+def test_rear_pair_is_flagged_but_not_cleared(mm):
+    row = scan(1, {120: .164, 123: mm / 1000})
+    a = radians(120)
+    support = Support(.167*cos(a), .167*sin(a), .006)
+    out = report([row], supports=[support])
+    assert out['rear_pair_frames'] == 1
+    assert out['regions']['rear_left']['survey_matches'] == 0
+    assert out['raw_near'] == 2 and not out['motion_authorized']
+    row = scan(1, {120: .164, 121: .22, 123: mm / 1000})
+    assert report([row])['rear_pair_frames'] == 0

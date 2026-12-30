@@ -74,9 +74,14 @@ def test_frame_motion_and_shifted_first_beam():
     assert result.observe(Sector(142, .1), .6).state == 'unknown'
 
 
-@pytest.mark.parametrize('neighbor', [.159, .164, .26, 0., nan, inf])
+@pytest.mark.parametrize('neighbor', [.159, .164, .26, 0., nan, inf, 8.])
 def test_unexplained_neighbor_or_invalid_ray_keeps_return(neighbor):
     assert not review(frame(2., .164, neighbor), (post_at(),)).self_hits
+
+
+def test_ld08_metadata_does_not_extend_the_measured_flank_range():
+    scan = Scan(0., 118.5, 1.5, (2., .164, 8.2), minimum=0., maximum=100.)
+    assert not review(scan, (post_at(),)).self_hits
 
 
 def test_unmeasured_member_of_pair_stays_obstacle():

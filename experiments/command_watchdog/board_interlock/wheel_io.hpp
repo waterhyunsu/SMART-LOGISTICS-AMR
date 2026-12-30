@@ -108,7 +108,13 @@ static bool qualify_wheel_torque()
   WheelReading pair[2]{};
   const uint32_t first_zero = millis();
   for (unsigned i = 0; i < 4; ++i) {
+#ifdef MOVEIT_MOTOR_TIMER
+    // The zero write and torque-off read have finished. Sample immediately,
+    // then wait between samples so bus latency fits the 100 ms lease.
+    if (i != 0) delay(20);
+#else
     delay(20);
+#endif
     if (!wheel_stop_ready() || getPushButton() || !read_wheel_feedback(pair) ||
         !stationary_window(window, pair[0], pair[1])) return false;
   }

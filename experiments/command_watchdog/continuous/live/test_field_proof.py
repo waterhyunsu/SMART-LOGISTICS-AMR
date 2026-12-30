@@ -63,6 +63,17 @@ int main() {
   assert(!attempt(f,"stop",3,source,decision+2));
   assert(attempt(f,"stop",3,source+1,decision+3));
   assert(attempt(f,"release",3,source+1,decision+3));
+  FieldProof onboard(fd[1],leg,true,true);
+  const auto state=" "+std::to_string(now-60*ms);
+  assert(!attempt(onboard,"bind",0,source,decision));
+  assert(!attempt(onboard,"bind",0,source,decision,0," 0"));
+  assert(!attempt(onboard,"bind",0,source,decision,0," "+std::to_string(now-100*ms)));
+  assert(attempt(onboard,"bind",0,source,decision,0,state));
+  assert(attempt(onboard,"preflight",1,source,decision,0,state));
+  assert(!attempt(onboard,"tick",1,source,decision+1,0," "+std::to_string(now-61*ms)));
+  assert(attempt(onboard,"tick",1,source,decision+1,0,state));
+  Visibility life{Goal{1},Goal{2},t-120*ms,true,t-5*ms,t-95*ms};
+  assert(life.current(t) && !life.current(t+5*ms));
   close(fd[0]); close(fd[1]);
 }
 """

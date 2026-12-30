@@ -1,5 +1,6 @@
 """Private stationary localization observations. Never submits navigation goals."""
 from collections import deque
+from itertools import pairwise
 import json
 import math
 from pathlib import Path
@@ -96,13 +97,21 @@ class Capture:
         p = msg.pose.pose
         self.odometry.append((stamp, *planar(p.position, p.orientation)))
 
-    def scan(self, msg, stamp):
+    def scan(self, msg, stamp, *, received_ns=None):
         if msg.header.frame_id != 'base_scan':
             raise ValueError('unexpected scan frame')
-        self.scans.append(dict(stamp_ns=stamp, angle_min=msg.angle_min,
-                               angle_increment=msg.angle_increment, range_min=msg.range_min,
-                               range_max=msg.range_max,
-                               ranges=[v if math.isfinite(v) else None for v in msg.ranges]))
+        row = dict(stamp_ns=stamp, frame_id=msg.header.frame_id, angle_min=msg.angle_min,
+                   angle_increment=msg.angle_increment, range_min=msg.range_min,
+                   range_max=msg.range_max,
+                   ranges=[v if math.isfinite(v) else None for v in msg.ranges])
+        # A declared end angle can differ from the last sampled ray. Keep
+        # explicit zero timings distinct from fields missing in older inputs.
+        for key in ('angle_max', 'scan_time', 'time_increment'):
+            if hasattr(msg, key):
+                row[key] = getattr(msg, key)
+        if received_ns is not None:
+            row['received_ns'] = received_ns
+        self.scans.append(row)
 
     def finish(self, sensors, timing):
         report = dict(sensors=sensors, timing={k: v.report() for k, v in timing.items()},
@@ -220,7 +229,7 @@ def diagnostics(odom, poses, fit, tf_pose, timing):
 
 
 def replay_cell_centres(msg):
-    """Match scan_seed's cell centres for the Jazzy 1.3.14 replay comparison.
+    """Match scan_seed's cell centres in a private Jazzy 1.3.14 localization copy.
 
     AMCL's MAP_GXWX/MAP_WXGX use the integer cell index as a reference.
     The original occupancy grid and coordinate frame stay unchanged.
@@ -236,6 +245,8 @@ def replay_cell_centres(msg):
 class Localization(Capture):
     replay_model = None
     centered = False
+    parked_alignment = False
+    refresh_stack = None
     # Only for numerical diagnostics in isolated playback. Jazzy 1.3.14
     # pf.c computes E[x²] - E[x]² and -2 log(|mean phasor|). Both can dip
     # slightly below zero when many resampled particles coincide. This cap
@@ -266,13 +277,53 @@ class Localization(Capture):
         self.sources = {}
         super().__init__(directory)
 
-    def params(self, amcl):
+    def align_parked(self):
+        """Use the grid centres of the scan matcher for a stationary comparison."""
+        a, b = (h[0] for h in self.hypotheses)
+        if (self.replay_model or self.seed_sent or not (
+                math.hypot(a['x']-b['x'], a['y']-b['y']) <= self.geometry[-1]/2
+                and abs(math.remainder(a['yaw']-b['yaw'], math.tau)) <= .03)):
+            raise ValueError('inconsistent parked seed windows')
+        self.centered = self.parked_alignment = True
+
+    def prior_std(self):
+        # Two disjoint windows agreed within half a cell. Use at least
+        # 1.5 cells and 6 degrees, never a fitted posterior or a zero prior.
+        if self.parked_alignment:
+            return max(.075, 1.5*self.geometry[-1]), math.radians(6)
+        return .15, math.radians(12)
+
+    def params(self, amcl, *, f75_refresh=False):
+        if f75_refresh and not self.parked_alignment:
+            raise ValueError('F75 refresh requires parked alignment')
         settings = dict(amcl['ros__parameters'])
+        tolerance = settings.setdefault('transform_tolerance', 1.)
+        if type(tolerance) not in (int, float) or not math.isfinite(tolerance) or tolerance < 0:
+            raise ValueError('invalid AMCL transform tolerance')
+        self.transform_tolerance_ns = round(tolerance * 1e9)
         settings.update(use_sim_time=False, set_initial_pose=False, always_reset_initial_pose=True,
                         save_pose_rate=-1., base_frame_id='base_footprint', scan_topic=self.SCAN,
                         tf_broadcast=True, global_frame_id='map', odom_frame_id='odom',
                         sigma_hit=.075, max_beams=120)
-        if self.centered or self.replay_model:
+        if self.parked_alignment:
+            if self.replay_model or not self.centered:
+                raise ValueError('mixed localization settings')
+            # Keep the original seed and laser measurements. Give the filter
+            # more particles near the seed without multiplying beam weights.
+            settings.update(map_topic=self.CENTER_MAP, laser_model_type='likelihood_field',
+                            min_particles=3000, max_particles=8000)
+            # At scan cadence the parked particle budget stalls on the Pi.
+            # Limit beams and cap particle count. Keep more hypotheses than
+            # the 500-particle floor that collapsed in the parked field run.
+            if f75_refresh:
+                # On 225-229 sample scans Jazzy uses stride 4 at 57 beams.
+                # Keep the packaged 0.2 m likelihood width: 0.075 m biased
+                # repeated stationary estimates on this 5 cm occupancy grid.
+                settings.update(min_particles=1500, max_particles=2000, max_beams=57,
+                                sigma_hit=.2)
+            self.parked_budget = {k: settings[k] for k in (
+                'min_particles', 'max_particles', 'max_beams', 'sigma_hit')}
+        elif self.centered or self.replay_model:
             if not self.replay:
                 raise ValueError('localization variants require offline replay')
             if self.centered:
@@ -307,13 +358,17 @@ class Localization(Capture):
         self.node, self.tf = node, tf
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         if self.centered:
-            if not self.replay or node.resolve_topic_name(self.CENTER_MAP) != self.CENTER_MAP:
-                raise ValueError('expected a dedicated replay grid')
+            if (not (self.replay or self.parked_alignment)
+                    or node.resolve_topic_name(self.CENTER_MAP) != self.CENTER_MAP):
+                raise ValueError('expected a dedicated stationary grid')
             self.centres = node.create_publisher(OccupancyGrid, self.CENTER_MAP, qos)
         node.create_subscription(OccupancyGrid, '/map', self.grid, qos)
         node.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self.pose, 10)
         self.initial = node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
-        self.update = node.create_client(Empty, '/request_nomotion_update')
+        if self.refresh_stack is None:
+            self.update = node.create_client(Empty, '/request_nomotion_update')
+        else:
+            self.forwarded = set()
         self.window = ScanWindow()
         self.aligned = node.create_publisher(LaserScan, self.SCAN, qos_profile_sensor_data)
         node.create_timer(.005, self._flush)
@@ -342,12 +397,14 @@ class Localization(Capture):
         self.source('/map', 'map_server')
         check_grid(msg, self.geometry, self.cells)
         if self.centered:
-            if not self.replay:
-                raise ValueError('offline map only')
+            if not (self.replay or self.parked_alignment):
+                raise ValueError('unconfigured stationary grid')
             self.centres.publish(replay_cell_centres(msg))
         self.map_seen = True
 
     def pose(self, msg):
+        if self.refresh_stack is not None:
+            received, mono = time.time_ns(), time.monotonic_ns()
         self.source('/amcl_pose', 'amcl')
         if self.centered:
             self.source(self.CENTER_MAP, self.node.get_name())
@@ -367,6 +424,14 @@ class Localization(Capture):
             # bound for comparison rather than asserting zero uncertainty.
             row['raw_variance'] = cov
             row['variance'] = [limit if v < 0 else v for v in cov]
+        if self.refresh_stack is not None:
+            if stamp not in self.forwarded:
+                raise ValueError('AMCL pose without a forwarded scan')
+            row.update(received_ns=received, received_mono_ns=mono)
+            if not self.poses:
+                # The first measured pose confirms AMCL processed the initial pose.
+                from experiments.nav2_guard_sim.locked_rpp.amcl_updates import f75_amcl_updates
+                self.refresh_stack.enter_context(f75_amcl_updates(self.node))
         self.poses.append(row)
 
     # Match the PC sensor freshness check without importing the driving stack.
@@ -399,8 +464,8 @@ class Localization(Capture):
             newer = stamp_ns
         return None
 
-    def scan(self, msg, stamp):
-        super().scan(msg, stamp)
+    def scan(self, msg, stamp, *, received_ns=None):
+        super().scan(msg, stamp, received_ns=received_ns)
         if stamp <= self.prior_end:
             raise RuntimeError('overlap between prior and live observations')
         if not self.map_seen or len(self.odometry) < 2:
@@ -435,8 +500,9 @@ class Localization(Capture):
             p.position.x, p.position.y, yaw = self.seed
             p.orientation.z, p.orientation.w = math.sin(yaw/2), math.cos(yaw/2)
             # Prior spread only. This is not measured localization accuracy.
-            seed.pose.covariance[0] = seed.pose.covariance[7] = .15**2
-            seed.pose.covariance[35] = math.radians(12)**2
+            position_std, yaw_std = self.prior_std()
+            seed.pose.covariance[0] = seed.pose.covariance[7] = position_std**2
+            seed.pose.covariance[35] = yaw_std**2
             if not 0 <= time.time_ns() - when.nanoseconds < self._MAX_AGE_NS:
                 return False
             self.initial.publish(seed)
@@ -446,6 +512,9 @@ class Localization(Capture):
             self.window.expired += 1
             return False
         self.aligned.publish(msg)
+        if self.refresh_stack is not None:
+            self.forwarded.add(stamp)
+            return
         if stamp >= self.next_update and self.update.service_is_ready():
             if self.pending is not None:
                 if not self.pending.done():
@@ -454,21 +523,50 @@ class Localization(Capture):
             self.pending = self.update.call_async(Empty.Request())
             self.next_update = stamp + 900_000_000
 
+    def _refresh_report(self):
+        # The old pose can expire before the next one arrives, even when both
+        # callbacks are individually fresh. Never count a service reply as a pose.
+        ages = [p['received_ns'] - p['stamp_ns'] for p in self.poses]
+        gaps = [b['received_mono_ns'] - a['received_mono_ns'] for a, b in pairwise(self.poses)]
+        source = [b['stamp_ns'] - a['stamp_ns'] for a, b in pairwise(self.poses)]
+        return dict(forwarded=len(self.forwarded), poses=len(self.poses),
+                    missing=len(self.forwarded) - len(self.poses),
+                    max_source_gap_ms=max(source)/1e6 if source else None,
+                    max_receive_gap_ms=max(gaps)/1e6 if gaps else None,
+                    max_age_ms=max(ages)/1e6 if ages else None,
+                    future=sum(age < 0 for age in ages),
+                    age_ge_180ms=sum(age >= self._MAX_AGE_NS for age in ages),
+                    expired_before_next=sum(age + gap >= self._MAX_AGE_NS
+                                            for age, gap in zip(ages, gaps)))
+
     def finish(self, sensors, timing):
         import rclpy.time
         from .scan_seed import evaluate
         super().finish(sensors, timing)
         print('AMCL_OBSERVED', self.map_seen, self.seed_sent, len(self.poses), flush=True)
+        if self.refresh_stack is not None:
+            refresh = self._refresh_report()
+            print('F75_REFRESH', refresh, flush=True)
         if len(self.poses) < 5 or not self.map_seen or not self.seed_sent:
             raise RuntimeError('missing AMCL observations')
         if self.hashes != raster(self.path)[0]:
             raise RuntimeError('map files changed')
         latest = self.poses[-1]
         when = rclpy.time.Time(nanoseconds=latest['stamp_ns'])
-        link = self.tf.lookup_transform('map', 'base_footprint', when).transform
+        # Jazzy AMCL postdates map -> odom by transform_tolerance. Match
+        # that correction to the actual scan-time odom -> base transform.
+        correction = rclpy.time.Time(nanoseconds=latest['stamp_ns'] + self.transform_tolerance_ns)
+        link = self.tf.lookup_transform_full(
+            'map', correction, 'base_footprint', when, 'odom').transform
         tf_pose = planar(link.translation, link.rotation)
         fit = evaluate(self.path, self.scans, latest['pose'])
         metrics = diagnostics(self.odometry, self.poses, fit, tf_pose, timing)
+        metrics['map_to_odom_stamp_ns'] = correction.nanoseconds
+        if self.refresh_stack is not None:
+            metrics['f75_refresh'] = refresh
+            if any(refresh[k] for k in ('missing', 'future', 'age_ge_180ms',
+                                        'expired_before_next')):
+                metrics['time_ready'] = False
         if self.replay:
             metrics['roundoff_candidates'] = [
                 i for i, row in enumerate(self.poses, 1) if 'raw_variance' in row]
@@ -486,10 +584,15 @@ class Localization(Capture):
         observed = dict(hashes=self.hashes, seed=self.seed, hypotheses=self.hypotheses,
                         poses=self.poses, fit=fit, tf_pose=tf_pose, diagnostics=metrics,
                         motion_authorized=False)
+        if self.parked_alignment:
+            observed['parked_cell_centres'] = True
+            if hasattr(self, 'parked_budget'):
+                observed['parked_budget'] = self.parked_budget
+            observed['prior_std_m_rad'] = self.prior_std()
         if self.replay:
             observed['replay_settings'] = dict(cell_centres=self.centered,
                                                max_beams=getattr(self, 'replay_beams', 120),
-                                               model=self.replay_model or 'default')
+                                               model=self.replay_model or ('likelihood_field' if self.parked_alignment else 'default'))
         self.label(observed)
         with (self.directory/'localization.json').open('x') as out:
             json.dump(observed, out, allow_nan=False)
