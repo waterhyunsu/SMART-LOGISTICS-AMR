@@ -49,6 +49,7 @@ def test_onboard_drains_ready_replies_without_waiting_for_more(monkeypatch):
 
     executor.spin_once.side_effect = one
     states = Mock()
+    states.next_query_ns.return_value = None
     states.pending.side_effect = lambda: bool(pending)
     with direct_owner._owner_callbacks(node, states=states) as spin:
         spin()
@@ -63,6 +64,75 @@ def test_onboard_drains_ready_replies_without_waiting_for_more(monkeypatch):
         spin()
         assert now[0] - before == 10_000_000
     executor.remove_node.assert_called_once_with(node)
+
+
+@pytest.mark.parametrize('late_reply', [False, True])
+def test_onboard_does_not_skip_a_query_just_before_40ms(monkeypatch, late_reply):
+    import rclpy
+    from lifecycle_msgs.msg import State
+    from lifecycle_msgs.srv import GetState
+    from . import direct_owner
+
+    states = live.States.__new__(live.States)
+    states.node, states.clients = Mock(), {name: Mock() for name in live.NODES}
+    states.node.count_services.return_value = 1
+    states.good = states.last_query = start = 1_000_000_000
+    states.batch = None
+    if late_reply:
+        jobs = [Mock() for _ in live.NODES]
+        for job in jobs:
+            job.done.return_value = True
+            job.result.return_value = GetState.Response(current_state=State(id=3))
+        jobs[-1].done.return_value = False
+        states.good, states.batch = start - 40_000_000, (start, jobs)
+    for client in states.clients.values():
+        client.call_async.return_value.done.return_value = False
+
+    # After a late previous batch, cycle 745 finished its six callbacks
+    # 39.688 ms after sending. The next board cycle began at 59.671 ms.
+    now = [start + 39_588_000]
+    clock = NS(monotonic_ns=lambda: now[0])
+    monkeypatch.setattr(direct_owner, 'time', clock)
+    monkeypatch.setattr(live, 'time', clock)
+    waits = []
+
+    def spin_once(timeout_sec):
+        waits.append(round(timeout_sec * 1e9))
+        if len(waits) <= 6:
+            now[0] = start + 39_688_000
+            if late_reply and len(waits) == 6:
+                jobs[-1].done.return_value = True
+        else:
+            now[0] += waits[-1]
+
+    executor = NS(add_node=lambda node: False, spin_once=spin_once)
+    monkeypatch.setattr(rclpy, 'get_global_executor', lambda: executor)
+    with direct_owner._owner_callbacks(states.node, states=states) as spin:
+        spin()
+    assert states.last_query == start + 40_000_000
+    assert states.fresh() and states.good == start
+    assert all(c.call_async.call_count == 1 for c in states.clients.values())
+    assert 312_000 in waits and max(waits) <= 1_000_000
+    assert now[0] <= start + 39_588_000 + 9_000_000
+    assert len(waits) < 48  # A missing reply must not cause a busy poll.
+    now[0] = start + 100_000_000
+    assert not states.fresh()
+
+
+def test_repoll_when_40ms_elapsed_during_sensor_collection(monkeypatch):
+    states = live.States.__new__(live.States)
+    states.node, states.clients = Mock(), {name: Mock() for name in live.NODES}
+    states.node.count_services.return_value = 1
+    states.good = states.last_query = start = 1_000_000_000
+    states.batch = None
+    now = [start + 38_000_000]
+    monkeypatch.setattr(live, 'time', NS(monotonic_ns=lambda: now[0]))
+    states.tick()
+    assert states.batch is None
+    now[0] = start + 40_000_001
+    assert states.fresh() and states.good == start
+    assert states.last_query == now[0]
+    assert all(c.call_async.call_count == 1 for c in states.clients.values())
 
 
 def test_onboard_query_stays_at_most_25hz_and_uses_original_start(monkeypatch):
@@ -149,6 +219,8 @@ def test_finished_inactive_batch_vetoes_before_next_timer(monkeypatch):
 
 
 def test_partial_inactive_batch_immediately_revokes_prior_snapshot(monkeypatch):
+    import rclpy
+    from . import direct_owner
     from lifecycle_msgs.msg import State
     from lifecycle_msgs.srv import GetState
 
@@ -159,8 +231,19 @@ def test_partial_inactive_batch_immediately_revokes_prior_snapshot(monkeypatch):
     states.good, states.batch = 100, (40_000_100, jobs)
     monkeypatch.setattr(live, 'time', NS(monotonic_ns=lambda: 50_000_100))
     assert states.fresh()  # No contradictory reply; original snapshot is still fresh.
-    jobs[0].done.return_value = True
+    monkeypatch.setattr(direct_owner, 'time', live.time)
     jobs[0].result.return_value = GetState.Response(current_state=State(id=2))
+    waits = []
+
+    def spin_once(timeout_sec):
+        waits.append(timeout_sec)
+        jobs[0].done.return_value = True
+
+    executor = NS(add_node=lambda node: False, spin_once=spin_once)
+    monkeypatch.setattr(rclpy, 'get_global_executor', lambda: executor)
+    with direct_owner._owner_callbacks(None, states=states) as spin:
+        spin()
+    assert len(waits) < 48 and not any(waits[1:])
     assert not states.fresh()
     assert states.good is None and states.batch is not None
     for job in jobs[1:]:

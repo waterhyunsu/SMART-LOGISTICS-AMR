@@ -258,6 +258,17 @@ def test_only_f75_matches_controller_and_smoother_to_odometry(simulation, monkey
         world = ET.parse(folder / 'trial.sdf')
         drive = world.find(".//plugin[@name='gz::sim::systems::DiffDrive']")
         assert float(drive.findtext('odom_publish_frequency')) == 50.
+        assert world.findtext('world/physics/max_step_size') == '0.005'
+        assert world.findtext(".//sensor[@type='imu']/update_rate") == '100'
+        assert world.findtext(".//sensor[@type='gpu_lidar']/update_rate") == '5'
+        assert drive.findtext('left_joint') == 'wheel_left_joint'
+        assert drive.findtext('right_joint') == 'wheel_right_joint'
+        joint_feed = world.find(".//plugin[@name='gz::sim::systems::JointStatePublisher']")
+        assert (joint_feed is None) == near_trip
+        bridge = yaml.safe_load((folder / 'bridge.yaml').read_text())
+        topics = {row['topic_name'].lstrip('/') for row in bridge}
+        assert ('joint_states' not in topics) == near_trip
+        assert {'clock', 'odom', 'tf', 'imu', 'scan', 'guard_sim/wheels', 'guard_sim/world'} <= topics
         return yaml.safe_load((folder / 'trial.yaml').read_text())
 
     single = config(False, False)

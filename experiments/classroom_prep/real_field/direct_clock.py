@@ -15,6 +15,10 @@ REPLY = '/moveit_clock/echo'
 ECHO = {REPLY: ('moveit_clock_echo', 'std_msgs/msg/UInt64MultiArray')}
 
 
+ONBOARD_REPLY = '/moveit_clock/onboard/echo'
+ONBOARD_ECHO = {ONBOARD_REPLY: ('moveit_onboard_echo', 'std_msgs/msg/UInt64MultiArray')}
+
+
 WIFI_QUERY = '/moveit_clock/wifi/query'
 WIFI_REPLY = '/moveit_clock/wifi/echo'
 WIFI_ECHO = {WIFI_REPLY: ECHO[REPLY]}
@@ -30,9 +34,7 @@ def _route(wifi, *, onboard=False):
     if onboard:
         from .onboard_nav import check_env as check_local
         check_local(os.environ)
-        reply = '/moveit_clock/onboard/echo'
-        return '/moveit_clock/onboard/query', reply, {
-            reply: ('moveit_onboard_echo', 'std_msgs/msg/UInt64MultiArray')}, 20
+        return '/moveit_clock/onboard/query', ONBOARD_REPLY, ONBOARD_ECHO, 20
     if not wifi:
         return QUERY, REPLY, ECHO, 20
     from rclpy.qos import QoSProfile, ReliabilityPolicy

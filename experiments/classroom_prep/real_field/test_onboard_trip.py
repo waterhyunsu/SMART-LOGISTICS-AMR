@@ -1,0 +1,73 @@
+"""Check HOME binding across two requests. No publishers, sockets or device I/O."""
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from . import onboard_trip as trip
+from .test_onboard_nav import local_env
+
+
+@pytest.fixture
+def session(monkeypatch, tmp_path):
+    for key, value in local_env().items():
+        monkeypatch.setenv(key, value)
+    writers = {}
+    for i, (topic, (name, kind)) in enumerate(trip.TOPICS.items(), start=1):
+        writers[topic] = [SimpleNamespace(
+            node_namespace='/', node_name=name, topic_type=kind, endpoint_gid=bytes([i])*16)]
+    writers[trip.GRID] = [SimpleNamespace(
+        node_namespace='/global_costmap', node_name='global_costmap',
+        topic_type='nav_msgs/msg/OccupancyGrid', endpoint_gid=b'g'*16)]
+    node = Mock()
+    node.resolve_topic_name.side_effect = lambda topic: topic
+    node.get_publishers_info_by_topic.side_effect = writers.get
+    node.count_publishers.return_value = 0
+    pose = writers[trip.AMCL][0].endpoint_gid
+    pair = object()
+    capture = Mock(return_value=(pair, pose))
+    monkeypatch.setattr(trip, 'capture_pair', capture)
+    monkeypatch.setattr(trip, 'f75_amcl_updates', lambda _: nullcontext())
+    owner = Mock()
+    monkeypatch.setattr(trip, 'run_onboard_leg', owner)
+    def prepare():
+        return trip.prepare_trip(node, 'map', (0., 0., 0.), started_ns=1, radius_m=.3,
+                                 reader='home_capture', directory=tmp_path)
+    return prepare, writers, node, capture, pair, owner
+
+
+def test_one_live_home_and_separate_calls(session):
+    prepare, writers, node, capture, pair, owner = session
+    run_one = prepare()
+    owner.assert_not_called()
+    for i in (1, 2):
+        run_one('binary', drive='config', evidence='reports')
+        assert owner.call_count == i
+        args, settings = owner.call_args
+        assert args == (node, 'binary', pair)
+        assert settings['peer_gids'] == tuple(writers[t][0].endpoint_gid for t in trip.NAV)
+        assert settings['grid_gid'] == b'g'*16
+        assert settings['planner_gid'] == writers['/plan'][0].endpoint_gid
+        assert settings['pose_gid'] == writers[trip.AMCL][0].endpoint_gid
+        assert settings['evidence'] == 'reports'
+        assert 'leg' not in settings
+    capture.assert_called_once()
+
+
+@pytest.mark.parametrize('topic', [*trip.TOPICS, trip.GRID])
+def test_cannot_swap_any_endpoint_between_capture_and_run(session, topic):
+    prepare, writers, _, _, _, owner = session
+    run_one = prepare()
+    writers[topic][0].endpoint_gid = b'z'*16
+    with pytest.raises(ValueError):
+        run_one('binary', drive='config', evidence=None)
+    owner.assert_not_called()
+
+
+def test_duplicate_velocity_source_cannot_prepare(session):
+    prepare, writers, _, _, _, owner = session
+    writers['/cmd_vel'] *= 2
+    with pytest.raises(ValueError):
+        prepare()
+    owner.assert_not_called()

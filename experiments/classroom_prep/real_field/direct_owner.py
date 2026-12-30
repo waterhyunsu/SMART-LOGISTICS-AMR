@@ -35,13 +35,31 @@ def _owner_callbacks(node, *, states):
         # otherwise defer all eight replies until after the next board cycle.
         states.tick()
         deadline = time.monotonic_ns() + 9_000_000
+        wait_ns = 1_000_000
         for i in range(48):
-            executor.spin_once(timeout_sec=0. if i else .001)
-            if time.monotonic_ns() >= deadline:
+            remaining = deadline - time.monotonic_ns()
+            if remaining <= 0:
                 break
+            executor.spin_once(timeout_sec=min(wait_ns, remaining) / 1e9)
             # Also service clock, AMCL and action callbacks between batches.
-            if i >= 5 and not states.pending():
+            wait_ns = 0
+            if i < 5:
+                continue
+            if states.pending():
+                # Drain the eight ready responses first, then block briefly
+                # on DDS instead of repeatedly polling for a delayed one.
+                if i >= 7:
+                    wait_ns = 1_000_000
+                continue
+            # A callback just before 40 ms can otherwise cost a board cycle.
+            due = states.next_query_ns()
+            now = time.monotonic_ns()
+            if due is None or now >= deadline or due > min(deadline, now + 1_000_000):
                 break
+            if now >= due:
+                states.tick()
+            else:
+                wait_ns = due - now
 
     try:
         yield spin

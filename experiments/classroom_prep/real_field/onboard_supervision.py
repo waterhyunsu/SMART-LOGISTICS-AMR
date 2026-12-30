@@ -12,6 +12,7 @@ from .peer_nav import STATUS
 
 NODES = ('map_server', 'amcl', 'planner_server', 'controller_server',
          'behavior_server', 'velocity_smoother', 'collision_monitor', 'bt_navigator')
+QUERY_INTERVAL_NS = 40_000_000
 
 
 def _active_reply(job):
@@ -48,11 +49,12 @@ class States:
         self.last_query = None
 
     def pending(self):
-        return self.batch is not None and not all(job.done() for job in self.batch[1])
+        """Only wait for replies while this batch can still be all-active."""
+        return self._collect(time.monotonic_ns())
 
     def _collect(self, now):
         if self.batch is None:
-            return
+            return False
         sent, jobs = self.batch
         if not _fresh(sent, now):
             raise TimeoutError('Nav2 lifecycle reply expired')
@@ -63,13 +65,16 @@ class States:
             # Keep outstanding requests in flight, but veto as soon as even
             # one node contradicts the last complete snapshot.
             self.good = None
+        else:
+            return True
+        return False
 
     def tick(self):
         from lifecycle_msgs.srv import GetState
         now = time.monotonic_ns()
         self._collect(now)
         if self.batch is not None or (
-                self.last_query is not None and now-self.last_query < 40_000_000):
+                self.last_query is not None and now-self.last_query < QUERY_INTERVAL_NS):
             return
         self.last_query = now
         if not all(self.node.count_services(name) == 1 and c.service_is_ready()
@@ -78,13 +83,16 @@ class States:
             return
         self.batch = now, [c.call_async(GetState.Request()) for c in self.clients.values()]
 
-    def fresh(self):
-        # Consume complete replies before the next query without re-dating them.
-        had_batch = self.batch is not None
+    def next_query_ns(self):
+        """Only an all-active reply may trigger a refresh during this turn."""
         self._collect(time.monotonic_ns())
-        if had_batch and self.batch is None and self.good is not None:
-            # The last reply may have arrived during spin after the next query
-            # was due. Keep the 40 ms rate limit and the previous send stamp.
+        if self.batch is None and self.good is not None:
+            return self.last_query + QUERY_INTERVAL_NS
+
+    def fresh(self):
+        # The next query can also fall due during sensor collection.
+        due = self.next_query_ns()
+        if due is not None and time.monotonic_ns() >= due:
             self.tick()
         return self.good is not None and _fresh(self.good, time.monotonic_ns())
 
