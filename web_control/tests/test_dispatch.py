@@ -59,6 +59,10 @@ def test_dispatch_and_control(db_path, monkeypatch):
             assert a.waiting
             assert http.post("/api/handoffs", json=confirm).json()["status"] == "ACCEPTED"
         assert a.job_status(first) == a.job_status(second) == "completed"
+        # 마지막 인수와 다음 배차 사이에 정지해도 HOME 복귀를 재개할 수 있다.
+        assert a.mission_status == "returning_home" and not a.current_goal()
+        gap = http.post("/api/mission/hold", json=mid).json()
+        assert http.post("/api/mission/release", json=dict(mid, hold_id=gap["hold_id"])).status_code == 200
         a.tick()
         assert a.current_goal()["waypoint_id"] == "HOME"
         returning = http.post("/api/mission/hold", json=mid).json()

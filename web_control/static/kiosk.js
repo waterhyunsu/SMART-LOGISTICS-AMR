@@ -54,15 +54,23 @@ function stage(job, a, live) {
   return s[0] < 4 && !live ? [s[0], `${s[1]} (마지막 확인)`, 'warn'] : s;
 }
 
+function currentStep(a) {
+  const id = a.current_goal?.step_id;
+  return id && a.steps?.find((step) => step.step_id === id);
+}
+
 function orderGuide(a, live) {
   if (live && a.control_hold && !a.control_hold.confirmed) return '정지를 요청했습니다. 운행 상태를 확인하고 있습니다.';
   if (live && a.control_hold) return '관제 정지 중입니다. 운행이 재개되면 순서를 확인하세요.';
   if (!live || a.recovery_required || motionUnconfirmed(a) || a.handoff_requires_run)
     return '관제 PC에서 운행 상태를 확인해 주세요.';
+  if (planFailed(a)) return '다음 방문 순서가 미확정입니다. 관제 담당자에게 알려 주세요.';
   if (!a.run_authorized && a.auto_dispatch) return '준비가 끝나면 수거지로 자동 출발합니다. 짐을 실은 뒤 휴대폰에서 확인하세요.';
   if (!a.run_authorized) return '관제 PC에서 출발을 승인하면 운반을 시작합니다.';
-  return a.current_goal ? '현재 목표를 유지합니다. 이번 인계 후 다음 순서를 확인하세요.'
-    : '운행 중입니다. 운반 현황에서 수거 순서를 확인하세요.';
+  const step = currentStep(a);
+  if (!step) return '운행 중입니다. 운반 현황에서 수거 순서를 확인하세요.';
+  const action = step.kind === 'PICKUP' ? '수거' : '전달';
+  return `현재 목표 · #${shortJob(step.job_id)} ${step.waypoint_id} ${action}. 이번 인계 후 다음 순서를 확인하세요.`;
 }
 
 function render() {
@@ -75,7 +83,9 @@ function render() {
   const [at, unk] = place(a, live, s?.nav); el('here').textContent = at; el('here-lbl').textContent = at === '위치 미확인' ? '로봇' : '로봇 현재 위치'; el('here').className = unk ? 'unk' : '';
   if (!K.cfg || !s) return;
   const block = !K.ws ? '연결이 끊겨 등록할 수 없습니다. 잠시 기다려 주세요.' : say(orderBlock(a, s.a_connected));
-  el('to-new').disabled = !live || (!K.intent && !!block);
+  el('to-new').disabled = el('list-add').disabled = !live || K.sending || (!K.intent && !!block);
+  el('done-add').disabled = !live || K.sending || !!K.intent || !!block;
+  el('list-add').textContent = K.intent ? '등록 확인' : '＋ 운반 접수';
   const lock = K.sending || !!K.intent || !!block;
   const tiles = (box, ids, cur, other, set) => {
     const html = ids.map((id) => `<button class="stop ${id === cur ? 'on' : ''}" data-id="${esc(id)}" aria-pressed="${id === cur}" ${lock || id === other ? 'disabled' : ''}>${esc(id)}</button>`).join('');
@@ -112,14 +122,34 @@ function render() {
     rows.push([j, g]);
   }
   const open = rows.filter(([, g]) => g[0] > 0 && g[0] < 4);
-  rows.sort(([x], [y]) => String(y.created_at).localeCompare(String(x.created_at)));   // 새 것이 위
+  // 같은 구간도 별개 운반이다. A가 처리 중인 번호를 접수 시각보다 우선한다.
+  const current = currentStep(la);
+  const rank = ([job, [n]]) => job.job_id === current?.job_id ? 0 : n === 4 ? 3 : n ? 1 : 2;
+  rows.sort((x, y) => rank(x) - rank(y) || String(y[0].created_at).localeCompare(String(x[0].created_at)));
+  const same = open.filter(([j]) => j.pickup === K.pick && j.dropoff === K.drop);
+  const repeated = same.length > 0 && !lock;
+  el('same-route').textContent = repeated
+    ? `같은 구간 진행 중 · ${same.map(([j]) => '#' + shortJob(j.job_id)).join(', ')}` : '';
+  if (repeated) go.textContent = '별도 수하물 추가 접수';
   el('count').textContent = open.length ? `진행 ${open.length}건` : '';
   el('home-count').textContent = open.length ? `진행 중인 운반 ${open.length}건${live ? '' : ' (마지막 확인)'}` : none;
   el('home-new').textContent = K.intent ? '등록됐는지 확인할 운반이 있습니다' : block || '수거 지점과 전달 지점을 선택합니다';
   const query = el('lookup').value.trim().replace(/^#/, '').toUpperCase();
   const result = query ? rows.filter(([j]) => shortJob(j.job_id).includes(query)) : rows;
   const empty = query && live && !lostSteps ? '해당 번호의 운반 기록이 없습니다.' : none;
-  el('jobs').innerHTML = result.slice(0, 30).map(([j, [n, t, c]]) => `<div class="job ${n === 4 ? 'fin' : c}"><span class="tm">${esc(hhmm(j.created_at))}</span><span class="no">#${esc(shortJob(j.job_id))}</span><span class="rt">${esc(j.pickup)} → ${esc(j.dropoff)}</span><span class="st">${esc(t)}</span></div>`).join('')
+  const slots = live && !lostSteps ? slotTiles(a) : null;
+  el('jobs').innerHTML = result.slice(0, 30).map(([j, [n, t, c]]) => {
+    const active = live && !lostSteps && j.job_id === current?.job_id;
+    const slot = n !== 4 && slots?.find((tile) => tile.job === j.job_id || (active && tile.pending === j.job_id));
+    const label = slot ? `${slot.n}번 칸${slot.pending ? ' 예정' : ' 배정'}` : '';
+    return `<div class="job ${n === 4 ? 'fin' : c} ${active ? 'current' : ''}">
+      <span class="tm">${esc(hhmm(j.created_at))}</span>
+      <span class="no">#${esc(shortJob(j.job_id))}</span>
+      <span class="rt">${esc(j.pickup)} → ${esc(j.dropoff)}</span>
+      <span class="st">${active ? '<b>현재</b>' : ''}${esc(t)}</span>
+      <span class="slot">${label}</span>
+    </div>`;
+  }).join('')
     || `<div class="empty">${empty}</div>`;
 }
 
@@ -150,7 +180,8 @@ function close_(view) { clearTimeout(K.doneT); el('done').close(); go_(view); }
 el('done').oncancel = (e) => { e.preventDefault(); close_('home'); };
 el('lookup').oninput = () => { K.touch = Date.now(); render(); };
 el('go').onclick = send; el('done-ok').onclick = () => close_('home'); el('done-list').onclick = () => close_('list');
-el('to-new').onclick = () => go_('new'); el('to-list').onclick = () => go_('list'); el('back').onclick = () => go_('home');
+el('done-add').onclick = () => close_('new');
+el('to-new').onclick = el('list-add').onclick = () => go_('new'); el('to-list').onclick = () => go_('list'); el('back').onclick = () => go_('home');
 addEventListener('pointerdown', () => { K.touch = Date.now(); });
 connect();
 (async () => {

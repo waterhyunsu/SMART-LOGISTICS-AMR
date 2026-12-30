@@ -165,7 +165,7 @@ body.navmode main { display: none; }
   .btn { min-height: 66px; }
   .btn.navgo { min-height: 42px; }
   .porder:has(.chip2:nth-child(5)) { gap: 6px; margin-top: 4px; } .porder:has(.chip2:nth-child(5)) .podetail { gap: 6px; }
-  .podetail:has(.chip2:nth-child(5)) .chip2 { height: 38px; } .podetail:has(.chip2:nth-child(5)) :is(.pobtn, .poclose) { min-height: 48px; height: 48px; }
+  .podetail:has(.chip2:nth-child(5)) :is(.pobtn, .poclose) { min-height: 48px; height: 48px; }
 }
 
 @media (max-width: 760px) and (orientation: landscape) {
@@ -189,7 +189,7 @@ body.navmode main { display: none; }
 .trip-next,.receipt { color:#264969; font-size:15px; font-weight:700; line-height:1.5; margin-top:9px; }
 .trip-next { border-left:3px solid #3d7bf3; padding-left:10px; }
 .receipt { background:#e7f5f2; color:#075c54; padding:7px 10px; border-radius:9px; font-size:14px; max-height:56px; overflow-y:auto; }
-.travelling #po-open { font-size:16px; height:42px; min-height:42px; background:#edf4fb; color:#17437a; }
+.travelling #po-open { font-size:16px; height:44px; min-height:44px; background:#edf4fb; color:#17437a; }
 .choosing .pobtn:disabled { color:#495b73; font-size:16px; }
 @media (orientation:landscape) and (max-height:410px) {
   .trip-next,.receipt { margin-top:6px; font-size:14px; }

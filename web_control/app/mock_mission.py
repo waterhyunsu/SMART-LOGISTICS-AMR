@@ -178,7 +178,7 @@ class MockMissionManager:
             raise MissionConflict("현재 자동 운행을 확인하세요")
         self.hold_id = self.hold_id or uuid4().hex
         self.run_authorized = False
-        self.move = None  # 현재 MOCK 좌표에서 정지. 재개 시 남은 거리만 다시 계산한다.
+        # 원래 구간과 진행률을 유지해야 정지 중에도 지도에서 같은 위치에 보인다.
         return {"outcome": "accepted", "hold_id": self.hold_id}
 
     async def release(self, mission_id, hold_id):
@@ -186,11 +186,14 @@ class MockMissionManager:
                 or not self._may_release()):
             raise MissionConflict("최신 정지 상태와 적재함을 확인하세요")
         self.hold_id = None
-        if self.home_status == "returning":
+        # 마지막 인계 직후에는 HOME 목표를 아직 할당하지 않았을 수도 있다.
+        if self.mission_status == "returning_home":
             self.run_authorized = True
         elif self.steps and self._request_mission_run(mission_id)["outcome"] != "accepted":
             self.hold_id = hold_id
             raise MissionConflict("출발 조건을 확인하세요")
+        if self.move:
+            self.move["t0"] = time.monotonic() - self.move.get("progress", 0.0) * self.move["dur"]
         return {"outcome": "accepted"}
 
     def _start_if_ready(self):
@@ -537,7 +540,7 @@ class MockMissionManager:
         alert = self._track_unloading()
         steps = [{**s, "status": self.step_status(sid)} for sid, s in self.steps.items()]
         job_ids = list(dict.fromkeys(s["job_id"] for s in self.steps.values()))
-        robot = {**self.robot, "at": self.at_wp, "moving_to": self.move["to"] if self.move else None}
+        robot = {**self.robot, "at": self.at_wp, "moving_to": self.move["to"] if self.move and not self.hold_id else None}
         if self.move:  # 관제 지도에서만 쓰는 구간 정보. 원래 MOCK 좌표와 운행 시간은 그대로 둔다.
             robot["mock_leg"] = {"start": dict(self.move["from"]), "progress": self.move.get("progress", 0.0)}
         return {
@@ -584,7 +587,6 @@ class MockMissionManager:
             if not self.ready or self.recovery_required or (not self.waiting and not self.payload_ready()):
                 self.hold_id = uuid4().hex
                 self.run_authorized = False
-                self.move = None
                 return
         if self.move:
             m = self.move

@@ -48,12 +48,14 @@
         <div>전달<b id="route-drop">미선택</b></div>
       </div>
       <p class="guide" id="order-guide"></p>
+      <p id="same-route" role="status"></p>
       <button class="go" id="go" disabled>지점을 골라 주세요</button>
       <p class="msg" id="msg" role="status"></p>
     </aside>
   </section>
   <section class="list hide" id="v-list">
     <div class="list-head"><h2>운반 현황 <span id="count"></span></h2>
+      <button class="add" id="list-add" disabled>＋ 운반 접수</button>
       <label for="lookup">운반 번호</label>
       <input id="lookup" type="search" autocomplete="off" autocapitalize="characters" placeholder="번호 끝 4자리" maxlength="16" spellcheck="false">
     </div>
@@ -64,7 +66,8 @@
   <h2 id="done-title">수하물 운반 접수 완료</h2>
   <p class="k">운반 번호</p><div class="no" id="done-no"></div><div class="rt" id="done-rt"></div>
   <p id="done-guide" role="status"></p>
-  <div class="two"><button class="go sub" id="done-list">현황 보기</button><button class="go" id="done-ok">확인</button></div>
+  <div class="two"><button class="go sub" id="done-list">현황 보기</button><button class="go" id="done-add" disabled>추가 접수</button></div>
+  <button class="back" id="done-ok">처음으로</button>
 </dialog>
 <script src="/common.js"></script>
 <script src="/kiosk.js"></script>
