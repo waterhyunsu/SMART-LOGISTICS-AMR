@@ -49,7 +49,7 @@ def test_single_owner_read_only(word, state, result, left, right):
             return response(word)
 
     owner = Reader()
-    out = read_once(owner, port, opencr_sha256=STOP_FIX_SHA256)
+    out = read_once(owner, port, opencr_sha256=STOP_FIX_SHA256, length=184)
     assert owner.calls == 1
     assert (out['state'], out['result'], out['left'], out['right']) == (state, result, left, right)
     assert out['motion_authorized'] is False and out['braking_verified'] is False
@@ -147,13 +147,13 @@ def test_stand_reply_and_boot_watchdogs_in_one_read():
             return data, rc, err
 
     owner = Reader()
-    report = read_once(owner, None, opencr_sha256=STOP_FIX_SHA256, length=198)
+    report = read_once(owner, None, opencr_sha256=STOP_FIX_SHA256)
     assert owner.calls == 1 and report['boot_config_matches'] is True
     assert report['boot_motor_config'] == ((1030, 45, 1, 5),) * 2
     assert not report['motion_authorized'] and not report['braking_verified']
     assert report['state'] == 'unconfirmed'
     del data[188:]
-    assert read_once(owner, None, opencr_sha256=STOP_FIX_SHA256, length=198)['state'] == 'unknown'
+    assert read_once(owner, None, opencr_sha256=STOP_FIX_SHA256)['state'] == 'unknown'
     assert owner.calls == 2
 
 
@@ -190,3 +190,14 @@ def test_guarded_failed_normal_stop_retains_only_the_valid_first_read(word, left
         assert decode(*sample, opencr_sha256=other)['state'] == 'unknown'
     for malformed in (0xa556, 0xa046, 0xa516, 0xa426):
         assert decode(*response(malformed), opencr_sha256=GUARDED_SHA256)['state'] == 'unknown'
+
+
+def test_unknown_image_never_starts_usb_query():
+    from stop_diagnostic import read_once
+
+    class Reader:
+        def readTxRx(self, *args):
+            pytest.fail('unknown firmware cannot select a safe diagnostic layout')
+
+    for image in (None, '', 'a'*64):
+        assert read_once(Reader(), None, opencr_sha256=image)['state'] == 'unknown'

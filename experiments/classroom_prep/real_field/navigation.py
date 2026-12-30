@@ -147,7 +147,9 @@ class FieldNavigation:
         self._clock_ns = clock_ns
         self._finished = self._terminal = self._window = None
         self._odom_gid = self._status_gid = None
-        self._ledger = NavigationCommands(path, sample=self._conditions,
+        # F75 reads this ledger in the watchdog loop. Propagate lock errors
+        # immediately instead of waiting longer than the 100 ms deadline.
+        self._ledger = NavigationCommands(path, sample=self._conditions, fail_fast=direct,
                                           dispatch=self._queue, request_cancel=self._interrupt,
                                           clock=clock, ledger_identity=f'{trial}/{revision}')
         # No saved observation or permission survives restart. Only a confirmed

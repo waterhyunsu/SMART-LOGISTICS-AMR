@@ -13,8 +13,11 @@ from experiments.classroom_prep.real_field.planned_driver import Binding, Heartb
 from experiments.classroom_prep.real_field.local_watchdog import LocalWatchdog
 
 
-@pytest.mark.parametrize("case", ["normal", "missing", "post", "blind", "missing-scan", "missing-twist"])
+@pytest.mark.parametrize("case", [
+    "normal", "delayed", "missing", "post", "blind", "missing-scan", "missing-twist",
+])
 def test_pump(case):
+    complete = case in ("normal", "delayed")
     binary = os.getenv("MOVEIT_PUMP_TEST")
     if not binary:
         pytest.skip("requires isolated CMake bench_node")
@@ -41,7 +44,7 @@ def test_pump(case):
                 # premature refresh cannot hide behind a later missing one.
                 assert len(board.heartbeats) == max(0, seq - 5)
                 time.sleep(.025)
-            if case == "normal":
+            if complete:
                 port.revoke(leg.goal_id)
                 for seq in range(11, 15):
                     time.sleep(.02)
@@ -50,7 +53,7 @@ def test_pump(case):
                 assert port.release(binding)
             else:
                 assert port.exchange(Heartbeat(binding, 11, time.monotonic(), 1.2, (0., 0.))) is None
-            assert proc.wait(timeout=3) == (0 if case == "normal" else 3)
+            assert proc.wait(timeout=3) == (0 if complete else 3)
             # Neither a stop, release nor a rejected observation renews it.
             assert len(board.heartbeats) == 5
             assert [(v, w) for _, v, w in board.commands if v or w] == [(3, 0)]*3

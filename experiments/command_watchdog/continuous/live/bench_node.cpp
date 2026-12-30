@@ -12,6 +12,7 @@ struct Fixture {
   using Laser=sensor_msgs::msg::LaserScan;
   rclcpp::Node & n;
   std::string test;
+  rclcpp::TimerBase::SharedPtr delay{};
   rclcpp::Publisher<Status>::SharedPtr status=n.create_publisher<Status>("/navigate_to_pose/_action/status",rclcpp::QoS(10).transient_local());
   rclcpp::Publisher<Cmd>::SharedPtr cmd=n.create_publisher<Cmd>("/cmd_vel",5);
   rclcpp::Publisher<Imu>::SharedPtr corrected=n.create_publisher<Imu>("/moveit/imu_corrected",5);
@@ -41,7 +42,12 @@ struct Fixture {
     i.header.stamp=rclcpp::Time(b.stamp);
     i.header.frame_id="imu_link";i.orientation.w=1;
     i.linear_acceleration.z=9.81f;
-    if (seq!=11 || test!="missing") corrected->publish(i);
+    if (seq==8 && test=="delayed") {
+      delay=n.create_wall_timer(std::chrono::milliseconds(6),[this,i] {
+        delay->cancel();
+        corrected->publish(i);
+      });
+    } else if (seq!=11 || test!="missing") corrected->publish(i);
     Odom o;
     o.header.stamp=i.header.stamp;
     o.header.frame_id="odom";o.child_frame_id="base_footprint";
