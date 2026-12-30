@@ -1,0 +1,19 @@
+# B 첫 왕복 검토 — 공개 강의실 SIM 지도(r2_reference)에서 HOME 과 정면 0.75 m 시험점(F75) 왕복
+#
+# [초안-팀합의필요] 지도와 지점은 experiments/classroom_sim/2026-12-14/planning 의 SIM 전용 값이다.
+#   실제 시험의 HOME 은 현장에서 정한 정지 위치이고 이 값과 관계가 없다. 실측본은 저장소 밖에서 reverify.sh 로 잰다.
+# F75 는 HOME 의 정차 방향(yaw 0, +X)으로 0.75 m 앞이고 yaw 는 HOME 과 같다. S1 과 다른 점이다.
+# points.<이름>: [x (m), y (m), yaw (deg)]
+
+scenario_set: classroom_sim_r2_reference_f75
+map:
+  name: r2_reference
+  yaml: ../../classroom_sim/2026-12-14/planning/maps/r2_reference.yaml   # 이 파일 기준 상대 경로
+  frame_id: map
+
+points:
+  HOME: [2.20, 2.35, 0]
+  F75:  [2.95, 2.35, 0]
+
+pairs:
+  - {id: HOME-F75, from: HOME, to: F75, reverse: true, expect: success}
