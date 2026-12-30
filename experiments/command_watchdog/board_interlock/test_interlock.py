@@ -62,7 +62,7 @@ def upstream(folder, cpp, header, variant):
 
     snippets = [
         *header.splitlines()[39:41],
-        cpp.splitlines()[106],
+        next(line for line in cpp.splitlines() if 'const uint32_t HEARTBEAT_TIMEOUT_MS' in line),
         'static bool get_connection_state_with_ros2_node();',
         section('static ControlItemVariables control_items;', '/**'),
         section('static bool connection_state_with_ros2_node = false;', '/**'),
@@ -303,16 +303,50 @@ def timer_probe(probes):
 
 TIMER_CASES = [
     'existing', 'wrong_model', 'tripped', 'asymmetric', 'button_at_boot', 'ignore_timer',
-    'moving_boot', 'no_echo', 'partial', 'unread', 'wrong_echo', 'stale', 'unframed',
+    'boot_timing', 'boot_timing_expired', 'moving_boot', 'no_echo', 'partial', 'unread', 'wrong_echo', 'stale', 'unframed',
     'no_review_zero', 'no_review_beat', 'tx_loss', 'ack_loss', 'button', 'replay',
     'early_move', 'silent', 'heartbeat_only', 'timer_lost', 'bad_feedback', 'wrap',
     'ignored_stop', 'failed_stop', 'pending_write', 'bad_reply_level',
+    'stop_feedback_expired', 'ignored_zero_feedback_expired',
+    'parked_right_speed', 'parked_ticks_only',
+    'pulse_both_moving',
 ]
 
 
 @pytest.mark.parametrize('case', TIMER_CASES)
 def test_timer_cutoff(timer_probe, case):
     subprocess.run([timer_probe, case], timeout=3, check=True)
+
+
+@pytest.fixture(scope='module')
+def guarded_probes(probes, tmp_path_factory):
+    from firmware_build import HEADERS, TRIAL_HEADERS, apply_stop_profile
+    folder = tmp_path_factory.mktemp('guarded')
+    original = probes[1].parent
+    core = (folder / CPP).parent
+    core.mkdir(parents=True)
+    shutil.copyfile(original / CPP, folder / CPP)
+    for name in (*HEADERS, *TRIAL_HEADERS, 'motor_timer_setup.hpp'):
+        shutil.copyfile(HERE / name, core / name)
+    for item in original.glob('motor_*.inc'):
+        shutil.copyfile(item, folder / item.name)
+    apply_stop_profile(folder, 'guarded')
+    for item in core.glob('*.hpp'):
+        # The #69 host and board include the same WheelStatus definition.
+        if item.name != 'wheel_status.hpp':
+            shutil.copyfile(item, folder / item.name)
+    header = (Path(os.environ['OPENCR_WAFFLE_SRC']) / HEADER).read_text()
+    timer = upstream(folder, (folder / CPP).read_text(), header, 'TIMER_PROBE')
+    return timer, compile_probe(folder, 'TIMER69')
+
+
+@pytest.mark.parametrize('case', TIMER_CASES + [
+    'guard_stop_boundary', 'guard_stop_wrap', 'guard_stop_ignored', 'settle_installed',
+    'guard_stop_expiry', 'guard_stop_new_beat', 'guard_stop_read_crosses_expiry',
+    'guard_stop_usb_loss',
+])
+def test_first_stop_observation(guarded_probes, case):
+    subprocess.run([guarded_probes[0], case], timeout=3, check=True)
 
 
 @pytest.fixture(scope='module')
@@ -329,6 +363,11 @@ HOST_TIMER_CASES = [
 @pytest.mark.parametrize('case', HOST_TIMER_CASES)
 def test_timer69(timer69, case):
     subprocess.run([timer69, case], timeout=3, check=True)
+
+
+@pytest.mark.parametrize('case', HOST_TIMER_CASES)
+def test_guarded_timer69(guarded_probes, case):
+    subprocess.run([guarded_probes[1], case], timeout=3, check=True)
 
 
 @pytest.fixture(scope='module')

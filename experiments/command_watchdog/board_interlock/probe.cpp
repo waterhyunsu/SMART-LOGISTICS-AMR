@@ -117,6 +117,7 @@ struct {
   void (*packet)() = nullptr;
   using Callback = void (*)(uint16_t, uint8_t &, void *);
   Callback read = nullptr;
+  void addControlItem(uint16_t, uint16_t &) {}
   void setWriteCallbackFunc(Callback) {}
   void setReadCallbackFunc(Callback callback) { read = callback; }
   bool deliver = true;
@@ -222,6 +223,13 @@ struct Motor {
     assert(request.id_count == 2 && request.xel[0].id == 1 && request.xel[1].id == 2);
     if (!port_open) return false;
     ++reads;
+#ifdef MOVEIT_MOTOR_TIMER
+    // Four 2 ms configuration reads, one 2 ms torque read and
+    // three 4 ms wheel reads add 22 ms before the last boot sample.
+    if (!torque && (fault == "boot_timing" || fault == "boot_timing_expired")) {
+      now += request.addr == 104 ? (fault == "boot_timing" ? 4 : 8) : 2;
+    }
+#endif
     assert(timeout <= 10);
 #ifdef MOVEIT_BUS_TRIAL
     if (request.addr != 104 && !(request.addr == 64 && request.length == 1)) {

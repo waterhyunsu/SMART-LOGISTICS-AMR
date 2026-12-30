@@ -1,0 +1,40 @@
+--- a/src/turtlebot3/turtlebot3.cpp
++++ b/src/turtlebot3/turtlebot3.cpp
+@@ -321,4 +321,25 @@
+ #include "wheel_guard.hpp"
+ #include "wheel_io.hpp"
++
++#ifdef MOVEIT_MOTOR_TIMER
++// Offline Waffle diagnostic only. Read both bytes together at 182.
++// A | right | left | result (high to low nibbles, bus_stop.hpp enums).
++// Require a successful, complete USB reply and tag A. Otherwise unknown.
++// A zero snapshot never establishes braking, torque removal or restart safety.
++static constexpr uint16_t stop_observation_addr = 182;
++static uint16_t stop_observation;
++static void read_stop_observation(uint16_t item, uint8_t &error, void *context)
++{
++  if (item != stop_observation_addr) {
++    wheel_status_read(item, error, context);
++    return;
++  }
++  // Copy only. No motor I/O, timer refresh, approval or fault transitions.
++  const bus_stop::Stop &fault = bus_fault;
++  stop_observation = error ? 0 : uint16_t(0xa000u |
++      (uint16_t(fault.right()) << 8) | (uint16_t(fault.left()) << 4) |
++      uint16_t(fault.result()));
++}
++#endif
+
+
+@@ -542,5 +563,11 @@
+   // Set user callback function for processing write command from master.
+   dxl_slave.setWriteCallbackFunc(dxl_slave_write_callback_func);
++#ifdef MOVEIT_MOTOR_TIMER
++  // Register last. Existing unsupported-write denial protects this copy.
++  dxl_slave.addControlItem(stop_observation_addr, stop_observation);
++  dxl_slave.setReadCallbackFunc(read_stop_observation);
++#else
+   dxl_slave.setReadCallbackFunc(wheel_status_read);
++#endif
+
+   // Check connection state with motors.

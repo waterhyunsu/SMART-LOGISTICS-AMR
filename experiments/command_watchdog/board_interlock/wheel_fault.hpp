@@ -94,7 +94,10 @@ static void service_failed_bus()
 static void fail_wheel_bus(bool zero_already_attempted = false)
 {
   if (!bus_fault.latched()) {
-    if (zero_already_attempted) bus_fault.inhibit_after_zero(millis());
+    // A loop stall may expire the timer between an ordinary zero and its
+    // first feedback. Even a retry or a read would refresh the motor timers.
+    if (zero_already_attempted || (unconfirmed_stop && zero_transmitted))
+      bus_fault.inhibit_after_zero(millis());
     else bus_fault.trip(millis());
   }
   service_failed_bus();

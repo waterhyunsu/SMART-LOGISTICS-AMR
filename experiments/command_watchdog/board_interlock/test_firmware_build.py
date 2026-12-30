@@ -75,3 +75,12 @@ def test_settling_requires_timer(tmp_path, extra):
                              out, '--settling-trial', *extra], capture_output=True, text=True)
     assert result.returncode and not out.exists()
     assert 'requires --motor-timer' in result.stderr
+
+
+@pytest.mark.parametrize('extra', [[], ['--motor-timer', '--settling-trial']])
+def test_stop_profile_is_for_the_timer_without_extra_reads(tmp_path, extra):
+    out = tmp_path / 'out'
+    result = subprocess.run([sys.executable, HERE / 'firmware_build.py', tmp_path, tmp_path,
+                             out, '--stop-profile', 'guarded', *extra], capture_output=True, text=True)
+    assert result.returncode and not out.exists()
+    assert 'requires --motor-timer without --settling-trial' in result.stderr
