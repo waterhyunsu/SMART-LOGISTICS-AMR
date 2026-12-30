@@ -198,3 +198,15 @@ def test_recheck_preserves_near_elsewhere_and_rejects_out_of_range_target_band()
     result = plan(ref, second=second, relative_pose=(0., 0., 5.))
     assert result['second_raw_near'] == 10
     assert result['targets'][0]['second']['frames'] == {'unknown': 10}
+
+
+@pytest.mark.parametrize('depth', [8., 9.491])
+def test_ld08_header_cannot_extend_visibility_or_reobservation(depth):
+    ref, second = capture(1, {0: None, -2: depth}), capture(20, {-5: depth})
+    for row in ref['scans'] + second['scans']:
+        row.update(range_min=0., range_max=100.)
+    result = plan(ref, bearings_deg=[0], max_yaw_deg=2, second=second,
+                  relative_pose=(0., 0., 5.))
+    assert -2 in result['no_direct_deg']
+    assert result['targets'][0]['candidate']['yaw_deg'] == -2
+    assert result['targets'][0]['second']['frames'] == {'unknown': 10}

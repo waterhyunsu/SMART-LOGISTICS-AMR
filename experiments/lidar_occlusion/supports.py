@@ -114,8 +114,7 @@ def review(scan: Scan, supports=(), *, shadows=()):
         if not scan.full_turn and not 0 <= index < n:
             return False
         value = scan.ranges[index % n]
-        # LD08 metadata can advertise 100 m even on an LDS-02.
-        return scan.valid(value) and NEAR_M < value < min(scan.maximum, 8.)
+        return value > NEAR_M and scan.measured(value)
 
     hits, ambiguous = [], []
     for i in near:

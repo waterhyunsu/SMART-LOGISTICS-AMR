@@ -173,7 +173,9 @@ inline Scan scan(const sensor_msgs::msg::LaserScan & msg, bool independently_cov
         break;
       }
     }
-    if (r > 0 && r >= msg.range_min && r <= msg.range_max) has_data = true;
+    // LD08 can advertise 0..100 m. As in split_scan, an LDS-02
+    // saturation value or over-range return cannot establish coverage.
+    if (r > 0 && r < 8.f && r >= msg.range_min && r <= msg.range_max) has_data = true;
   }
   // Do not derive coverage from an empty near set. Even a full sweep may
   // contain unseen regions. The independent coverage verdict is mandatory.

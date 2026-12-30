@@ -5,7 +5,6 @@ No interpolation, cross-pose accumulation, map lookup or obstacle clearing.
 The caller checks stationarity and sensor identity before comparing scans.
 """
 from collections import Counter, defaultdict
-from math import isfinite
 
 from .field import NEAR_M
 from .occlusion import wrap
@@ -47,7 +46,7 @@ def report(scans, *, details=False):
                 # a narrow hit by a longer return in the same angular bin.
                 kind = 'candidate' if label else 'other_near'
                 totals[kind] += 1
-            elif isfinite(r) and r > NEAR_M and scan.minimum <= r < scan.maximum:
+            elif r > NEAR_M and scan.measured(r):
                 kind = 'direct'
                 closest[key] = min(closest.get(key, r), r)
             else:

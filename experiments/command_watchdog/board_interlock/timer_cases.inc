@@ -178,6 +178,36 @@ static void timer_run(const std::string &test) {
   assert(motor_driver.moving && wheels_armed);
   step(now, heartbeat);  // Align both last valid times for the boundary case.
   const uint32_t last=now;
+  if (test.find("guard_report_")==0) {
+    const auto writes=motor_driver.attempts, reads=motor_driver.reads;
+    motor_driver.ignore_zero=test=="guard_report_ignored";
+    step(last+1, zero);
+    assert_locked();
+    if (test=="guard_report_both") motor_driver.speed[0]=motor_driver.speed[1]=1;
+    if (test=="guard_report_right") motor_driver.speed[1]=-3;
+    if (test=="guard_report_left") motor_driver.speed[0]=1;
+    if (test=="guard_report_partial") motor_driver.fault="loop_one_reply";
+    if (test=="guard_report_late") motor_driver.read_delay=80;
+    step(last+20, read_status);
+    assert_locked();
+    assert(bus_fault.result()==bus_stop::Result::prior_stop_unconfirmed);
+    const bool unknown=test=="guard_report_partial" || test=="guard_report_late";
+    const auto expected=[&](int wheel) {
+      using bus_stop::Wheel;
+      if (unknown) return Wheel::unknown;
+      if (motor_driver.goal[wheel]) return Wheel::residual_goal;
+      return motor_driver.speed[wheel] ? Wheel::moving : Wheel::zero;
+    };
+    assert(bus_fault.left()==expected(0) && bus_fault.right()==expected(1));
+    assert(!motor_driver.port_open && !motors_connected && !wheel_torque_authorized);
+    step(now+20, heartbeat);
+    step(now+1, zero);
+    step(now+1, submit_echo);
+    assert_locked();
+    assert(!echo_ok && !wheel_status.event && unconfirmed_stop);
+    assert(motor_driver.attempts==writes+1 && motor_driver.reads==reads+1);
+    return;
+  }
   if (test.find("guard_stop_")==0) {
     const auto writes=motor_driver.attempts;
     if (test=="guard_stop_boundary" || test=="guard_stop_wrap" ||

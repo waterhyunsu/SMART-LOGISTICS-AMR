@@ -353,3 +353,13 @@ def test_relative_only_sweep_never_supplies_a_prior_view():
     add(f, scan(0), .3, y=.1)
     result = f.report(now_s=.3)
     assert result['state'] == 'unknown' and result['counts']['recent'] == 0
+
+
+def test_ld08_overrange_echo_vetoes_both_fresh_and_cached_views():
+    fusion = MotionFusion()
+    add(fusion, Scan(0., 0., 1., (2.,)*360, 0., 100.))
+    assert fusion.has_current_view(now_s=0.)
+    for i, depth in enumerate((8., 9.491), 1):
+        add(fusion, Scan(0., 0., 1., (depth,)+(2.,)*359, 0., 100.), i/10)
+        assert not fusion.has_current_view(now_s=i/10)
+        assert fusion.report(now_s=i/10)['state'] == 'unknown'

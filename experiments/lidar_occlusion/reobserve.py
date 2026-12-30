@@ -68,7 +68,7 @@ def _frame(scan, view, eligible, centre):
         return 'unknown'
     if not any(abs(wrap(a-view.bearing_deg)) <= centre+EPS for a, _ in rays):
         return 'unknown'
-    if any(not scan.valid(r) or r >= scan.maximum for _, r in rays):
+    if any(not scan.measured(r) for _, r in rays):
         return 'unknown'
     if any(r <= view.outer_m for _, r in rays):
         return 'target_band'
