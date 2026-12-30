@@ -343,7 +343,8 @@ def guarded_probes(probes, tmp_path_factory):
 @pytest.mark.parametrize('case', TIMER_CASES + [
     'guard_stop_boundary', 'guard_stop_wrap', 'guard_stop_ignored', 'settle_installed',
     'guard_stop_expiry', 'guard_stop_new_beat', 'guard_stop_read_crosses_expiry',
-    'guard_stop_usb_loss',
+    'guard_stop_usb_loss', 'guard_report_both', 'guard_report_left', 'guard_report_right',
+    'guard_report_ignored', 'guard_report_partial', 'guard_report_late',
 ])
 def test_first_stop_observation(guarded_probes, case):
     subprocess.run([guarded_probes[0], case], timeout=3, check=True)

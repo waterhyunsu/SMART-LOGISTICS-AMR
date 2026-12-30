@@ -60,6 +60,21 @@ function tileHtml(t, flags) {
     <div class="i">${t.job ? `주문 #${esc(shortJob(t.job))}` : t.pending ? `주문 #${esc(shortJob(t.pending))} (적재 예정)` : '배정 없음'}</div></div>`;
 }
 
+// 현재 인계 중에는 추가 주문의 후보 순서를 따르지 않는다. 칸 번호도 확정된 배정만 표시한다.
+function nextTask(a, j, handoffs) {
+  if (planNotice(a)) return { planning: true, failed: planFailed(a) };
+  const id = upcoming(a)[0];
+  const steps = a.steps || [];
+  const stop = steps.find(st => st.step_id === id && st.status === 'pending');
+  let here = j.step?.waypoint_id || a.robot?.at;
+  if (!here && j.phase === 'dispatching') {
+    // SIM은 위치 이름이 없다. 같은 미션에서 마지막으로 인계 완료된 지점과 비교한다.
+    const last = handoffs.find(h => h.mission_id === a.mission_id && h.status === 'ACCEPTED');
+    here = steps.find(st => st.step_id === last?.step_id && st.status === 'completed')?.waypoint_id;
+  }
+  return { stop, same: !!stop && stop.waypoint_id === here };
+}
+
 function view(j, a) {
   const wp = j.goal?.waypoint_id, t = j.target, kind = j.kind;
   const job = shortJob(j.step?.job_id);
@@ -72,6 +87,10 @@ function view(j, a) {
     btn: ['locked', '연결 대기 중'], note: '마지막으로 받은 상태입니다.', nc: 'bad', dim: true };
   if (j.phase === 'offline') return { ...V, where: ['bad', 'A 응답 없음'], say: '잠시<br>기다려 주세요', sub: '로봇 관리 서버(A)가 응답하지 않습니다. 관제 담당자에게 알려 주세요.',
     btn: ['locked', 'A 응답 대기'], note: '가방은 그대로 두세요.', nc: 'bad', dim: true };
+  if (a.control_hold) return { ...V, where: ['bad', '관제 정지'],
+    say: a.control_hold.confirmed ? '운행이<br>멈췄습니다' : '정지를<br>확인하고 있어요',
+    sub: '짐을 그대로 두고 관제 담당자의 안내를 기다려 주세요.', nc: 'bad',
+    btn: ['locked', '운행 중지'] };
   const R = j.resume;
   if (R) {   // 가방 이탈로 멈춘 주행 (SIM): 재적재 확인 및 출발 — 일반 인계 버튼과 동시에 켜지 않는다
     const at = R.wp ? `${esc(R.wp)} 이동 중 정지 · ` : '';
@@ -141,12 +160,16 @@ function view(j, a) {
     return { ...V, where: ['warn', `${at}복구 확인 중`], say: '잠시<br>기다려 주세요', sub: `A가 로봇의 도착 기록을 확인하고 있어요.${keep}`,
       btn: ['locked', '복구 확인 중'], note: '보통 몇 초 안에 끝납니다.', nc: 'warn', dim: true };
   }
-  if (j.phase === 'completed') {
-    const left = (a.bag_slots?.occupied || []).map((o, i) => (o !== false ? i + 1 : 0)).filter(Boolean);
-    return left.length
-      ? { ...V, where: ['warn', '운행 종료 · 적재함 확인'], say: `${left.join('·')}번 칸을<br>비워 주세요`,
-          sub: '칸에 물건이 감지됐거나 센서 값을 알 수 없어요. 비우면 무적재 이동이 열립니다.', nc: 'warn' }
-      : { ...V, where: ['', '운행 종료'], say: '모든 인계가<br>끝났습니다', sub: '로봇이 HOME에 도착했습니다.' };
+  if (j.phase === 'idle' || j.phase === 'completed') {
+    const done = j.phase === 'completed';
+    const where = ['warn', `${done ? '운행 종료' : '대기 중'} · 적재함 확인`];
+    const unknown = j.tiles?.find(tile => tile.occ === null);
+    if (unknown) return { ...V, where, say: `${unknown.n}번 칸 센서를<br>확인해 주세요`,
+      sub: '센서 신호를 받지 못했어요. 관제 담당자에게 알려 주세요.', nc: 'warn' };
+    const left = j.tiles?.filter(tile => tile.occ).map(tile => tile.n);
+    if (left?.length) return { ...V, where, say: `${left.join('·')}번 칸을<br>비워 주세요`,
+      sub: a.auto_dispatch ? '운행을 시작하려면 두 칸이 모두 비어 있어야 합니다.' : '비우면 무적재 이동이 열립니다.', nc: 'warn' };
+    if (done) return { ...V, where: ['', '운행 종료'], say: '모든 인계가<br>끝났습니다', sub: '로봇이 HOME에 도착했습니다.' };
   }
   if (motionUnconfirmed(a)) return { ...V, where: ['warn', `${esc(wp)} · 실행 미승인`],
     say: KO.motion_unknown, sub: '관제 담당자에게 알려 주세요. 확인 전까지 가방을 그대로 두세요.' };
@@ -170,16 +193,15 @@ function view(j, a) {
         note: '센서가 확인되면 출발할 수 있습니다.', nc: 'warn' };
     }
   }
-  if (j.phase === 'idle') {   // 주문이 없는데 칸에 물건이 남음 (다음 운행이 열린 뒤 등) — 무적재 이동도 잠기므로 이유를 보인다
-    const left = (a.bag_slots?.occupied || []).map((o, i) => (o !== false ? i + 1 : 0)).filter(Boolean);
-    if (left.length) return { ...V, where: ['warn', '대기 중 · 적재함 확인'], say: `${left.join('·')}번 칸을<br>비워 주세요`,
-      sub: '진행 중인 주문이 없는데 칸에 물건이 감지됐거나 센서 값을 알 수 없어요. 비우면 무적재 이동이 열립니다.', nc: 'warn' };
-  }
+  if (j.next.failed && ['not_run', 'dispatching'].includes(j.phase))
+    return { ...V, where: ['warn', '출발 대기'], say: '방문 순서<br>확인 중', sub: '관제 담당자에게 알려 주세요. 가방은 그대로 두세요.' };
   if (j.phase === 'idle' || j.phase === 'not_run') return { ...V, where: ['move', j.phase === 'idle' ? '대기 중' : '출발 대기'],
-    say: j.phase === 'idle' ? '진행 중인<br>주문이 없습니다' : '관제에서 실행하면<br>출발합니다', sub: '로봇이 도착하면 이 화면에서 안내합니다.' };
+    say: j.phase === 'idle' ? '진행 중인<br>주문이 없습니다' : a.auto_dispatch ? '수거지로 출발을<br>준비하고 있어요' : '관제에서 실행하면<br>출발합니다', sub: '로봇이 도착하면 이 화면에서 안내합니다.' };
   if (j.phase === 'returning') return { ...V, where: ['move', '모든 인계 완료'], say: 'HOME 복귀 중', sub: '모든 가방을 전달했습니다. 이 화면에서 할 일이 없습니다.', note: 'HOME에 도착하면 운행이 끝납니다.' };
 
   if (j.phase === 'moving' || j.phase === 'dispatching') {
+    if (j.phase === 'dispatching' && j.next.same) return { ...V, where: ['move', '같은 지점 · 다음 인계 준비 중'],
+      say: lastDone(H.snap) || '다음 인계 준비 중', sub: '다음 주문 번호와 칸이 표시될 때까지 기다려 주세요.' };
     if (j.phase === 'dispatching') return { ...V, where: ['move', '다음 지점 준비 중'],
       say: lastDone(H.snap) || (steps.some((x) => x.status === 'completed') ? '확인되었습니다' : '곧 출발합니다'),
       sub: '곧 다음 지점으로 출발합니다. 로봇이 움직이는 동안 가방을 넣거나 꺼내지 마세요.', note: 'HOME에 도착하면 운행이 끝납니다.' };
@@ -191,7 +213,11 @@ function view(j, a) {
   const base = { ...V, where: ['', `${esc(wp)} 도착`], mark: t ? { [t]: 'target' } : {} };
   const pickSub = `수하물 표의 주문 번호 ${esc(eulReul(`#${job}`))} 확인해 주세요.`;
   const dropSub = otherJob ? `꺼낸 가방을 수령인에게 전달해 주세요. ${otherJob.n}번 칸은 다른 주문입니다.` : '꺼낸 가방을 수령인에게 전달해 주세요.';
+  const next = j.next;
   const after = a.run_authorized === false ? '인계 후 출발하려면 관제 재승인이 필요합니다.'
+    : next.failed ? '인계 후 관제에서 방문 순서를 확인할 때까지 기다려 주세요.'
+    : next.planning ? '인계 후 새 방문 순서를 확인해 주세요.'
+    : next.same ? '확인 후 같은 지점에서 다음 주문을 안내합니다.'
     : j.step.kind === 'PICKUP' || !lastStep ? '확인하면 다음 지점으로 출발합니다.' : '확인하면 HOME으로 복귀합니다.';
 
   if (j.requiresRun) return { ...base, say: '관제 재승인을<br>기다려 주세요',
@@ -205,7 +231,7 @@ function view(j, a) {
     return { ...base, where: ['warn', `${esc(wp)} 도착 · 응답 확인`], say: '확인 요청의<br>결과를 모릅니다', sub: '같은 요청을 다시 보내도 한 번만 처리됩니다.',
       btn: ['retry', '같은 요청 다시 보내기'], retry: j.openEvent.event_id, note: '새로 확인하지 말고 이 버튼만 눌러 주세요.', nc: 'warn' };
   }
-  if (!j.tiles) return { ...base, where: ['warn', `${esc(wp)} 도착`], say: '센서가<br>연동되지 않았습니다', sub: `관제 PC에서 ${kind}을 확인해 주세요.`,
+  if (!j.tiles) return { ...base, where: ['warn', `${esc(wp)} 도착`], say: '센서가<br>연동되지 않았습니다', sub: a.auto_dispatch ? '관제 담당자에게 센서 연결을 확인해 달라고 알려 주세요.' : `관제 PC에서 ${kind}을 확인해 주세요.`,
     btn: ['locked', '센서 미연동'], note: '이 단말은 적재함 센서가 있어야 사용할 수 있습니다.', nc: 'warn' };
   if (a.bag_slots.alarm) {
     if (j.latched) {   // 이동 중 생긴 경보가 남음: 대상 칸도 배정대로 한 번 되돌려야 풀린다
@@ -237,6 +263,8 @@ function view(j, a) {
     sub: '센서 신호를 받지 못했어요. 관제 담당자에게 알려 주세요.', btn: ['locked', '센서 확인 대기'], note: `${unknown.n}번 칸 센서가 다시 잡히면 버튼이 켜집니다.`, nc: 'warn' };
   if (notObserved(j, a)) return { ...base, where: ['warn', `${esc(wp)} 도착 · 센서 확인 중`], say: '잠시<br>기다려 주세요',
     sub: '도착 뒤 두 칸 상태를 아직 받지 못했어요. 확인되면 할 일을 안내합니다.', btn: ['locked', '센서 확인 중'], note: '가방은 그대로 두세요.', nc: 'warn' };
+  if (a.auto_dispatch && j.block) return { ...base, where: ['warn', `${esc(wp)} 도착 · 인계 보류`],
+    say: '인계 상태를<br>확인해 주세요', sub: esc(j.block), btn: ['locked', '인계 보류'], nc: 'warn' };
   const rejected = j.last?.status === 'REJECTED'
     ? `직전 확인이 거부됨${j.last.last_error ? `: ${esc(reasonKo(j.last.last_error))}` : ' — 센서가 맞을 때 버튼이 켜지면 다시 눌러 주세요.'}` : '';
   if (H.submitting || H.awaitingState) return { ...base, say: sayAsk(j, t), sub: j.step.kind === 'PICKUP' ? pickSub : dropSub,
@@ -271,6 +299,7 @@ function render() {
     : judgeResume({ ...s, a_state: a }, { wsConnected: H.ws, submitting: H.resume?.state === 'sending' });
   // 시도가 바뀌거나 복구가 끝나면 이전 재출발 요청은 끝난 것
   if (H.resume && (!j.resume || j.resume.attempt !== H.resume.attempt) && H.resume.state !== 'sending') H.resume = null;
+  j.next = nextTask(a, j, s.handoffs || []);
   let v = view(j, a);
   // '확인 중'이 10초 넘게 이어지면(A·웹 서버 응답 지연) 기다리라는 말 대신 서버 확인이 필요하다고 알린다. 버튼은 계속 잠겨 있고, 결과가 오면 원래 안내로 돌아간다
   const busy = v.btn?.[0] === 'busy' ? `${j.step?.step_id}|${j.goal?.attempt_id}` : null;
@@ -284,7 +313,7 @@ function render() {
   $$('order').innerHTML = j.step
     ? `<span>주문 #${esc(shortJob(j.step.job_id))}</span><span class="route">${esc(route?.pickup || '미확인')} → ${esc(route?.dropoff || '미확인')}</span>`
     : `<span style="opacity:.7">${j.phase === 'dispatching' ? '다음 주문 준비 중'
-      : j.phase === 'not_run' ? `주문 ${new Set((a.steps || []).map((x) => x.job_id)).size}건 · 관제 실행 전` : unsure ? '주문 상태 미확인' : '진행 중인 주문 없음'}</span>`;
+      : j.phase === 'not_run' ? `주문 ${new Set((a.steps || []).map((x) => x.job_id)).size}건 · ${a.auto_dispatch ? '배차 준비 중' : '관제 실행 전'}` : unsure ? '주문 상태 미확인' : '진행 중인 주문 없음'}</span>`;
   $$('conn').className = `conn ${H.ws && s.a_connected ? '' : 'off'}`;
   $$('conn').textContent = !H.ws ? '연결 끊김' : s.a_connected ? '연결됨' : 'A 응답 없음';
 
@@ -308,7 +337,8 @@ function render() {
   const f = $$('navframe');
   let navBusy = false;
   try { navBusy = !!f.contentWindow?.navBusy; } catch { /* 아직 없음 */ }
-  const navOk = !!(s.a_connected && H.ws && ['idle', 'not_run', 'completed'].includes(j.phase) && (cargoEmpty(a) || navBusy));   // 주문 등록만(실행 전)은 허용 — 등록 ≠ 실행
+  const navOk = !!(s.a_connected && H.ws && ['idle', 'not_run', 'completed'].includes(j.phase)
+    && (navBusy || (!a.auto_dispatch && cargoEmpty(a))));
   if (navOk && !f.getAttribute('src')) f.src = '/navigate?embed=1';   // 미리 불러 두기만 (숨김) — 진행 중 이동 여부를 알기 위해
   // 메인은 인계 화면. 무적재 이동은 버튼을 눌러야 같은 화면 안에 펼친다 (새 창 없음)
   if (navBusy) H.navOpen = true;    // 이동 중(다른 기기 요청 포함)이면 펼쳐 둔다 — 결과·취소 버튼이 보여야 함
@@ -334,12 +364,17 @@ function renderTrip(a, j, live) {
   receipt.replaceChildren();
   const steps = a.steps || [];
   if (live && !j.requiresRun && !j.openEvent && a.ready !== false) {
-    const queued = (a.order || []).find(id => id !== j.step?.step_id);
-    const stop = steps.find(x => x.step_id === queued);
-    if (j.step && a.run_authorized && ['pending', 'deferred'].includes(a.plan_status)) {
-      next.textContent = '다음 목적지는 이번 인계 후 확정돼요.';
+    const { stop, same, planning } = j.next;
+    if (j.next.failed) {
+      next.textContent = '다음 목적지 미확정 · 관제 확인 필요';
+    } else if (planning && a.run_authorized) {
+      next.textContent = j.step ? '다음 목적지는 이번 인계 후 확정돼요.' : '다음 방문 순서를 계산하고 있어요.';
     } else if (stop && (a.run_authorized || j.phase === 'not_run')) {
-      next.textContent = `${j.step ? '다음' : '첫 목적지'}　${stop.waypoint_id} · ${stop.kind === 'PICKUP' ? '수거' : '전달'}`;
+      const slot = j.tiles?.find(tile => tile.job === stop.job_id);
+      const first = !j.step && !steps.some(st => st.status === 'completed');
+      const label = first ? '첫 목적지' : same ? '다음 · 같은 지점' : '다음';
+      const action = stop.kind === 'PICKUP' ? '수거' : '전달';
+      next.textContent = `${label}　${stop.waypoint_id} · ${action} #${shortJob(stop.job_id)}${slot ? ` · ${slot.n}번 칸` : ''}`;
     } else if (j.step?.kind === 'DROPOFF' && a.run_authorized && steps.every(st =>
         st.status === 'completed' || st.step_id === j.step.step_id)) {
       next.textContent = '다음　HOME 복귀';
@@ -354,7 +389,7 @@ function renderTrip(a, j, live) {
         : pick.status === 'completed' ? '적재 완료'
         : pick.status === 'waiting_confirmation' ? '적재 대기'
         : pick.status === 'executing' ? '수거 중'
-        : a.run_authorized ? '수거 대기' : '승인 대기';
+        : a.control_hold ? '관제 정지' : a.run_authorized ? '수거 대기' : a.auto_dispatch ? '배차 준비 중' : '승인 대기';
       const row = document.createElement('div');
       row.textContent = `내 요청 #${shortJob(id)}　${pick.waypoint_id} → ${drop.waypoint_id} · ${state}`;
       receipt.append(row);
@@ -378,11 +413,12 @@ function renderOrder(s, a, j, v) {
   document.body.classList.toggle('choosing', open);
   document.body.classList.toggle('travelling', !!moving);
   box.classList.toggle('hide', !show);
+  $$('po-approval').textContent = a.auto_dispatch ? '접수 후 수거지로 자동 출발합니다.' : '출발은 관제 PC에서 승인합니다.';
   $$('po-approval').classList.toggle('hide', !show || !!moving);
   if (!show) return;
   const n = new Set((a.steps || []).map((x) => x.job_id)).size;
   if (idle) {
-    $$('where').textContent = n ? `주문 ${n}건 · 출발 승인 대기` : '운반 요청';
+    $$('where').textContent = n ? `주문 ${n}건 · ${a.auto_dispatch ? '배차 준비 중' : '출발 승인 대기'}` : '운반 요청';
     $$('say').textContent = open || n ? '' : '짐을 어디로 보낼까요?';
     $$('sub').textContent = open || n ? '' : '짐을 맡길 곳과 받을 곳을 선택해 주세요.';
   } else if (open) {
@@ -411,17 +447,35 @@ function renderOrder(s, a, j, v) {
   const block = (PO.intent ? null : orderBlock(a, s.a_connected)) || (PO.pick && PO.pick === PO.drop && !PO.intent ? '수거 지점과 전달 지점이 같아요. 다른 지점을 골라 주세요.' : null);
   const lockPick = !!orderBlock(a, s.a_connected) || PO.sending || !!PO.intent;   // 응답 모르는 주문이 있으면 지점을 바꾸지 않는다
   const chips = (el, ids, cur, set) => {
-    el.innerHTML = ids.map((id) => `<button class="chip2 ${id === cur ? 'on' : ''}" data-id="${esc(id)}" aria-pressed="${id === cur}" ${lockPick ? 'disabled' : ''}>${esc(id)}</button>`).join('');
-    el.querySelectorAll('button').forEach((b) => { b.onclick = () => { set(b.dataset.id); PO.msg = ''; render(); }; });
+    // 방송이 버튼을 누른 순간과 뗀 순간 사이에 도착해도 같은 버튼에서 터치를 마친다.
+    if (!el.childElementCount) {
+      for (const id of ids) {
+        const button = document.createElement('button');
+        button.className = 'chip2';
+        button.dataset.id = button.textContent = id;
+        button.onclick = () => { set(id); PO.msg = ''; render(); };
+        el.append(button);
+      }
+    }
+    for (const button of el.children) {
+      const chosen = button.dataset.id === cur;
+      button.classList.toggle('on', chosen);
+      button.setAttribute('aria-pressed', String(chosen));
+      button.disabled = lockPick;
+    }
   };
   chips($$('po-pick'), PO.cfg.pickups, PO.pick, (id) => { PO.pick = id; });
   chips($$('po-drop'), PO.cfg.dropoffs, PO.drop, (id) => { PO.drop = id; });
+  const repeated = PO.pick && PO.drop && (a.jobs || []).some(job => {
+    const route = jobRoute(H.snap, job.job_id);
+    return job.status !== 'completed' && route?.pickup === PO.pick && route.dropoff === PO.drop;
+  });
   const btn = $$('po-btn');
   btn.disabled = !!block || PO.sending || !PO.pick || !PO.drop;
   btn.className = `btn pobtn ${btn.disabled ? 'locked' : ''}`;
   btn.textContent = PO.sending ? '요청 중' : PO.intent ? '같은 요청 확인'
     : !PO.pick ? '짐을 맡길 곳을 선택하세요' : !PO.drop ? '받을 곳을 선택하세요'
-    : `${PO.pick} → ${PO.drop} 운반 요청`;
+    : `${PO.pick} → ${PO.drop} ${repeated ? '별도 짐 추가' : '운반 요청'}`;
   btn.onclick = sendOrder;
   const m = $$('po-msg');
   m.className = `pomsg ${block ? 'bad' : PO.mc}`; m.textContent = block || PO.msg;

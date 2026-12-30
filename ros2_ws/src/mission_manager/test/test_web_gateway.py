@@ -513,3 +513,103 @@ def test_registration_retries_after_request_write_failure(endpoints, already_mov
         assert sends == [goal]
     assert set(node.state.order) == web._pending()
     assert node.state.order[-2:] == ['C-PICKUP', 'C-DROPOFF']
+
+
+@pytest.mark.parametrize('endpoints', [(2, True)], indirect=True)
+def test_auto_dispatch_requires_new_order_plan_and_two_beams(endpoints):
+    from mission_manager.web_gateway import InputConflict, RecoveryPending, WebMission
+    manager, _, executor, optimizer = endpoints
+    sends = []
+    service = SimpleNamespace(service_is_ready=lambda: True)
+    nav = SimpleNamespace(dispatch_client=service, lookup_client=service,
+                          dispatch=lambda goal: sends.append(goal) or True)
+    web = WebMission(manager, nav, 'r1', {'HOME', 'S1', 'G1', 'S2', 'G2'}, auto_dispatch=True)
+    mid = manager.state.mission_id
+    web.register(mid, 'A', 'S1', 'G1')
+    web.advance()
+    assert not sends
+    until(lambda: manager.plan_status == 'applied', executor, optimizer)
+    web.advance()
+    assert not sends
+    manager.observe_slots(False, False)
+    web.advance()
+    assert [g.waypoint_id for g in sends] == ['S1']
+    web.register(mid, 'B', 'S2', 'G2')
+    until(lambda: manager.candidate is not None, executor, optimizer)
+    assert manager.arrive('A-PICKUP')
+    hold = web.hold(mid)
+    manager.observe_slots(True, False)
+    assert web.snapshot()['control_hold']['confirmed']
+    with pytest.raises(RecoveryPending):
+        web.run(mid)
+    with pytest.raises(RecoveryPending):
+        web.handoff(mid, 'A-PICKUP', 'blocked')
+    with pytest.raises(InputConflict):
+        web.release(mid, 'stale')
+    assert web.release(mid, hold['hold_id'])['outcome'] == 'accepted'
+    assert web.handoff(mid, 'A-PICKUP', 'loaded')['outcome'] == 'accepted'
+    web.advance()
+    assert len(sends) == 2
+    assert manager.state.slot_jobs == ['A', None]
+
+
+@pytest.mark.parametrize('endpoints', [(2, True)], indirect=True)
+def test_release_hold_after_home_arrival_does_not_dispatch_again(endpoints):
+    from mission_manager.navigation_services import NavigationServices
+    from mission_manager.web_gateway import InputConflict, WebMission
+
+    manager, _, executor, optimizer = endpoints
+    stops, sends = [], []
+    nav = NavigationServices(manager, request_stop=stops.append)
+    service = SimpleNamespace(service_is_ready=lambda: True)
+    nav.dispatch_client = nav.lookup_client = service
+    nav.dispatch = lambda goal, prepared: nav.boundary.submit_once(prepared, sends.append)
+    web = WebMission(manager, nav, 'r1', {'HOME', 'S1', 'G1'}, auto_dispatch=True)
+    mid = manager.state.mission_id
+    web.register(mid, 'A', 'S1', 'G1')
+    until(lambda: manager.plan_status == 'applied', executor, optimizer)
+    manager.observe_slots(False, False)
+    for step, loaded in [('A-PICKUP', True), ('A-DROPOFF', False)]:
+        web.advance()
+        assert manager.arrive(step)
+        manager.observe_slots(loaded, False)
+        assert web.handoff(mid, step, 'evt-' + step)['outcome'] == 'accepted'
+
+    web.advance()
+    assert manager.mission_status == 'returning_home'
+    hold = web.hold(mid)
+    lookup = nav.boundary.begin_recovery_lookup()
+    nav._record_lookup(lookup, NavigationObservation.ARRIVED)
+    assert manager.mission_status == 'completed'
+    assert web.snapshot()['control_hold']['can_release']
+    with pytest.raises(InputConflict):
+        web.release(mid, 'stale')
+    assert web.release(mid, hold['hold_id'])['outcome'] == 'accepted'
+    web.advance()
+    assert not web.authorized and web.snapshot()['control_hold'] is None
+    assert len(sends) == 3 and manager.mission_status == 'completed'
+
+
+@pytest.mark.parametrize('endpoints', [(2, True)], indirect=True)
+def test_operator_hold_does_not_claim_restart_with_no_saved_goal(endpoints):
+    from mission_manager.navigation_services import NavigationServices
+    from mission_manager.web_gateway import WebMission
+
+    manager, _, executor, optimizer = endpoints
+    service = SimpleNamespace(service_is_ready=lambda: True)
+    nav = NavigationServices(manager, request_stop=lambda *_: None)
+    nav.dispatch_client = nav.lookup_client = service
+    web = WebMission(manager, nav, 'r1', {'HOME', 'S1', 'G1'}, auto_dispatch=True)
+    mid = manager.state.mission_id
+    web.register(mid, 'A', 'S1', 'G1')
+    until(lambda: manager.plan_status == 'applied', executor, optimizer)
+    manager.observe_slots(False, False)
+    # Recovery between committing the step and saving the navigation UUID.
+    assert manager.claim_next_goal()
+    assert not manager.state.nav_goal_id
+    manager.state.recovery_required = True
+    hold = web.hold(mid)
+    assert web.snapshot()['control_hold']['separate_recovery']
+    assert web.release(mid, hold['hold_id'])['outcome'] == 'accepted'
+    assert web.snapshot()['control_hold'] is None
+    assert manager.state.recovery_required and not web.authorized

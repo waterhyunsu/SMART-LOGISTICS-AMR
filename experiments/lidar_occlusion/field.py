@@ -10,6 +10,7 @@ from math import degrees, isfinite, pi
 
 # LaserScan angles and ranges are float32, including inclusive boundaries.
 MIN_M, NEAR_M = array("f", [.16, .30])
+MAX_M = 8.
 TURN_EPS_DEG = 1e-4
 
 

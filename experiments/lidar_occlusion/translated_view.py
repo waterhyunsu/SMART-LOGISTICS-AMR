@@ -74,7 +74,7 @@ def _return_frames(regions, pose, yaw_error_deg, scans):
     for row in scans:
         scan, _ = _read(row)
         rays = [(wrap(scan.angle(i)), r) for i, r in enumerate(scan.ranges)
-                if NEAR_M < r <= limit and scan.minimum <= r < scan.maximum
+                if NEAR_M < r <= limit and scan.measured(r)
                 and round(wrap(scan.angle(i))) not in posts]
         if not rays:
             continue
@@ -127,7 +127,7 @@ def _background(scans, bins, position_error_m, yaw_error_deg):
             nearest = {}
             for i, depth in enumerate(scan.ranges):
                 a = wrap(round(scan.angle(i)))
-                if a in bins and NEAR_M < depth < scan.maximum and depth >= scan.minimum:
+                if a in bins and NEAR_M < depth and scan.measured(depth):
                     nearest[a] = min(depth, nearest.get(a, depth))
             for a, depth in nearest.items():
                 direct[a] += 1

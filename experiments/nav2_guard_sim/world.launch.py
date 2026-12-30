@@ -102,10 +102,22 @@ def generate_launch_description():
         sdf.find('world/physics/max_step_size').text = '0.010'
         build_world(sdf, model, params, json.loads(config.read_text()))
         map_path = config.with_name('map.yaml')
+    bridge = yaml.safe_load((tb / 'configs/turtlebot3_waffle_bridge.yaml').read_text())
+    if near_trip:
+        # Headless F75 uses DiffDrive odometry and the independent world pose.
+        # Only wheel animation consumes this feed. Keep both physical joints,
+        # DiffDrive, odom TF and the robot_state_publisher's static sensor TF.
+        joints = model.find("plugin[@name='gz::sim::systems::JointStatePublisher']")
+        if (joints is not None and joints.findtext('topic') == '/joint_states'
+                and {j.text for j in joints.findall('joint_name')} ==
+                {'wheel_left_joint', 'wheel_right_joint'}):
+            model.remove(joints)
+            bridge = [row for row in bridge if not (
+                row['direction'] == 'GZ_TO_ROS' and row['topic_name'] == 'joint_states')]
     sdf.find('world').append(model)
     ET.ElementTree(sdf).write(folder / 'trial.sdf', encoding='utf-8')
 
-    bridge = yaml.safe_load((tb / 'configs/turtlebot3_waffle_bridge.yaml').read_text())
+
     inputs = [row for row in bridge if row['direction'] != 'GZ_TO_ROS']
     if len(inputs) != 1 or inputs[0]['topic_name'] != 'cmd_vel':
         raise ValueError('Unexpected simulator bridge configuration')

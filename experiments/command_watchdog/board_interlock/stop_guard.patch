@@ -48,9 +48,43 @@
 +    if (awaiting_stop_feedback() && millis() == zero_transmitted_at) return;
      pre_time = millis();
 
-@@ -847,4 +873,5 @@
+@@ -847,9 +873,17 @@
          return;
        }
 +      if (!stop_feedback_permitted()) return;
++      const bool ordinary_feedback = awaiting_stop_feedback();
        const bool active = wheels_armed;
        observe_wheels(started, pair[0], pair[1]);
+ #ifdef MOVEIT_BUS_TRIAL
+       if (active && !wheels_armed) { fail_wheel_bus(); return; }
+       if (!active && unconfirmed_stop && (!zero_transmitted || started != zero_transmitted_at)) {
++        // Preserve the first complete reply before terminal silence. The
++        // host command and the cached velocities cannot supply this pair.
++        if (ordinary_feedback)
++          bus_fault.inhibit_after_readback(millis(),
++              {1, pair[0].valid, started, pair[0].goal, pair[0].velocity},
++              {2, pair[1].valid, started, pair[1].goal, pair[1].velocity});
+         fail_wheel_bus(true);
+         return;
+--- a/src/turtlebot3/bus_stop.hpp
++++ b/src/turtlebot3/bus_stop.hpp
+@@ -85,4 +85,19 @@
+   }
+
++  // The caller already sent the ordinary zero and read both wheels. Keep
++  // the terminal result even if one wheel has reached zero. No retry.
++  void inhibit_after_readback(uint32_t now, Reading left, Reading right) {
++    if (latched()) return;
++    inhibit_after_zero(now);
++    if (left.started_ms != right.started_ms ||
++        now - left.started_ms >= WheelStatus::timeout_ms) return;
++    read_ = left.started_ms;
++    const Wheel l = classify(left, 1), r = classify(right, 2);
++    if (l < Wheel::residual_goal || r < Wheel::residual_goal ||
++        (l == Wheel::zero && r == Wheel::zero)) return;
++    left_ = l;
++    right_ = r;
++  }
++
+   // Each action may be consumed once, synchronously, with bounded I/O.
+   Action next(uint32_t now) {

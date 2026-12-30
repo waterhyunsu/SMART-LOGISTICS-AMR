@@ -4,10 +4,18 @@
 
 ### 휴대폰에서 운반 요청부터 인수까지
 
-1. 가로 휴대폰 `/handoff`에서 **짐 운반 요청하기**를 누르고 짐을 맡길 수거지와 받을 전달지를 선택한다. 로봇이 보고한 현재 지점이 수거지라면 먼저 선택되며 변경할 수 있다. HOME이나 위치 미확인은 직접 선택한다. 휴대폰의 GPS를 사용하지 않는다.
-2. PC `/`에 같은 번호의 **휴대폰 요청**이 보이면 경로와 적재함을 확인하고 첫 출발을 **미션 실행 요청**으로 승인한다. 운행 중 추가 주문은 현재 목적지를 유지한다. 다음 지점이 바뀔 수 있으면 인계 뒤 확정한다고 표시한다.
-3. 휴대폰의 현재 목적지, 다음 목적지와 `내 요청`을 확인한다. 수거지 도착 후 안내한 칸에 넣고 **적재 확인**, 전달지에서 짐을 꺼내 수령인에게 건넨 뒤 **짐 인수 확인**을 누른다. 센서가 없으면 휴대폰은 잠기며 센서 미사용 SIM의 수동 인계는 PC에서 한다.
-4. 이 탭의 요청 번호는 새로고침 후에도 현재 미션에서 다시 표시된다. 주문을 다시 확인할 때는 같은 요청 ID를 쓴다. `origin`은 최초 요청 화면(`phone`, `pc`, `kiosk`) 표기용이다. 기존 DB와 미지정 요청은 출처 미상이며 실행 권한 판단에 쓰지 않는다.
+기본 두 칸 MOCK과 `--sim-bag-stop` 공항 SIM에서는 PC의 출발 버튼을 누를 일이 없다.
+
+1. 직원이 `/kiosk`에서 수거지와 전달지를 등록한다. 휴대폰 `/handoff`에서도 바로 요청할 수 있다. 첫 주문은 A가 계획과 두 칸 상태, 주행 준비를 확인한 뒤 수거지로 배차한다.
+2. 수거지에 도착하면 휴대폰에 표시된 주문과 칸을 확인하고 짐을 넣는다. 해당 칸이 감지되고 다른 칸의 상태도 일치할 때 **적재 확인**을 누른다. 전달지에서는 짐을 꺼내 건넨 뒤 **짐 인수 확인**을 누른다. 감지만으로 다음 목표를 보내지 않는다.
+3. 이동 중 추가 주문을 넣어도 진행 중인 목표는 유지된다. C가 남은 순서를 다시 계산하고 A가 인계 뒤 새 순서를 적용한다. MOCK은 지점 간 직선거리, 공항 SIM은 Nav2 계획 비용표를 사용한다. 모든 전달이 끝나면 HOME으로 복귀한다.
+4. 관제 `/`에서는 현재 위치·진행 중인 작업·다음 목적지·각 칸과 알림을 본다. **운행 정지**를 누르면 다음 배차와 인계가 잠긴다. SIM은 기존 목표 취소를 요청하고 종료를 확인한다. 요청 직후에는 결과가 미확인일 수 있다. 현장과 화면을 확인하고 **정지 해제 및 운행 재개**를 누른다. 별도의 가방 이탈이나 재시작 복구는 그대로 남는다.
+
+같은 구간에 짐이 두 개라면 첫 접수 후 **추가 접수**로 같은 수거지와 전달지를 선택한다. 진행 중인 운반 번호를 확인하고 새 짐일 때만 **별도 수하물 추가 접수**를 누른다. 운반 현황에서 현재 처리 중인 번호와 배정 칸을 대조할 수 있다. 휴대폰은 같은 지점의 다음 인계와 다른 지점으로의 출발을 구분한다. 적재 예정 칸은 휴대폰 인계가 수락된 뒤 배정이 확정된다.
+
+추가 접수 직후 다음 순서가 미확정이면 관제 지도는 현재 구간까지만 표시한다. 정지 요청 결과를 받지 못하면 상단에 안내가 남는다. 현장에서 먼저 로봇 상태를 확인한다. 대기 중 **배차 일시 정지**를 누르면 새 운반이 접수돼도 재개 전에는 출발하지 않는다.
+
+이 화면 분리는 인증이나 실물 비상정지 기능을 제공하지 않는다. 격리한 시연용 서버에서 사용한다. `origin`은 접수 화면 표시용이다. 접수 결과를 받지 못하면 같은 요청 ID로 확인한다.
 
 공항 지도 13지점과 가상 적재함 두 칸을 쓰는 예시다. 웹 의존성을 설치한 가상환경에서 저장소 루트 기준으로 실행한다.
 
@@ -16,14 +24,14 @@ assets="$PWD/experiments/airport_sim/assets"
 cd web_control
 RUN_MODE=MOCK NAV_MODE=MOCK MOCK_BAG_SLOTS=1 MOCK_SPEED=10 MOCK_NEXT_MISSION_AFTER_SEC=8 \
   WAYPOINTS_FILE="$assets/waypoints.yaml" MAP_FILE="$assets/airport.yaml" DB_PATH="$(mktemp -d)/web.db" \
-  python -m uvicorn app.main:app --host 127.0.0.1 --port 8001
+  python -m uvicorn app.main:app --host 127.0.0.1 --port 8002
 ```
 
-이 예시는 같은 PC에서 브라우저 두 창으로 확인한다. MOCK 센서는 도착 뒤 적재·하역을 모의하지만 인계 확인은 사람이 누른다. `MOCK_NEXT_MISSION_AFTER_SEC`을 지정하면 HOME 복귀 후 적재함이 비고 복구·인계 대기가 없는 상태가 지정 시간 동안 유지돼야 새 운행이 열린다. 기본값은 자동 전환 꺼짐이다. 새 운행은 다시 승인을 받는다. 지도 위 MOCK 위치는 표시용 예상 경로와 진행률로 그린다. SIM·실차 위치로 해석하지 않는다.
+이 예시는 같은 PC에서 브라우저 세 창으로 확인한다. MOCK 센서는 도착 뒤 적재·하역을 모의하지만 인계 확인은 사람이 누른다. `MOCK_NEXT_MISSION_AFTER_SEC`을 지정하면 HOME 복귀 후 적재함이 비고 복구·인계 대기가 없는 상태가 지정 시간 동안 유지돼야 새 운행이 열린다. 기본값은 자동 전환 꺼짐이다. 새 운행은 첫 주문을 기다린다. 지도 위 MOCK 위치는 표시용 예상 경로와 진행률로 그린다. SIM·실차 위치로 해석하지 않는다.
 
 ### 직원용 키오스크 시연
 
-MOCK·SIM에서 같은 서버의 `/kiosk`를 열면 직원이 수거 지점과 전달 지점을 고르고 운반 현황을 조회할 수 있다. 새 운행은 PC 관제(`/`)에서 승인하고, 적재·하역은 휴대폰(`/handoff`)에서 확인한다. 운행 중 접수된 추가 주문은 A의 재계획 정책을 따른다.
+MOCK·SIM에서 같은 서버의 `/kiosk`를 열면 직원이 수거 지점과 전달 지점을 고르고 운반 현황을 조회할 수 있다. 자동 배차 모드에서 인계는 휴대폰(`/handoff`)에서 확인한다. 운행 중 접수된 추가 주문은 A의 재계획 정책을 따른다.
 
 응답을 받지 못했다면 같은 탭에서 **등록됐는지 확인하기**를 누른다. 새로고침해도 같은 요청 ID를 사용한다. 연결이 끊기면 등록 버튼이 잠긴다. 로그인 기능이 없는 내부 시연용으로, 실차 접속이나 실행 권한을 제공하지 않는다.
 
@@ -69,7 +77,9 @@ python experiments/airport_sim/verify_browser_order.py --port 8000
 |---|---|---|
 | 화면 갱신 | `GET /v1/state` | `a_state`에 그대로 넣음 |
 | 주문 등록 | `POST /v1/jobs` `{mission_id, job_id, pickup, dropoff}` | 처음 보내기 전에 `/v1/state`의 `mission_id`를 읽어 기록에 저장, 재전송에도 같은 값 |
-| 미션 실행 | `POST /v1/run` `{mission_id}` | A가 허용 여부 결정 |
+| 관제 정지 | `POST /v1/hold` `{mission_id}` | E의 `POST /api/mission/hold`에서 전달 |
+| 관제 정지 해제 | `POST /v1/release` `{mission_id, hold_id}` | 최신 정지 건에 한해 E의 `POST /api/mission/release`에서 전달 |
+| 수동 실행·복구 | `POST /v1/run` `{mission_id}` | A가 허용 여부 결정 |
 | 재적재 후 출발 | `POST /v1/resume` `{mission_id, attempt_id}` | `POST /api/mission/resume`에서 전달. 자동 재전송 금지 |
 | 적재·하역 확인 | `POST /v1/handoffs` `{mission_id, step_id, event_id}` | 끊기면 같은 세 ID로 재전송 |
 
@@ -106,7 +116,7 @@ env -u PYTHONPATH RUN_MODE=SIM DB_PATH=/tmp/web_control_sim.db uvicorn app.main:
 - **SIM (VM 2코어, 2026-11-26~27, PR #25 `e5cd612` + 공항 SIM `9751721` + C + D + Gazebo):** 브라우저로 S4 → G8 → HOME `completed`. 연결 계약 점검 85개(거부·충돌·동시 요청·응답 유실 재전송·A/C/D/E 재시작) 기대대로, 같은 요청이 두 번 반영된 경우 없음. 정상 주행 completed 27/36(실패는 모두 VM 과부하로 인한 Nav2 경로 계산 시간 초과)
 - PR #25·#30 통합 시 G8 하역 대기에서 A를 재시작하고 D의 도착 확인과 재승인 후 HOME 복귀를 확인했다.
 
-## 빠른 재현 (MOCK, A 테스트 대역)
+## 센서 없는 기존 수동 호출 재현 (MOCK, A 테스트 대역)
 
 아래 명령은 작성 시 실제로 실행해 확인했다. 출력의 ID·시각은 실행마다 다르다.
 
@@ -115,7 +125,7 @@ env -u PYTHONPATH RUN_MODE=SIM DB_PATH=/tmp/web_control_sim.db uvicorn app.main:
 ```bash
 cd web_control
 python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
-env -u PYTHONPATH DB_PATH=/tmp/web_control_demo.db uvicorn app.main:app --host 0.0.0.0 --port 8000
+env -u PYTHONPATH MOCK_BAG_SLOTS=0 DB_PATH=/tmp/web_control_demo.db uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
 - 브라우저: `http://localhost:8000` (다른 PC에서는 `http://<서버 IP>:8000`)
@@ -405,6 +415,8 @@ E를 재시작하면 조회 번호는 1부터 다시 시작한다. 재접속한 
 | WS | `/ws` | 위 상태를 변경 시 전송 + 바뀐 것이 없어도 2초마다 재전송 |
 | POST | `/api/job-requests` `{pickup, dropoff}` | Job 요청. 선택 필드 `intent_id`는 소문자 16진수 32자리 |
 | POST | `/api/job-requests/{request_id}/retry` | 같은 ID 재전송 |
+| POST | `/api/mission/hold` `{mission_id}` | 현재 미션 정지 요청, 결과는 `a_state.control_hold`로 확인 |
+| POST | `/api/mission/release` `{mission_id, hold_id}` | 현장 확인 후 해당 정지만 해제. 응답 유실 시 상태부터 조회 |
 | POST | `/api/mission/run` `{mission_id}` | 미션 실행 요청 (INTERFACES §11.1). A가 허용 여부 결정 (SIM: A `POST /v1/run`) |
 | POST | `/api/handoffs` `{mission_id, step_id}` | 인계 요청 (새 event_id). 같은 단계에 결과 미확인·수락 기록이 있으면 409 |
 | POST | `/api/handoffs/{event_id}/retry` | 같은 event_id 재전송 (최종 결과가 있으면 재전송하지 않음) |

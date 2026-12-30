@@ -164,3 +164,16 @@ def test_scan_end_must_be_covered_and_windows_must_not_overlap():
     data[1][-1].scan_time = .7
     with pytest.raises(ValueError):
         stationary(odometry(), data)
+
+
+@pytest.mark.parametrize('depth', [8., 10.446])
+def test_ld08_overrange_controls_cannot_establish_observed_change(depth):
+    data = window(10, depth), window(20, .17), window(30, 2.)
+    for w in data:
+        for frame in w:
+            frame.range_min, frame.range_max = 0., 100.
+    result = compare(*data)
+    assert result.before.unknown == 5 and result.before.farther == 0
+    assert result.status == 'inconclusive' and result.during.near == 5
+    with pytest.raises(ValueError):
+        target_contrast(*data, bearing_deg=0., distance_m=.16, tolerance_m=.001)

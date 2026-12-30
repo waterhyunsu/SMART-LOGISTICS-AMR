@@ -108,6 +108,11 @@ class MissionRunIn(BaseModel):
     mission_id: str = Field(min_length=1, pattern=r"\S")
 
 
+class ReleaseIn(MissionRunIn):
+    model_config = {"extra": "forbid"}
+    hold_id: str = Field(min_length=1, pattern=r"\S")
+
+
 class BagResumeIn(MissionRunIn):
     model_config = {"extra": "forbid"}
     attempt_id: str = Field(min_length=1, pattern=r"\S")
@@ -153,6 +158,8 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             from .mock_mission import MockMissionManager
             client = MockMissionManager(waypoints, speed_scale=float(os.getenv("MOCK_SPEED", "4")),
                                         bag_sensors=os.getenv("MOCK_BAG_SLOTS", "1") != "0")
+            client.auto_dispatch = client.bag_sensors
+            client.requires_mission_id = client.auto_dispatch
             delay = os.getenv("MOCK_NEXT_MISSION_AFTER_SEC")
             if delay is not None:
                 try:
@@ -393,6 +400,27 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
         await broadcast()
         return {"mission_id": body.mission_id, **result}
 
+    async def control(action, **fields):
+        operation = getattr(client, action, None)
+        if operation is None:
+            raise HTTPException(409, "관제 제어가 연결되지 않았습니다")
+        try:
+            result = await operation(**fields)
+        except (MissionInputError, MissionConflict, MissionRecoveryPending) as e:
+            raise HTTPException(409, str(e))
+        except MissionTimeout:
+            raise HTTPException(504, "제어 결과 미확인. 현재 상태를 다시 확인하세요.")
+        await broadcast()
+        return result
+
+    @app.post("/api/mission/hold")
+    async def hold(body: MissionRunIn):
+        return await control("hold", mission_id=body.mission_id)
+
+    @app.post("/api/mission/release")
+    async def release(body: ReleaseIn):
+        return await control("release", mission_id=body.mission_id, hold_id=body.hold_id)
+
     @app.post("/api/mission/resume")
     async def resume_bag(body: BagResumeIn):
         if run_mode != "SIM" or not hasattr(client, "resume_bag"):
@@ -463,6 +491,8 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
                     raise HTTPException(400, "A MOCK 에 가상 센서 조작이 없습니다 (combined_mock_sensors.py 로 띄우세요)")
                 await broadcast()
                 return {"enabled": True, **r.json()}
+            if body.enabled is False and getattr(client, "auto_dispatch", False):
+                raise HTTPException(409, "자동 운행 중에는 적재함 감지를 유지합니다")
             if body.enabled is not None:
                 client.bag_sensors = body.enabled
             if body.auto is not None:
@@ -478,8 +508,18 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
         nav_mode, nav_client = "OFF", None
     register_navigation(app, db, BASE_DIR / "static", nav_mode=nav_mode, client=nav_client,
                         logistics_url=getattr(client, "base_url", None),
-                        logistics_busy=lambda: bool(getattr(client, "run_authorized", False))
+                        logistics_busy=lambda: bool(getattr(client, "run_authorized", False) or getattr(client, "hold_id", None))
                         and getattr(client, "mission_status", "idle") in ("active", "returning_home"))
+
+    if run_mode == "MOCK" and getattr(client, "auto_dispatch", False):
+        # 같은 이벤트 루프 안에서 무적재 이동의 현재 점유와 미확인 명령을 함께 본다.
+        from .navigation_mock import MockNavigationA
+
+        def available():
+            nav = app.state.nav
+            return nav is None or (isinstance(nav, MockNavigationA) and not nav.active
+                                   and not nav.unavailable and not app.state.nav_summary.get("lock"))
+        client.can_dispatch = available
 
     if run_mode == "MOCK":
         @app.get("/sensors", include_in_schema=False)

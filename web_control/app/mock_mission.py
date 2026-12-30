@@ -8,14 +8,11 @@ A의 실제 코드와 같은 이름·순서·결과 값을 쓴다 (2026-11-23 ma
                                                               step_status, job_status, current_goal, plan_status
   - ros2_ws/src/mission_manager/mission_manager/persistence.py 복구 중 새 인계 → RecoveryPending
 
-문서 기준으로 넣은 것 (A 코드에는 아직 없음):
-  - 미션 실행 요청 (INTERFACES §11.1, §4.6). A가 실행을 허용하기 전에는 작업이 등록돼도 다음 목표를 넘기지 않는다
-    (claim_next_goal → None). 허용 조건: 등록된 작업 있음, 완료 전, 복구 확인 중 아님, 준비 상태 정상(ready).
-    호출 이름·결과 값은 A 구현이 올라오면 그대로 맞춘다.
+기본 시연에서는 첫 접수 후 두 칸과 운행 준비를 확인해 배차한다.
+센서를 끈 시험에서는 기존 수동 실행 요청을 유지한다.
 
 A와 다른 점 (대역이라 단순화):
-  - 방문 순서 최적화(C)는 하지 않는다. 남은 단계를 등록 순서 그대로 계획한다
-    (A의 test/mock_optimizer.py 처럼 받은 순서를 그대로 돌려주는 수준). 계획은 즉시 승인된다.
+  - 자동 배차 시 C의 방문 순서 계산에 MOCK 직선 거리를 사용한다. 기존 수동 시험 대역은 고정 순서를 쓴다.
   - 주행(D)은 지점 사이를 일정 시간에 걸쳐 이동한 것으로 흉내만 낸다.
   - 미션 ID는 실행마다 하나다 (A는 DB 하나 = 미션 하나, 기본 uuid4).
 
@@ -45,7 +42,7 @@ import time
 from uuid import uuid4
 from graphlib import CycleError, TopologicalSorter
 
-from .mission_client import DROPOFF, PICKUP, MissionInputError, MissionRecoveryPending, MissionTimeout
+from .mission_client import DROPOFF, PICKUP, MissionConflict, MissionInputError, MissionRecoveryPending, MissionTimeout
 
 ROBOT_SPEED = 0.22  # m/s
 
@@ -66,6 +63,9 @@ class MockMissionManager:
         self.wps = waypoints
         self.scale = speed_scale
         self.auto_run = auto_run
+        self.auto_dispatch = False
+        self.can_dispatch = lambda: True
+        self.hold_id = None
         # ---- A contract.MissionState 와 같은 필드
         self.steps: dict[str, dict] = {}            # step_id → TaskStep (등록 순서 유지)
         self.completed: set[str] = set()
@@ -81,7 +81,7 @@ class MockMissionManager:
         self.plan_status = "idle"
         self.candidate: list[str] | None = None     # 운행 중 받은 계획 (현재 단계 인계 후 적용)
         self.recovery_required = False
-        self.run_authorized = False   # 미션 실행 허용 여부 (문서 §11.1·§4.6, A 코드 미구현)
+        self.run_authorized = False   # A의 배차 허용 여부
         self.ready = True             # 준비 상태 (MOCK: 결함 주입으로 False 가능)
         # ---- 검증용
         self.handoff_accept_count: dict[str, int] = {}   # 단계별 완료 전이 횟수
@@ -133,6 +133,8 @@ class MockMissionManager:
     duplicate_means_registered = True   # A register_jobs는 같은 job_id 재전송을 'duplicate' 오류로 거부한다 (MOCK 한정 해석)
 
     async def register_jobs(self, steps, start_waypoint_id, cost_revision, mission_id=None):
+        if mission_id is not None and mission_id != self.mission_id:
+            raise MissionConflict("이전 운행에서 보낸 주문입니다")
         return self._fault(lambda: self._register_jobs(steps, start_waypoint_id, cost_revision))
 
     async def handoff(self, event_id, mission_id, step_id):
@@ -146,7 +148,7 @@ class MockMissionManager:
         return self._snapshot()
 
     def _maybe_next_mission(self):
-        if self.next_mission_after is None:
+        if self.next_mission_after is None or self.hold_id:
             return
         idle_home = (self.work_completed and self.home_status == "home" and not self.waiting and not self.recovery_required
                      and (not self.bag_sensors or all(o is False for o in self.occupied)))
@@ -165,12 +167,48 @@ class MockMissionManager:
         self.handoff_accept_count = {}
         self.slot_jobs, self.slot_alarm, self._arrived_at, self._done_at = [None, None], False, None, None
 
+    def _may_release(self):
+        if not self.ready or self.recovery_required or not self.bag_sensors or not self.can_dispatch():
+            return False
+        slots = self.bag_slots()
+        return slots["dispatch_ready"] or (self.waiting and slots["handoff_ready"])
+
+    async def hold(self, mission_id):
+        if mission_id != self.mission_id or not self.auto_dispatch or self.mission_status == "completed":
+            raise MissionConflict("현재 자동 운행을 확인하세요")
+        self.hold_id = self.hold_id or uuid4().hex
+        self.run_authorized = False
+        # 원래 구간과 진행률을 유지해야 정지 중에도 지도에서 같은 위치에 보인다.
+        return {"outcome": "accepted", "hold_id": self.hold_id}
+
+    async def release(self, mission_id, hold_id):
+        if (not self.hold_id or mission_id != self.mission_id or hold_id != self.hold_id
+                or not self._may_release()):
+            raise MissionConflict("최신 정지 상태와 적재함을 확인하세요")
+        self.hold_id = None
+        # 마지막 인계 직후에는 HOME 목표를 아직 할당하지 않았을 수도 있다.
+        if self.mission_status == "returning_home":
+            self.run_authorized = True
+        elif self.steps and self._request_mission_run(mission_id)["outcome"] != "accepted":
+            self.hold_id = hold_id
+            raise MissionConflict("출발 조건을 확인하세요")
+        if self.move:
+            self.move["t0"] = time.monotonic() - self.move.get("progress", 0.0) * self.move["dur"]
+        return {"outcome": "accepted"}
+
+    def _start_if_ready(self):
+        if (self.auto_dispatch and self.steps and not self.current and not self.completed
+                and not self.run_authorized and not self.hold_id and self._may_release()):
+            self._request_mission_run(self.mission_id)
+
     # ---------------------------------------------------------------- 미션 실행 요청 (문서 기준)
     def _request_mission_run(self, mission_id):
         if not isinstance(mission_id, str) or not mission_id.strip():
             raise MissionInputError("mission_id must be a nonempty string")
         if mission_id != self.mission_id:
             return {"outcome": "rejected", "reason": "다른 미션"}
+        if self.hold_id or (self.auto_dispatch and not self.can_dispatch() and not self.run_authorized):
+            return {"outcome": "rejected", "reason": "관제 정지 또는 다른 운행 중"}
         if self.work_completed:
             return {"outcome": "rejected", "reason": "이미 완료된 미션"}   # 완료 뒤에는 실행 허용 여부와 관계없이 거부
         if not self.waiting and not self.payload_ready():
@@ -196,7 +234,9 @@ class MockMissionManager:
         if not start_waypoint_id.strip() or not cost_revision.strip():
             raise MissionInputError("missing start waypoint or cost revision")
         self._add_steps(steps)
-        return self._request_plan(cost_revision)
+        version = self._request_plan(cost_revision)
+        self._start_if_ready()
+        return version
 
     def _add_steps(self, steps):
         """A contract.add_steps: 수거·전달 쌍을 한 번에 검증한 뒤 등록."""
@@ -223,6 +263,9 @@ class MockMissionManager:
             TopologicalSorter({k: s["prerequisite_ids"] for k, s in additions.items()}).prepare()
         except CycleError as e:
             raise MissionInputError("cyclic prerequisites") from e
+        pending = self.steps.keys() - self.completed - {self.current}
+        if self.auto_dispatch and len(pending) + len(additions) > 8:
+            raise MissionInputError("남은 작업이 8단계를 초과합니다")
         self.steps.update(additions)
 
     def _request_plan(self, cost_revision):
@@ -230,13 +273,46 @@ class MockMissionManager:
         self.latest_request_id += 1
         self.cost_revision = cost_revision
         remaining = [s for s in self.steps if s not in self.completed and s != self.current]
-        if self.bag_sensors:
+        if self.auto_dispatch:
+            remaining = self._optimized_order(remaining)
+        elif self.bag_sensors:
             remaining = self._two_slot_order(remaining)
         if self.current:
             self.candidate, self.plan_status = remaining, "deferred"
         else:
             self._apply(remaining)
         return self.latest_request_id
+
+    def _optimized_order(self, remaining):
+        # ROS 없이 web_control에서 실행할 때도 저장소의 순수 Python 계산기를 공유한다.
+        from importlib.util import find_spec
+        if find_spec("route_optimizer") is None:
+            from pathlib import Path
+            import sys
+            sys.path.append(str(Path(__file__).resolve().parents[2] / "ros2_ws/src/route_optimizer"))
+        from route_optimizer.planner import find_best_order
+
+        start = self.steps[self.current]["waypoint_id"] if self.current else self.at_wp
+        waypoints = {key: self.steps[key]["waypoint_id"] for key in remaining}
+        points = set(waypoints.values()) | {start, "HOME"}
+        costs = {(a, b): math.dist(tuple(self._xy(a).values()), tuple(self._xy(b).values()))
+                 for a in points for b in points}
+        done = self.completed | ({self.current} if self.current else set())
+        delta = {k: 1 if s["kind"] == PICKUP else -1 for k, s in self.steps.items()}
+        aboard = sum(delta[k] for k in done)
+
+        def fits(order):
+            count = aboard
+            for key in order:
+                count += delta[key]
+                if not 0 <= count <= 2:
+                    return False
+            return True
+
+        order, _ = find_best_order(
+            waypoints, {k: self.steps[k]["prerequisite_ids"] for k in remaining},
+            costs, start, satisfied=done, order_allowed=fits, return_to="HOME")
+        return list(order)
 
     def _two_slot_order(self, remaining):
         """두 칸 모드 MOCK 계획: 칸이 남으면 수거를 먼저, 꽉 차면 실은 주문부터 전달 (C 최적화 대신 단순 규칙).
@@ -336,6 +412,8 @@ class MockMissionManager:
         if self.home_status != "returning":
             return False
         self.home_status = "home"
+        if self.auto_dispatch:
+            self.run_authorized = False
         self.at_wp = "HOME"
         self.robot, self.move = dict(self._xy("HOME")), None
         return True
@@ -362,6 +440,8 @@ class MockMissionManager:
         if event_id in self.handoff_results:
             original_step, outcome = self.handoff_results[event_id]
             return outcome if original_step == step_id else "conflict"
+        if self.hold_id or (self.auto_dispatch and (not self.ready or not self.run_authorized)):
+            return "rejected"
         # A node.handoff: 두 칸 모드에서는 센서 조건(handoff_ready)이 맞아야 대상 칸이 확인된 것으로 본다
         verified = None
         if self.bag_sensors:
@@ -377,6 +457,8 @@ class MockMissionManager:
         # A node.handoff: 인계가 끝나면 보류된 계획을 적용
         if completed_now and self.candidate is not None:
             self._apply(self.candidate)
+        if completed_now and self.auto_dispatch and self.mission_status == "completed":
+            self.run_authorized = False
         return outcome
 
     # ---------------------------------------------------------------- 가상 적재함 (A PR #32 node.slot_status 규칙)
@@ -458,7 +540,7 @@ class MockMissionManager:
         alert = self._track_unloading()
         steps = [{**s, "status": self.step_status(sid)} for sid, s in self.steps.items()]
         job_ids = list(dict.fromkeys(s["job_id"] for s in self.steps.values()))
-        robot = {**self.robot, "at": self.at_wp, "moving_to": self.move["to"] if self.move else None}
+        robot = {**self.robot, "at": self.at_wp, "moving_to": self.move["to"] if self.move and not self.hold_id else None}
         if self.move:  # 관제 지도에서만 쓰는 구간 정보. 원래 MOCK 좌표와 운행 시간은 그대로 둔다.
             robot["mock_leg"] = {"start": dict(self.move["from"]), "progress": self.move.get("progress", 0.0)}
         return {
@@ -469,6 +551,9 @@ class MockMissionManager:
             "active_version": self.active_version,
             "cost_revision": self.cost_revision,
             "recovery_required": self.recovery_required,
+            "auto_dispatch": self.auto_dispatch,
+            "control_hold": ({"hold_id": self.hold_id, "confirmed": True,
+                              "can_release": self._may_release()} if self.hold_id else None),
             "run_authorized": self.run_authorized,
             "ready": self.ready,
             "current_goal": self.current_goal(),
@@ -495,6 +580,14 @@ class MockMissionManager:
         self.at_wp = None
 
     def tick(self):
+        self._start_if_ready()
+        if self.auto_dispatch:
+            if self.hold_id or not self.run_authorized:
+                return
+            if not self.ready or self.recovery_required or (not self.waiting and not self.payload_ready()):
+                self.hold_id = uuid4().hex
+                self.run_authorized = False
+                return
         if self.move:
             m = self.move
             k = min(1.0, (time.monotonic() - m["t0"]) / m["dur"])

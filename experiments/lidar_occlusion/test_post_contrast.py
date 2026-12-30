@@ -68,3 +68,34 @@ def test_broad_surface_and_isolated_near_target_stay_outside_repeated_pairs():
 def test_reused_timestamps_do_not_establish_cross_scene_repetition():
     with pytest.raises(ValueError):
         post_contrast.compare([sweep(1)], [sweep(1)], CENTERS)
+
+
+def test_bare_hex_review_preserves_triples_subminimum_and_external_surfaces():
+    rows = [sweep(t) for t in (1, 2)]
+    for row in rows:
+        row['ranges'][202:205] = [.180, .160, .159]
+        row['ranges'][170:183] = [.29] * 13
+    stats = post_contrast.compare(rows[:1], rows[1:], CENTERS, flat_mm=5.5)['recordings'][0]
+    assert stats['retained_near'] == 18 and stats['outside_pairs'] == 16
+    assert stats['outside_runs'] == 13
+    assert stats['post_pairs']['front_right']['total'] == 0
+    front = stats['post_runs']['front_right']
+    assert front['points'] == 3 and front['below_min'] == 1
+    assert front['bare_overlap'] == 1 and front['off_bare'] == 1
+    assert front['farthest_off_bare']['range_mm'] == 180
+    rear = stats['post_runs']['rear_left']
+    assert rear['farthest_off_bare']['dx_mm'] == pytest.approx(-18., abs=1.)
+    assert rear['farthest_off_bare']['dy_mm'] == pytest.approx(30., abs=1.)
+    assert rows[0]['ranges'][202:205] == [.180, .160, .159]
+
+
+def test_survey_comparison_uses_half_bin_and_range_error_without_expanding_mask():
+    # 2 degrees from a support at 170 mm. At the centre the ray misses,
+    # but the nearest edge of a 2 degree grid cell can intersect a corner.
+    assert post_contrast._bare_overlap(2., 170, 2., 0., 170, 5.5)
+    assert not post_contrast._bare_overlap(2., 170, 1., 0., 170, 5.5)
+    assert post_contrast._bare_overlap(0., 183, 2., 0., 170, 5.5)
+    assert not post_contrast._bare_overlap(0., 184, 2., 0., 170, 5.5)
+    for width in (0, -1, float('nan'), float('inf')):
+        with pytest.raises(ValueError):
+            post_contrast.compare([sweep(1)], [sweep(2)], CENTERS, flat_mm=width)

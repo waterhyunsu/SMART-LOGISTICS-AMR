@@ -66,7 +66,7 @@ def target_contrast(before, during, after, *, bearing_deg, distance_m, tolerance
                 raise ValueError('expected ordered base_scan windows without internal gaps')
             last = t
             scan = Scan.from_laserscan(msg)
-            if not scan.minimum <= low < high < scan.maximum:
+            if not (scan.measured(low) and scan.measured(high) and low < high):
                 raise ValueError('target band outside sensing range')
             frames += 1
             rays = [(i, r) for i, r in enumerate(scan.ranges)
@@ -78,7 +78,7 @@ def target_contrast(before, during, after, *, bearing_deg, distance_m, tolerance
             if hits and supports:
                 masked += bool(hits.intersection(review(scan, supports).self_hits))
             if (not rays or scan.step > 2. or len(scan.ranges) * scan.step < 355
-                    or not scan.covers(sector) or any(not scan.valid(r) for _, r in rays)):
+                    or not scan.covers(sector) or any(not scan.measured(r) for _, r in rays)):
                 unknown += 1
             elif all(r > high + tolerance_m for _, r in rays):
                 farther += 1

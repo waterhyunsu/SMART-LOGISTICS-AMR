@@ -79,10 +79,19 @@ def test_terminal_request_selects_leg_but_cannot_approve_it(tmp_path, monkeypatc
     from . import onboard_nav
     monkeypatch.setattr(onboard_nav, 'check_env', lambda env: None)
     target = 'HOME'
+    from . import onboard_home
+    map_gid = b'm'*16
+    restart = False
+    monkeypatch.setattr(onboard_home, '_pins', lambda _: {b'M': map_gid, b'P': b'p'*16})
 
     @contextmanager
     def select(directory):
-        yield lambda: target
+        def take():
+            nonlocal map_gid
+            if restart:
+                map_gid = b'n'*16
+            return target
+        yield take
 
     monkeypatch.setattr(onboard_goal, 'inbox', select)
     run = Mock(return_value='returned')
@@ -93,14 +102,22 @@ def test_terminal_request_selects_leg_but_cannot_approve_it(tmp_path, monkeypatc
     build = Mock(return_value=nullcontext(reader))
     monkeypatch.setattr(onboard_supervision, 'onboard_reader', build)
     peers = b'c'*16, b's'*16
-    settings = dict(directory=tmp_path, drive=drive, evidence=record, peer_gids=peers)
+    settings = dict(directory=tmp_path, drive=drive, evidence=record, peer_gids=peers, pose_gid=b'p'*16)
     with pytest.raises(ValueError, match='own reader'):
         direct_owner.run_onboard_leg('node', 'exe', pair, read_frame=reader, **settings)
     with pytest.raises(ValueError, match='F75'):
         direct_owner.run_onboard_leg('node', 'exe', pair, **settings)
     run.assert_not_called()
     target = 'F75'
-    assert direct_owner.run_onboard_leg('node', 'exe', pair, **settings) == 'returned'
+    restart = True
+    with pytest.raises(ValueError, match='HOME sources'):
+        direct_owner.run_onboard_leg('node', 'exe', pair, map_gid=b'm'*16, **settings)
+    build.assert_not_called()
+    run.assert_not_called()
+    restart = False
+    map_gid = b'm'*16
+    assert direct_owner.run_onboard_leg(
+        'node', 'exe', pair, map_gid=map_gid, **settings) == 'returned'
     build.assert_called_once_with('node', peers)
     run.assert_called_once_with('node', 'exe', pair, 'F75', onboard=True, read_frame=reader, **settings)
     # A finished or interrupted trial is not a new outbound session.

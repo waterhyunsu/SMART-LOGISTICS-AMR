@@ -249,7 +249,7 @@ class RequestService:
             try:
                 state = await self.client.snapshot()
                 released = _released_mission(state)
-                if "event_id" in row and state.get("handoff_requires_run"):
+                if "event_id" in row and (state.get("handoff_requires_run") or state.get("control_hold")):
                     return True
             except Exception:
                 return True
@@ -268,14 +268,14 @@ class RequestService:
         counts = {"job_requests": 0, "handoffs": 0}
         blocked = set()
         released = _released_mission(state)
-        handoff_requires_run = state and state.get("handoff_requires_run")
+        handoff_held = state and (state.get("handoff_requires_run") or state.get("control_hold"))
         ordered_retries = getattr(self.client, "idempotent_resend", False)
         for row in rows:
             kind, key, mission = row["kind"], row["id"], row["mission_id"]
             # Keep unavailable records in intake order. Only startup can treat a
             # PENDING_SEND as interrupted. A live poll must leave it in flight.
             held = row["status"] == "RECOVERY_PENDING" and (
-                not released or mission != released or (kind == "handoffs" and handoff_requires_run)
+                not released or mission != released or (kind == "handoffs" and handoff_held)
             )
             if held or (polling and row["status"] == "PENDING_SEND"):
                 if ordered_retries:

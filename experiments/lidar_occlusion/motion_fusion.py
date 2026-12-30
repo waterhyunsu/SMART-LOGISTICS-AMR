@@ -136,7 +136,7 @@ class _Frame:
 
     def beyond(self, i, outer):
         depth = self.scan.ranges[i]
-        return self.scan.valid(depth) and depth < self.scan.maximum and depth > outer
+        return self.scan.measured(depth) and depth > outer
 
     def sees(self, tile, laser=None, *, limits=None):
         # Enlarge the target by worst intra-scan motion. No interpolation

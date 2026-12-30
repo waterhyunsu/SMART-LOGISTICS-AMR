@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from math import asin, degrees, isfinite
 
-from .field import MIN_M, NEAR_M, TURN_EPS_DEG, validate_geometry
+from .field import MAX_M, MIN_M, NEAR_M, TURN_EPS_DEG, validate_geometry
 
 EPS = 1e-6  # float32 scan angles in the Gazebo samples
 
@@ -66,6 +66,13 @@ class Scan:
 
     def valid(self, value):
         return value > 0 and self.minimum <= value <= self.maximum
+
+    def measured(self, value):
+        """LDS-02 direct evidence excludes saturation, even under LD08's 0..100 m metadata.
+
+        Check raw positive near hits separately before using this for visibility.
+        """
+        return MIN_M <= value < MAX_M and self.minimum <= value < self.maximum
 
     def covers(self, local):
         span = len(self.ranges) * self.step

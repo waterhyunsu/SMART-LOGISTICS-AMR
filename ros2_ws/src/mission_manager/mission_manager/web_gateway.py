@@ -5,6 +5,7 @@ from dataclasses import asdict
 import sqlite3
 import sys
 from time import monotonic
+from uuid import uuid4
 
 from aiohttp import web
 import rclpy
@@ -31,9 +32,16 @@ class InputConflict(ValueError):
 
 class WebMission:
     def __init__(self, manager, navigation, revision, waypoints, *, stop_available=None,
-                 commands=None, costs=None):
+                 commands=None, costs=None, auto_dispatch=False):
         # The paired MOCK binds both routes to the same ledger. The dedicated
         # airport SIM gateway exposes no standalone navigation routes.
+        if auto_dispatch and (commands is not None or manager.state.slot_jobs is None):
+            raise ValueError('automatic dispatch requires the dedicated two-beam SIM')
+        self.auto_dispatch = auto_dispatch
+        self._first_order = False
+        self._hold = None
+        self._operator_goal = None
+        self._position = None
         self.commands = commands
         self._owner = (LogisticsOwner(commands, manager.state.mission_id)
                        if commands is not None else None)
@@ -78,7 +86,11 @@ class WebMission:
                 raise InputConflict('mission is returning home or complete')
             if len(self._pending()) + 2 > MAX_PENDING_STEPS:
                 raise InputConflict('optimizer supports at most eight pending steps')
+            first = not stored
             self.manager.register_jobs([load, unload], self._start(), self.revision)
+            # New work only. Never turn a replay, restart or late addition into a restart command.
+            if self.auto_dispatch and first:
+                self._first_order = True
         return {'outcome': 'accepted', 'mission_id': mission_id, 'job_id': job_id}
 
     def _pending(self):
@@ -100,8 +112,68 @@ class WebMission:
                 and self.navigation.dispatch_client.service_is_ready()
                 and self.navigation.lookup_client.service_is_ready())
 
+    def hold(self, mission_id):
+        self.check_mission(mission_id)
+        if not self.auto_dispatch or self.manager.mission_status == 'completed':
+            raise InputConflict('control is not available for this mission')
+        state = self.manager.state
+        if not self._hold:
+            self._operator_goal = state.nav_goal_id if not state.recovery_required else None
+            self._hold = uuid4().hex
+        self.authorized = False
+        if self.manager.state.nav_goal_id and not self.manager.state.waiting:
+            self.navigation.hold_goal()
+        return {'outcome': 'accepted', 'hold_id': self._hold}
+
+    def _hold_status(self):
+        if not self._hold:
+            return None
+        state = self.manager.state
+        # A cancellation request alone is insufficient. Use the matching fresh D lookup.
+        confirmed = not state.nav_goal_id or state.waiting
+        if not confirmed:
+            report = self.navigation.last_report
+            confirmed = (self.navigation.boundary.prepared_ticket() is not None or
+                         (report is not None and report.lookup.nav_goal_id == state.nav_goal_id
+                          and self.navigation.boundary.fresh_absence(report.lookup)))
+        slots = self.manager.slot_status()
+        clear = slots['dispatch_ready'] or (state.waiting and slots['handoff_ready'])
+        separate_recovery = state.recovery_required and (
+            not self._operator_goal or self._operator_goal != state.nav_goal_id
+            or bool(self.navigation.bag_resume()))
+        return {'hold_id': self._hold, 'confirmed': confirmed,
+                'separate_recovery': separate_recovery,
+                'can_release': confirmed and clear and self._dispatch_ready()}
+
+    def release(self, mission_id, hold_id):
+        self.check_mission(mission_id)
+        if not self._hold or self._hold != hold_id:
+            raise InputConflict('refresh current hold')
+        status = self._hold_status()
+        if not status['can_release']:
+            raise RecoveryPending('stop confirmation, readiness or bag status pending')
+        state = self.manager.state
+        if status['separate_recovery'] or self.manager.mission_status == 'completed':
+            # A late HOME arrival or a separate recovery only clears the operator hold.
+            self._hold = None
+            return {'outcome': 'accepted'}
+        if state.recovery_required:
+            report = self.navigation.last_report
+            if (not report or report.lookup.nav_goal_id != state.nav_goal_id
+                    or self.navigation.approve_retry(report.lookup, explicitly_approved=True) is None):
+                raise RecoveryPending('stop evidence changed')
+            self.authorized = True
+            self._recovery_origin = None
+        elif state.steps and not self._first_order:
+            if self._authorize()['outcome'] != 'accepted':
+                raise RecoveryPending('route or readiness pending')
+        self._hold = None
+        return {'outcome': 'accepted'}
+
     def run(self, mission_id):
         self.check_mission(mission_id)
+        if self._hold:
+            raise RecoveryPending('operator hold active')
         if self._owner is not None:
             return self._owner.run(self._authorize)
         return self._authorize()
@@ -152,7 +224,7 @@ class WebMission:
         return self.ready() and (self._owner is None or self._owner.can_advance())
 
     def bag_resume(self):
-        if not self.manager.state.recovery_required or not isinstance(self.navigation, NavigationServices):
+        if self._hold or not self.manager.state.recovery_required or not isinstance(self.navigation, NavigationServices):
             return None
         status = self.navigation.bag_resume()
         if status:
@@ -202,8 +274,18 @@ class WebMission:
                 self.next_recovery_lookup = now + RECOVERY_LOOKUP_INTERVAL_SEC
                 self.navigation.lookup()
             return
+        if self._hold:
+            return
+        if self._first_order and self.manager.plan_status in ('rejected', 'failed', 'timeout'):
+            self._first_order = False
+        if (self._first_order and self._recovery_origin is None and not self.authorized
+                and not state.current and not state.completed and not state.nav_goal_id
+                and self.manager.plan_status == 'applied' and self._pending() == set(state.order)
+                and self._dispatch_ready() and self.manager.payload_ready()):
+            self._authorize()
         if not self.authorized:
             return
+        self._first_order = False
         if self.manager.mission_status == 'completed' or not self._dispatch_ready():
             self._pause_for_readiness()
             return
@@ -264,6 +346,8 @@ class WebMission:
     def handoff(self, mission_id, step_id, event_id):
         self.check_mission(mission_id)
         if event_id not in self.manager.state.handoff_results:
+            if self._hold:
+                raise RecoveryPending('operator hold active')
             if self._ownership_review():
                 raise RecoveryPending('logistics ownership or readiness requires review')
             if self.authorized and self.manager.state.waiting and not self.ready():
@@ -295,11 +379,15 @@ class WebMission:
             'kind': 'PICKUP' if step.kind == TaskStep.PICKUP else 'DROPOFF',
             'prerequisite_ids': list(step.prerequisite_ids), 'status': manager.step_status(step.step_id),
         } for step in state.steps.values()]
+        position = self._position
         return {
+            **({'robot': position[1]} if position and 0 <= monotonic() - position[0] < 1 else {}),
             **({'unloading_alert': alert} if alert else {}),
             **({'bag_slots': slots} if slots is not None else {}),
             'bag_resume': self.bag_resume(),
             'source': 'SIM', 'mission_id': state.mission_id,
+            'auto_dispatch': self.auto_dispatch, 'control_hold': self._hold_status(),
+            'dispatch_pending': self._first_order,
             'mission_status': 'recovery_required' if review else manager.mission_status,
             'plan_status': manager.plan_status, 'cost_revision': self.revision,
             'active_version': state.active_version, 'recovery_required': review or state.recovery_required,
@@ -357,6 +445,8 @@ def make_app(bridge):
 
     post('/v1/jobs', bridge.register, ('mission_id', 'job_id', 'pickup', 'dropoff'))
     post('/v1/run', bridge.run, ('mission_id',))
+    post('/v1/hold', bridge.hold, ('mission_id',))
+    post('/v1/release', bridge.release, ('mission_id', 'hold_id'))
     post('/v1/resume', bridge.resume, ('mission_id', 'attempt_id'))
     post('/v1/handoffs', bridge.handoff, ('mission_id', 'step_id', 'event_id'))
     return app
@@ -376,7 +466,21 @@ async def serve(manager, snapshot_path, port, *, sim_bag_stop=False):
             return pub.get_subscription_count() == 1
 
     bridge = WebMission(manager, NavigationServices(manager, request_stop=stop),
-                        revision, waypoints, stop_available=available, costs=costs)
+                        revision, waypoints, stop_available=available, costs=costs,
+                        auto_dispatch=sim_bag_stop)
+    if sim_bag_stop:
+        # Display-only, isolated public airport SIM. Never use world truth for navigation.
+        from math import isfinite
+        from nav_msgs.msg import Odometry
+        from rclpy.qos import qos_profile_sensor_data
+
+        def observe_position(msg):
+            pos = msg.pose.pose.position
+            if msg.header.frame_id == 'world' and isfinite(pos.x) and isfinite(pos.y):
+                bridge._position = (monotonic(), {'x': pos.x, 'y': pos.y})
+
+        manager.create_subscription(Odometry, '/airport/world_odom', observe_position,
+                                    qos_profile_sensor_data)
     executor = SingleThreadedExecutor(context=manager.context)
     executor.add_node(manager)
     manager.create_timer(0.1, bridge.advance)

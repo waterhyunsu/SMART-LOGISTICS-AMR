@@ -9,6 +9,7 @@ const hms = (iso) => { if (!iso) return ''; const d = new Date(iso), p = (n) => 
 const KO = {
   pending: '대기', executing: '이동 중', waiting_confirmation: '인계 대기', completed: '완료',
   run_on: '승인됨', run_off: '실행 요청 전', run_unapproved: '실행 미승인',
+  hold_pending: '정지 확인 중', hold_confirmed: '관제 정지 중',
   motion_unknown: '주행 상태 확인 필요', job_active: '처리 중',
   idle: '대기', active: '운행 중', returning_home: 'HOME 복귀 중', recovery_required: '복구 확인 중',
   applied: '계획 적용', deferred: '인계 후 재계획', rejected: '계획 거부', timeout: '계획 시간 초과', failed: '계획 실패',
@@ -44,6 +45,20 @@ function reasonKo(reason) {
   const hit = REASON_KO.find(([en]) => String(reason).includes(en));
   return hit ? hit[1] : String(reason);
 }
+// 추가 접수 때 현재 구간은 유지하고 새 순서가 확정되기 전까지 이전 계획은 그리지 않는다.
+const planFailed = a => ['failed', 'rejected', 'timeout'].includes(a.plan_status);
+function planNotice(a) {
+  if (a.plan_status === 'deferred') return '이번 인계 후 순서 확정';
+  if (a.plan_status === 'pending') return '방문 순서 계산 중';
+  if (planFailed(a)) return '다음 순서 미확정 · 계획 확인 필요';
+  return '';
+}
+function upcoming(a) {
+  if (planNotice(a)) return [];
+  const done = new Set((a.steps || []).filter(x => x.status === 'completed').map(x => x.step_id));
+  return (a.order || []).filter(id => id !== a.current_goal?.step_id && !done.has(id));
+}
+
 // 주문 등록을 미리 막아야 하는 이유 (A가 거부할 것이 확실한 경우만). null 이면 등록 가능
 const MAX_PENDING_STEPS = 8;   // A web_gateway.py 와 같은 값
 function orderBlock(a, aConnected) {
@@ -230,7 +245,7 @@ function judgeHandoff(snap, { wsConnected, submitting = false, requireSensors = 
     return { ...v, block: openEvent.status === 'RECOVERY_PENDING' ? 'A 복구 뒤 같은 요청을 다시 보냅니다.' : '이전 요청의 결과를 확인하는 중입니다.' };
   }
   if (!tiles) {
-    if (requireSensors) return { ...v, block: '적재함 센서가 연동되지 않았습니다.' };
+    if (requireSensors || a.auto_dispatch) return { ...v, block: '적재함 센서가 연동되지 않았습니다.' };
     return reapproval || { ...v, canConfirm: !submitting };
   }
   if (b.alarm) {
@@ -244,12 +259,28 @@ function judgeHandoff(snap, { wsConnected, submitting = false, requireSensors = 
   const unknown = tiles.find((t) => t.occ === null);
   if (unknown) return { ...v, block: `${unknown.n}번 칸 센서 신호가 없습니다. 관제 담당자에게 알려 주세요.` };
   if (reapproval) return reapproval;
-  if (notObserved(v, a) || b.handoff_ready !== true) return { ...v, waitSensor: true };
+  if (a.auto_dispatch && (a.control_hold || a.ready !== true || a.run_authorized !== true))
+    return { ...v, block: a.control_hold ? '관제 정지 중입니다.' : '운행 준비 상태를 확인하고 있습니다.' };
+  if (notObserved(v, a) || b.handoff_ready !== true)
+    return { ...v, waitSensor: true };
+  if (a.auto_dispatch) {
+    // 도착 뒤 제출할 주문, 칸 배정, 두 센서가 같은 인계를 가리켜야 한다.
+    const pick = step.kind === 'PICKUP';
+    const matches = kind && step.job_id && step.waypoint_id === goal.waypoint_id && b.alarm === false
+      && [1, 2].includes(target) && Array.isArray(b.jobs) && b.jobs.length === 2
+      && tiles.every(({ n, occ }, i) => {
+        const job = b.jobs[i];
+        if (n === target) return job === (pick ? null : step.job_id) && occ === pick;
+        return job !== step.job_id && (job === null || (typeof job === 'string' && !!job)) && occ === (job !== null);
+      });
+    if (!matches) return { ...v, block: '주문과 적재함 상태가 일치하지 않습니다. 대상 칸을 확인해 주세요.' };
+  }
   return { ...v, canConfirm: !submitting };
 }
 
-// 적재·하역 대기인데 도착 뒤 센서 표본을 아직 못 받음 (A bag_slots.observed_after_arrival === false) — 필드가 없으면 판단하지 않음
-const notObserved = (j, a) => j?.phase === 'arrived' && a?.bag_slots?.observed_after_arrival === false;
+// 자동 배차는 도착 뒤 센서 표본을 받았다는 응답이 있어야 인계한다.
+const notObserved = (j, a) => j?.phase === 'arrived' && !!a?.bag_slots
+  && (a.auto_dispatch ? a.bag_slots.observed_after_arrival !== true : a.bag_slots.observed_after_arrival === false);
 
 // 센서가 아는 것은 칸이 비었다는 사실뿐이다. 실제 인계는 직원이 확인한다.
 function needsDropoffConfirmation(j) {

@@ -16,8 +16,22 @@
 1. 기체에 Jazzy Nav2, 실차 설정 원본, 강의실 지도와 두 플러그인 `LockedRPP`·`ObservedObstacles`를 준비한다. 기본 브링업을 중복 실행하지 않는다. [전용 환경 검사](onboard_nav.py)는 별도 도메인·LOCALHOST·Fast DDS에서만 동작하며 정적 상대 주소가 있으면 거부한다.
 2. 기체에서 `python3 -m experiments.classroom_prep.real_field.onboard_nav --params "$PARAMS" --map "$MAP" --grid-10hz`로 비활성 구성을 시작한다. 두 파일은 절대 경로다. 10Hz 옵션은 비용지도 갱신 후보이며 처리 지연을 보증하지 않는다. 도킹은 제외한다. 이 명령은 모터를 열거나 위치를 지정하거나 주행을 시작하지 않는다.
 3. 기체에서 별도 프로세스로 `python3 -m experiments.classroom_prep.real_field.direct_clock echo --onboard`를 실행한다. 로컬 응답기와 실제 발행자 ID를 고정한다. 명령 유효 시간과 정지 조건은 그대로 적용한다. 무선 응답기를 함께 쓰지 않는다.
-4. 실제 정지 자세 확인 후 `F75Pair.capture`로 HOME과 F75를 고정한다. [run_onboard_leg](direct_owner.py)에 `run_leg`의 입력 중 구간명, `onboard`, `read_frame`을 제외하고 전달한다. 실행 중인 속도 평활기의 감속값과 주기를 조회한 뒤 [기체 감독](onboard_supervision.py)과 `NativeStopReader`를 구간마다 새로 구성한다. 현 구성과 일치하는 A·C 검토 자료는 `reviewed_stop_evidence`에 전달한다. 새 왕복에 쓰는 전용 비공개 장부는 복귀까지 유지한다. 기존 장부를 지워서 다시 출발하지 않는다.
+4. A·D가 정지 상태에서 초기 위치를 확인하고, 별도 관측 세션과 AMCL이 유지되는 동안 기체 운영자 프로세스에서 [prepare_trip](onboard_trip.py)을 호출한다. 지도·AMCL·경로·관측 격자·속도·목표 상태·시계 응답의 발행자를 확인한다. 정지 관측 프로그램이 포트와 센서를 반납한 뒤에만 같은 프로세스에서 반환된 `run_one`을 한 구간씩 호출한다. Nav2와 시계 응답기는 그대로 둔다. 시작 시 별도 장부를 만들고 복귀까지 유지한다.
 5. 기체가 정지 상태로 요청을 기다리는 30초 동안 PC의 별도 SSH 세션에서 기체의 소스 루트로 이동해 `python3 -m experiments.classroom_prep.real_field.onboard_goal "$SESSION" F75`를 실행한다. `SESSION`은 기체의 해당 비공개 폴더다. 전송 성공은 수신·승인·도착을 뜻하지 않는다. 한 번만 요청을 받고 기존 경로 확인·현장 모터 승인 절차를 거친다. F75 도착과 정지 확인 후 별도 구간에서만 `HOME`을 요청한다.
+
+**구간 연결 예시** — 다음 코드는 현장 감독 프로그램 내부에서 사용한다. `gid_capture`의 CMake 대상 `home_capture`를 기체 계정으로 빌드한다. 초기 위치 지정 직후의 기체 시각(나노초), 해당 위치와 방향, 외곽 여유를 포함한 반경을 사용한다. `prepare_trip`은 정지 관측 원본 지도와 신규 AMCL 표본 5개를 확인한다. 위치를 발행하거나 모터를 열지 않는다.
+
+```python
+from experiments.classroom_prep.real_field.onboard_trip import prepare_trip
+
+run_one = prepare_trip(node, map_yaml, seed, started_ns=seed_time_ns,
+                       radius_m=clearance_radius_m, reader=home_capture,
+                       directory=private_session)
+# 정지 관측 세션 종료 후, 현재 기체와 일치하는 reviewed_stop_evidence 자료가 있을 때만
+outbound = run_one(field_owner, drive=drive, evidence=evidence)
+```
+
+위 호출은 기본 원본 스캔을 쓴다. 분리 경로는 검토한 `relay_files`와 실측 `laser_offset_m`를 따로 요구한다. 왕복 중 구동 설정을 바꾸지 않는다. F75 도착과 정지 확인 뒤 동일한 `run_one`을 다시 호출하고 별도 HOME 요청을 받는다. 발행자가 바뀌면 새 좌표로 덮어쓰지 않고 중단한다. [run_onboard_leg](direct_owner.py)가 매번 감속값·주기와 현재 정지 자료를 확인하며 현장 승인 단계는 유지한다.
 
 기체 내부 모드에서는 감독 프로그램과 `field_owner`를 같은 버전으로 빌드한다. 두 프로그램이 쓰는 로컬 소켓에서 관측 원본, 양륜, Nav2 상태 요청의 단조 시각을 각각 대조한다. 원본은 180ms, 양륜과 Nav2 상태는 각각 100ms에 만료된다. 새 양륜 표본이 와도 이전 Nav2 상태의 유효 시간은 늘어나지 않는다. 보드 교환 사이에 준비된 콜백을 같은 실행 흐름에서 처리한다. 한 노드가 비활성으로 응답하면 다른 노드의 응답을 기다리는 동안에도 이전 활성 판정을 사용하지 않는다. 기존 PC 분산 모드의 형식은 유지한다.
 

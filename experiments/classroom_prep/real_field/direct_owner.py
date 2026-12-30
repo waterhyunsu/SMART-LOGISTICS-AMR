@@ -35,13 +35,31 @@ def _owner_callbacks(node, *, states):
         # otherwise defer all eight replies until after the next board cycle.
         states.tick()
         deadline = time.monotonic_ns() + 9_000_000
+        wait_ns = 1_000_000
         for i in range(48):
-            executor.spin_once(timeout_sec=0. if i else .001)
-            if time.monotonic_ns() >= deadline:
+            remaining = deadline - time.monotonic_ns()
+            if remaining <= 0:
                 break
+            executor.spin_once(timeout_sec=min(wait_ns, remaining) / 1e9)
             # Also service clock, AMCL and action callbacks between batches.
-            if i >= 5 and not states.pending():
+            wait_ns = 0
+            if i < 5:
+                continue
+            if states.pending():
+                # Drain the eight ready responses first, then block briefly
+                # on DDS instead of repeatedly polling for a delayed one.
+                if i >= 7:
+                    wait_ns = 1_000_000
+                continue
+            # A callback just before 40 ms can otherwise cost a board cycle.
+            due = states.next_query_ns()
+            now = time.monotonic_ns()
+            if due is None or now >= deadline or due > min(deadline, now + 1_000_000):
                 break
+            if now >= due:
+                states.tick()
+            else:
+                wait_ns = due - now
 
     try:
         yield spin
@@ -302,13 +320,15 @@ def run_leg(node, executable, pair, leg, *, directory, drive, evidence, peer_gid
         raise RuntimeError('ROS shutdown during field session')
 
 
-def run_onboard_leg(node, executable, pair, *, directory, drive, evidence, **settings):
+def run_onboard_leg(node, executable, pair, *, directory, drive, evidence, map_gid=None,
+                    **settings):
     """The PC selects one leg. Only the robot holds the map, plan and live operator.
 
     Call from the independent robot-side supervisor after freezing HOME. The
     client can exit before any planning. Never reopen a completed outbound leg.
     """
     from .onboard_goal import inbox
+    from .onboard_home import _pins
     from .onboard_supervision import onboard_reader
     from .onboard_nav import check_env
     from .previous_goal import previous_f75
@@ -328,6 +348,9 @@ def run_onboard_leg(node, executable, pair, *, directory, drive, evidence, **set
     if (leg not in ('F75', 'HOME') or (leg == 'HOME' and not previous)
             or (leg == 'F75' and (previous or (Path(directory)/'owner.db').exists()))):
         raise ValueError('expected F75 followed by a separate HOME request')
+    # A destination may arrive long after the original HOME was captured.
+    if _pins(node) != {b'M': map_gid, b'P': settings.get('pose_gid')}:
+        raise ValueError('HOME sources changed while waiting for destination')
     with onboard_reader(node, settings['peer_gids']) as read_frame:
         return run_leg(node, executable, pair, leg, directory=directory, drive=drive,
                        evidence=evidence, read_frame=read_frame, onboard=True, **settings)
