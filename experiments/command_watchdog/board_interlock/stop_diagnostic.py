@@ -15,6 +15,7 @@ FIRST_GUARDED_SHA256 = '12061baa9984a1f3fbac1660927afd2424ac9287ff54dd3396f36650
 GUARDED_SHA256 = 'bcd255246f18eb0da1a02986479e717b383d0237028dd82902e7dd60da1f658c'
 _STOP_IMAGES = (STOP_FIX_SHA256, FIRST_GUARDED_SHA256, GUARDED_SHA256)
 _READ_LENGTHS = (184, 188, 198)
+_DEFAULT_LENGTH = object()
 _IDENTITY = bytes.fromhex('00500200000005c8')
 _INHIBITED = 0x4d570204
 # bus_stop.hpp의 Result, Wheel 순서. 두 값이 0인 한 시점은 정지의 증거가 아니다.
@@ -108,8 +109,13 @@ def decode(data, comm, error, *, opencr_sha256):
     return _boot(report, raw)
 
 
-def read_once(handler, port, *, opencr_sha256, length=184):
+def read_once(handler, port, *, opencr_sha256, length=_DEFAULT_LENGTH):
     """기존 Python SDK의 단일 읽기만 사용한다. 재시도·하트비트·제어 명령 없음."""
+    if type(opencr_sha256) is not str or opencr_sha256 not in (BOOT_FIX_SHA256, *_STOP_IMAGES):
+        return _report()
+    # Capture boot watchdog settings with the fault, never via a second read.
+    if length is _DEFAULT_LENGTH:
+        length = 184 if opencr_sha256 == BOOT_FIX_SHA256 else 198
     if type(length) is not int or length not in _READ_LENGTHS:
         return _report()
     try:

@@ -75,14 +75,19 @@ bool run_with_intake(int fd, SDK & sdk, rclcpp::Node & node,
     // PTY fixtures emit one scan and (unless stopping) one twist per read.
     // Their callbacks may arrive after the synchronized odometry. Field
     // lidar and Nav2 have independent timestamps and keep their own checks.
-    do {
+    for (;;) {
       exec.spin_some(std::chrono::milliseconds(2));
       if (!rclcpp::ok() || intake.failed() || intake.blocked() ||
           local_time().mono-read.read_at>=50000000)
         throw std::invalid_argument("incomplete or obstructed cycle");
-    } while (!intake.ready(read.stamp) ||
-             (mode=="BENCH" && (!intake.scan_at(read.stamp) ||
-                                (!stopping && !owner.velocity_at(read.stamp)))));
+      if (intake.ready(read.stamp) &&
+          (mode!="BENCH" || (intake.scan_at(read.stamp) &&
+                            (stopping || owner.velocity_at(read.stamp))))) break;
+      // spin_some drains already ready work without sleeping. Give the IMU
+      // and odometry producers CPU until another callback arrives, then drain
+      // again before accepting a frame. The original read deadline still applies.
+      exec.spin_once(std::chrono::milliseconds(1));
+    }
     return supervisor.evidence(read,seq,stopping);
   });
   supervisor.prepare(exec);

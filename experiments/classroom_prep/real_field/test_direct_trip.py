@@ -69,6 +69,16 @@ def test_no_http_direct_nav2_only(archive, monkeypatch, tmp_path):
     with runtime.control_session(
             r.node, r, files, r.revision, directory=tmp_path, radius_m=.22,
             sensor_gids=SOURCES, grid_gid=GRID, planner_gid=PLANNER) as (r.live, direct):
+        # A competing SQLite lock must not stall the 100 ms supervisory path.
+        import sqlite3
+        from contextlib import closing
+        ledger = r.live.owner._ledger
+        with closing(sqlite3.connect(tmp_path/'owner.db')) as blocker:
+            blocker.execute('BEGIN EXCLUSIVE')
+            with pytest.raises(sqlite3.OperationalError, match='locked'):
+                ledger.logistics_claim()
+        assert ledger._db.execute('PRAGMA busy_timeout').fetchone()[0] == 0
+        assert ledger.logistics_claim() is None
         r.update()
         r.live.step(r.obs)
         with pytest.raises(ValueError):

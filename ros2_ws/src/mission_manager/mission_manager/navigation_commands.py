@@ -118,7 +118,7 @@ class NavigationCommands:
     """
 
     def __init__(self, path, *, sample, dispatch, request_cancel, clock=monotonic,
-                 existing_only=False, ledger_identity=None):
+                 existing_only=False, ledger_identity=None, fail_fast=False):
         self._lock = Lock()
         self._forwarded = None
         self._pending_review = None
@@ -137,7 +137,8 @@ class NavigationCommands:
         self._file = open(path, 'r+b' if existing_only else 'a+b')
         try:
             fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self._db = sqlite3.connect(path, check_same_thread=False, timeout=0.25)
+            self._db = sqlite3.connect(path, check_same_thread=False,
+                                       timeout=0.0 if fail_fast else 0.25)
             self._db.row_factory = sqlite3.Row
             tables = {r[0] for r in self._db.execute(
                 "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")}

@@ -619,13 +619,17 @@ def verify(node, process, interrupt, round_trip=False, circuit=None, *, near_tri
             handle.cancel_goal_async()
 
 
-def start_gazebo(launch, sdf, log):
+def start_gazebo(launch, sdf, log, *, near_trip=False):
     until = monotonic() + 10.
     while not sdf.exists():
         if launch.poll() is not None or monotonic() > until:
             raise RuntimeError('missing simulator world')
         threading.Event().wait(.05)
-    return subprocess.Popen(['gz', 'sim', '-s', '-r', '--headless-rendering', str(sdf)],
+    env = os.environ.copy()
+    if near_trip:
+        # Match the documented headless llvmpipe budget even outside the wrapper.
+        env.setdefault('LP_NUM_THREADS', '2')
+    return subprocess.Popen(['gz', 'sim', '-s', '-r', '--headless-rendering', str(sdf)], env=env,
                             start_new_session=True, stdout=log, stderr=log)
 
 
@@ -740,7 +744,7 @@ def main():
             gazebo = None
             failure = None
             try:
-                gazebo = start_gazebo(p, world_dir / 'trial.sdf', log)
+                gazebo = start_gazebo(p, world_dir / 'trial.sdf', log, near_trip=args.near_trip)
                 server = circuit.serve() if circuit else None
                 try:
                     evidence = verify(node, p, args.interrupt, args.round_trip, circuit,
