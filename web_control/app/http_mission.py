@@ -100,6 +100,18 @@ class HttpMissionClient:
             raise MissionTimeout("A 실행 승인 결과 미확인")
         return {"outcome": res["outcome"], "reason": res.get("reason", "")}
 
+    async def hold(self, mission_id):
+        result = await self._request("POST", "/v1/hold", {"mission_id": mission_id})
+        if result.get("outcome") != "accepted" or not result.get("hold_id"):
+            raise MissionTimeout("관제 정지 접수 미확인")
+        return result
+
+    async def release(self, mission_id, hold_id):
+        result = await self._request("POST", "/v1/release", {"mission_id": mission_id, "hold_id": hold_id})
+        if result.get("outcome") != "accepted":
+            raise MissionTimeout("관제 정지 해제 미확인")
+        return result
+
     async def resume_bag(self, mission_id: str, attempt_id: str) -> dict:
         res = await self._request("POST", "/v1/resume",
                                   {"mission_id": mission_id, "attempt_id": attempt_id})

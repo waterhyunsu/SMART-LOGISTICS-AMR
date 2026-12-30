@@ -513,3 +513,41 @@ def test_registration_retries_after_request_write_failure(endpoints, already_mov
         assert sends == [goal]
     assert set(node.state.order) == web._pending()
     assert node.state.order[-2:] == ['C-PICKUP', 'C-DROPOFF']
+
+
+@pytest.mark.parametrize('endpoints', [(2, True)], indirect=True)
+def test_auto_dispatch_requires_new_order_plan_and_two_beams(endpoints):
+    from mission_manager.web_gateway import InputConflict, RecoveryPending, WebMission
+    manager, _, executor, optimizer = endpoints
+    sends = []
+    service = SimpleNamespace(service_is_ready=lambda: True)
+    nav = SimpleNamespace(dispatch_client=service, lookup_client=service,
+                          dispatch=lambda goal: sends.append(goal) or True)
+    web = WebMission(manager, nav, 'r1', {'HOME', 'S1', 'G1', 'S2', 'G2'}, auto_dispatch=True)
+    mid = manager.state.mission_id
+    web.register(mid, 'A', 'S1', 'G1')
+    web.advance()
+    assert not sends
+    until(lambda: manager.plan_status == 'applied', executor, optimizer)
+    web.advance()
+    assert not sends
+    manager.observe_slots(False, False)
+    web.advance()
+    assert [g.waypoint_id for g in sends] == ['S1']
+    web.register(mid, 'B', 'S2', 'G2')
+    until(lambda: manager.candidate is not None, executor, optimizer)
+    assert manager.arrive('A-PICKUP')
+    hold = web.hold(mid)
+    manager.observe_slots(True, False)
+    assert web.snapshot()['control_hold']['confirmed']
+    with pytest.raises(RecoveryPending):
+        web.run(mid)
+    with pytest.raises(RecoveryPending):
+        web.handoff(mid, 'A-PICKUP', 'blocked')
+    with pytest.raises(InputConflict):
+        web.release(mid, 'stale')
+    assert web.release(mid, hold['hold_id'])['outcome'] == 'accepted'
+    assert web.handoff(mid, 'A-PICKUP', 'loaded')['outcome'] == 'accepted'
+    web.advance()
+    assert len(sends) == 2
+    assert manager.state.slot_jobs == ['A', None]

@@ -66,6 +66,7 @@ class Timeline:
         step = next((s for s in steps if s.get("step_id") == goal.get("step_id")), None)
         return {
             "conn": True, "mission": a.get("mission_id"), "status": a.get("mission_status"),
+            "hold": a.get("control_hold"),
             "recovery": bool(a.get("recovery_required")), "resume": a.get("bag_resume"),
             "alarm": bool(b.get("alarm")), "differs": differs, "unknown": unknown,
             "wp": goal.get("waypoint_id"), "step": goal.get("step_id"), "kind": (step or {}).get("kind"),
@@ -114,6 +115,12 @@ class Timeline:
             return  # 새 미션의 첫 관측은 기준으로만 사용한다.
 
         at = f"{cur['wp']} " if cur["wp"] else ""
+        if cur["hold"] and not prev["hold"]:
+            add("operator_hold", "bad", f"{at}운행 정지 요청 접수")
+        if cur["hold"] and cur["hold"].get("confirmed") and not (prev["hold"] or {}).get("confirmed"):
+            add("hold_confirmed", "warn", f"{at}정지 확인 · 재개 대기")
+        if not cur["hold"] and prev["hold"]:
+            add("operator_release", "info", f"{at}관제 정지 해제")
         # 복구(주행 정지) 시작·해제 — 어떤 정지인지 A 값으로 나눠 적는다
         if cur["recovery"] and not prev["recovery"]:
             if cur["resume"]:

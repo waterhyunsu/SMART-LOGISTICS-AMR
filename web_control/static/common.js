@@ -9,6 +9,7 @@ const hms = (iso) => { if (!iso) return ''; const d = new Date(iso), p = (n) => 
 const KO = {
   pending: '대기', executing: '이동 중', waiting_confirmation: '인계 대기', completed: '완료',
   run_on: '승인됨', run_off: '실행 요청 전', run_unapproved: '실행 미승인',
+  hold_pending: '정지 확인 중', hold_confirmed: '관제 정지 중',
   motion_unknown: '주행 상태 확인 필요', job_active: '처리 중',
   idle: '대기', active: '운행 중', returning_home: 'HOME 복귀 중', recovery_required: '복구 확인 중',
   applied: '계획 적용', deferred: '인계 후 재계획', rejected: '계획 거부', timeout: '계획 시간 초과', failed: '계획 실패',

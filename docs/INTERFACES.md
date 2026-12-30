@@ -571,11 +571,11 @@ Bringup이 정상이라는 사실만으로 Nav2가 주행 가능한 상태라고
 
 - 신규 Job 등록
 - 물품 인계 완료 확인
-- 미션 실행 요청
-- 승인된 범위의 운영 명령
+- 수동 연동 시험 및 복구 시 실행 요청
+- 관제 운행 정지와 해당 정지 건의 해제 요청
 - 현재 미션 상태 조회
 
-미션 취소·정지·재개 등의 제어 기능은 실제 안전 정책과 구현 범위를 확인한 뒤 제공한다.
+두 칸 MOCK과 감시형 공항 SIM에서는 첫 주문 뒤 A가 배차하고 PC는 위치 감시와 이상 상황 대응을 맡는다. 세부 범위는 [ADR-019](DECISIONS.md)를 따른다.
 
 ### 11.2. A → E
 
@@ -591,7 +591,7 @@ A가 관리하는 다음 정보를 제공한다.
 
 ### 11.3. 웹↔ROS2 연결 방식
 
-공항 SIM 주문 한 건에는 E의 FastAPI 백엔드가 A의 로컬 HTTP/JSON 게이트웨이를 호출한다. A가 같은 실행기에서 ROS2 서비스와 SQLite를 관리한다. E는 기존 웹 API로 주문과 사람의 인계를 받고 A 상태를 화면에 표시한다. 네 가지 호출과 응답, 재전송, 실행 조건은 [A↔E SIM 계약](../ros2_ws/src/mission_manager/WEB_SIM.md)을 따른다. 실차 배포와 센서 데이터 전송은 별도 결정 대상이다.
+공항 SIM 주문 한 건에는 E의 FastAPI 백엔드가 A의 로컬 HTTP/JSON 게이트웨이를 호출한다. A가 같은 실행기에서 ROS2 서비스와 SQLite를 관리한다. E는 기존 웹 API로 주문과 사람의 인계를 받고 A 상태를 화면에 표시한다. 호출과 응답, 재전송, 실행 조건은 [A↔E SIM 계약](../ros2_ws/src/mission_manager/WEB_SIM.md)을 따른다. 실차 배포와 센서 데이터 전송은 별도 결정 대상이다.
 
 강의실 순정 기체의 단일 목적지 요청은 [무적재 이동 API v1](REAL_NAVIGATION_API.md)과 [OpenAPI](real_navigation.openapi.yaml)를 참고한다. A·E 연동 시험에는 [A의 로컬 MOCK](../ros2_ws/src/mission_manager/NAVIGATION_MOCK.md)만 사용한다.
 

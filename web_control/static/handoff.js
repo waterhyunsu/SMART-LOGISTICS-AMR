@@ -72,6 +72,10 @@ function view(j, a) {
     btn: ['locked', '연결 대기 중'], note: '마지막으로 받은 상태입니다.', nc: 'bad', dim: true };
   if (j.phase === 'offline') return { ...V, where: ['bad', 'A 응답 없음'], say: '잠시<br>기다려 주세요', sub: '로봇 관리 서버(A)가 응답하지 않습니다. 관제 담당자에게 알려 주세요.',
     btn: ['locked', 'A 응답 대기'], note: '가방은 그대로 두세요.', nc: 'bad', dim: true };
+  if (a.control_hold) return { ...V, where: ['bad', '관제 정지'],
+    say: a.control_hold.confirmed ? '운행이<br>멈췄습니다' : '정지를<br>확인하고 있어요',
+    sub: '짐을 그대로 두고 관제 담당자의 안내를 기다려 주세요.', nc: 'bad',
+    btn: ['locked', '운행 중지'] };
   const R = j.resume;
   if (R) {   // 가방 이탈로 멈춘 주행 (SIM): 재적재 확인 및 출발 — 일반 인계 버튼과 동시에 켜지 않는다
     const at = R.wp ? `${esc(R.wp)} 이동 중 정지 · ` : '';
@@ -176,7 +180,7 @@ function view(j, a) {
       sub: '진행 중인 주문이 없는데 칸에 물건이 감지됐거나 센서 값을 알 수 없어요. 비우면 무적재 이동이 열립니다.', nc: 'warn' };
   }
   if (j.phase === 'idle' || j.phase === 'not_run') return { ...V, where: ['move', j.phase === 'idle' ? '대기 중' : '출발 대기'],
-    say: j.phase === 'idle' ? '진행 중인<br>주문이 없습니다' : '관제에서 실행하면<br>출발합니다', sub: '로봇이 도착하면 이 화면에서 안내합니다.' };
+    say: j.phase === 'idle' ? '진행 중인<br>주문이 없습니다' : a.auto_dispatch ? '수거지로 출발을<br>준비하고 있어요' : '관제에서 실행하면<br>출발합니다', sub: '로봇이 도착하면 이 화면에서 안내합니다.' };
   if (j.phase === 'returning') return { ...V, where: ['move', '모든 인계 완료'], say: 'HOME 복귀 중', sub: '모든 가방을 전달했습니다. 이 화면에서 할 일이 없습니다.', note: 'HOME에 도착하면 운행이 끝납니다.' };
 
   if (j.phase === 'moving' || j.phase === 'dispatching') {
@@ -354,7 +358,7 @@ function renderTrip(a, j, live) {
         : pick.status === 'completed' ? '적재 완료'
         : pick.status === 'waiting_confirmation' ? '적재 대기'
         : pick.status === 'executing' ? '수거 중'
-        : a.run_authorized ? '수거 대기' : '승인 대기';
+        : a.control_hold ? '관제 정지' : a.run_authorized ? '수거 대기' : a.auto_dispatch ? '배차 준비 중' : '승인 대기';
       const row = document.createElement('div');
       row.textContent = `내 요청 #${shortJob(id)}　${pick.waypoint_id} → ${drop.waypoint_id} · ${state}`;
       receipt.append(row);
@@ -378,11 +382,12 @@ function renderOrder(s, a, j, v) {
   document.body.classList.toggle('choosing', open);
   document.body.classList.toggle('travelling', !!moving);
   box.classList.toggle('hide', !show);
+  $$('po-approval').textContent = a.auto_dispatch ? '접수 후 수거지로 자동 출발합니다.' : '출발은 관제 PC에서 승인합니다.';
   $$('po-approval').classList.toggle('hide', !show || !!moving);
   if (!show) return;
   const n = new Set((a.steps || []).map((x) => x.job_id)).size;
   if (idle) {
-    $$('where').textContent = n ? `주문 ${n}건 · 출발 승인 대기` : '운반 요청';
+    $$('where').textContent = n ? `주문 ${n}건 · ${a.auto_dispatch ? '배차 준비 중' : '출발 승인 대기'}` : '운반 요청';
     $$('say').textContent = open || n ? '' : '짐을 어디로 보낼까요?';
     $$('sub').textContent = open || n ? '' : '짐을 맡길 곳과 받을 곳을 선택해 주세요.';
   } else if (open) {

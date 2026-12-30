@@ -97,7 +97,7 @@ def test_mock_next_mission_opt_in_does_not_configure_sim(monkeypatch):
         sim.state.db.close()
 
 
-def test_mock_next_mission_waits_for_empty_home_and_keeps_run_locked(monkeypatch):
+def test_mock_next_mission_waits_for_empty_home_then_starts_new_order(monkeypatch):
     import asyncio
     from app.main import create_app
     from app.mission_client import job_steps
@@ -126,6 +126,6 @@ def test_mock_next_mission_waits_for_empty_home_and_keeps_run_locked(monkeypatch
         assert state["mission_id"] != first and state["mission_status"] == "idle"
         assert not state["run_authorized"] and not state["jobs"] and client.sensor_auto
         asyncio.run(client.register_jobs(job_steps("B", "PICKUP_1", "DROP_1"), "HOME", "mock-table"))
-        assert client.mission_status == "active" and not client.run_authorized
+        assert client.mission_status == "active" and client.run_authorized
     finally:
         app.state.db.close()

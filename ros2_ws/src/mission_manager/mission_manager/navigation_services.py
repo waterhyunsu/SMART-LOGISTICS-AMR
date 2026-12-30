@@ -154,7 +154,15 @@ class NavigationServices:
                  and self.boundary.fresh_absence(report.lookup) and self.manager.motion_ready())
         return {'slots': sorted(self._lost_slots), 'ready': ready}
 
-    def _check_stop(self):
+    def hold_goal(self):
+        """Latch cancellation of the dispatched SIM UUID, never a bag retry."""
+        state = self.manager.state
+        if (not state.nav_goal_id or state.waiting or self.request_stop is None
+                or self.boundary.prepared_ticket() is not None):
+            return
+        self._check_stop(operator=True)
+
+    def _check_stop(self, *, operator=False):
         # Requesting a cancel is never proof of a stop.
         # Keep requesting the same UUID across a signal bounce or lookup timeout.
         if self.request_stop is not None:
@@ -162,7 +170,7 @@ class NavigationServices:
             gid = state.nav_goal_id
             # A locally prepared UUID has not reached D. Restart loses this proof.
             if gid and not state.waiting and self.boundary.prepared_ticket() is None and (
-                    self._stopping == gid or not self.manager.motion_ready()):
+                    operator or self._stopping == gid or not self.manager.motion_ready()):
                 if self._stopping != gid:
                     # A restart or an unrelated recovery must not become a bag retry.
                     self._stopping = gid

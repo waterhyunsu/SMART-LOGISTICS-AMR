@@ -523,3 +523,44 @@ def test_phone_order_survives_lost_response_and_reload_without_starting(make_cli
         state = http.get("/api/state").json()["a_state"]
         assert len({s["job_id"] for s in state["steps"]}) == 1
         assert not state["run_authorized"] and not state["current_goal"]
+
+
+def test_control_desk_stops_but_never_dispatches_or_confirms(db_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import create_app, DEFAULT_WAYPOINTS
+    from .test_dispatch import order
+
+    monkeypatch.setenv("MOCK_BAG_SLOTS", "1")
+    app = create_app(db_path, run_mode="MOCK", waypoints_file=DEFAULT_WAYPOINTS["SIM"],
+                     nav_mode="OFF", auto_sync=False)
+    robot = app.state.client
+    robot.auto_run = robot.sensor_auto = False
+    with TestClient(app) as http:
+        order(http, "S4", "G8")
+        robot.tick()
+        with dashboard(http, "/", http.get("/api/state").json()) as (page, streams, action):
+            def refresh():
+                streams[0].send(json.dumps(http.get("/api/state").json()))
+
+            pw.expect(page.locator("#hold-btn")).to_be_enabled()
+            pw.expect(page.locator("#run-btn")).to_be_hidden()
+            pw.expect(page.locator("#job-form")).to_be_hidden()
+            page.locator("#hold-btn").click()
+            pw.expect(page.locator("#mission-status")).to_have_text("관제 정지 중")
+            assert robot.hold_id and not robot.run_authorized
+            robot.set_sensor(1, None)
+            refresh()
+            pw.expect(page.locator("#release-btn")).to_be_disabled()
+            robot.set_sensor(1, False)
+            refresh()
+            page.once("dialog", lambda dialog: dialog.accept())
+            page.locator("#release-btn").click()
+            pw.expect(page.locator("#hold-btn")).to_be_enabled()
+            assert robot.run_authorized and not robot.hold_id
+            robot.tick()
+            robot.move["t0"] -= robot.move["dur"]
+            robot.tick()
+            robot.set_sensor(1, True)
+            refresh()
+            pw.expect(page.locator("#now-action")).to_contain_text("휴대폰")
+            pw.expect(action).to_have_count(0)

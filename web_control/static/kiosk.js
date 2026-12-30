@@ -47,15 +47,19 @@ function stage(job, a, live) {
   const s = d.status === 'completed' ? [4, '전달 완료', '']
     : d.status === 'waiting_confirmation' ? [3, `${job.dropoff} 도착 · 하역 확인 대기`, 'act'] : d.status === 'executing' ? [3, `${toWp(job.dropoff)} 운반 중`, 'act']
     : p.status === 'completed' ? [3, '로봇에 실림 · 운반 순서 대기', 'act'] : p.status === 'waiting_confirmation' ? [2, `${job.pickup} 도착 · 적재 확인 대기`, 'act']
-    : p.status === 'executing' ? [2, `${toWp(job.pickup)} 가지러 가는 중`, 'act'] : a.run_authorized ? [1, '순서 대기 중', ''] : [1, '관제 승인 대기', ''];
+    : p.status === 'executing' ? [2, `${toWp(job.pickup)} 가지러 가는 중`, 'act'] : a.run_authorized ? [1, '순서 대기 중', ''] : [1, a.auto_dispatch ? '배차 준비 중' : '관제 승인 대기', ''];
+  if (s[0] < 4 && a.control_hold) return [s[0], a.control_hold.confirmed ? '관제 정지 중' : '정지 확인 중', 'warn'];
   if (s[0] < 4 && a.recovery_required) return [s[0], '관제에서 복구 확인 중', 'warn'];
   if (s[0] < 4 && motionUnconfirmed(a)) return [s[0], '운행 상태 확인 필요', 'warn'];
   return s[0] < 4 && !live ? [s[0], `${s[1]} (마지막 확인)`, 'warn'] : s;
 }
 
 function orderGuide(a, live) {
+  if (live && a.control_hold && !a.control_hold.confirmed) return '정지를 요청했습니다. 운행 상태를 확인하고 있습니다.';
+  if (live && a.control_hold) return '관제 정지 중입니다. 운행이 재개되면 순서를 확인하세요.';
   if (!live || a.recovery_required || motionUnconfirmed(a) || a.handoff_requires_run)
     return '관제 PC에서 운행 상태를 확인해 주세요.';
+  if (!a.run_authorized && a.auto_dispatch) return '준비가 끝나면 수거지로 자동 출발합니다. 짐을 실은 뒤 휴대폰에서 확인하세요.';
   if (!a.run_authorized) return '관제 PC에서 출발을 승인하면 운반을 시작합니다.';
   return a.current_goal ? '현재 목표를 유지합니다. 이번 인계 후 다음 순서를 확인하세요.'
     : '운행 중입니다. 운반 현황에서 수거 순서를 확인하세요.';

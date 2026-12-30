@@ -26,9 +26,13 @@ def endpoints(request):
     context = Context()
     context.init(args=[])
     namespace = '/test_' + uuid4().hex
+    options = getattr(request, 'param', 0)
+    capacity, monitored = options if isinstance(options, tuple) else (options, False)
     manager = MissionManager(
         context=context, namespace=namespace,
-        parameter_overrides=[Parameter('max_payload_bags', value=getattr(request, 'param', 0))])
+        parameter_overrides=[
+            Parameter('max_payload_bags', value=capacity),
+            Parameter('monitor_bag_slots', value=monitored)])
     server = MockOptimizer(context=context, namespace=namespace)
     client_exec = SingleThreadedExecutor(context=context)
     server_exec = SingleThreadedExecutor(context=context)

@@ -173,3 +173,14 @@ tr.other-mission td, li.other-mission { opacity: .55; }
   .slot-v { font-size:17px; }
   .now-route { font-size:22px; }
 }
+
+#control { margin-top:10px; }
+#hold-btn, #release-btn { min-height:44px; color:white; font-weight:750; border:none; }
+#hold-btn { background:#bd2738; }
+#release-btn { background:#1555a5; }
+#control button:disabled { background:#64748b; }
+#control-note { font-size:13px; color:#475569; margin:5px 0; }
+#now-action { font-weight:650; color:#28598a; }
+
+.st-hold_pending { background: #fff3cd; color: #8a4b08; }
+.st-hold_confirmed { background: #fee2e2; color: #991b1b; }
