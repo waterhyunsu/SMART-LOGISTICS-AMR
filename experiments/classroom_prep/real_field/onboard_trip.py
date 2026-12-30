@@ -55,7 +55,8 @@ def prepare_trip(node, map_yaml, seed, *, started_ns, radius_m, reader, director
             raise ValueError('Nav2 sources changed after HOME capture')
         return run_onboard_leg(
             node, executable, pair, directory=directory, drive=drive, evidence=evidence,
-            peer_gids=tuple(writers[t] for t in NAV), pose_gid=pose, grid_gid=writers[GRID],
+            peer_gids=tuple(writers[t] for t in NAV), pose_gid=pose,
+            map_gid=writers['/map'], grid_gid=writers[GRID],
             planner_gid=writers['/plan'], planner_status_gid=writers[PLAN_STATUS],
             echo_gid=writers[ONBOARD_REPLY], relay_files=relay_files,
             laser_offset_m=laser_offset_m)

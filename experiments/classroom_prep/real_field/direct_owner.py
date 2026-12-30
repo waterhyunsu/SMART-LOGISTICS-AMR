@@ -320,13 +320,15 @@ def run_leg(node, executable, pair, leg, *, directory, drive, evidence, peer_gid
         raise RuntimeError('ROS shutdown during field session')
 
 
-def run_onboard_leg(node, executable, pair, *, directory, drive, evidence, **settings):
+def run_onboard_leg(node, executable, pair, *, directory, drive, evidence, map_gid=None,
+                    **settings):
     """The PC selects one leg. Only the robot holds the map, plan and live operator.
 
     Call from the independent robot-side supervisor after freezing HOME. The
     client can exit before any planning. Never reopen a completed outbound leg.
     """
     from .onboard_goal import inbox
+    from .onboard_home import _pins
     from .onboard_supervision import onboard_reader
     from .onboard_nav import check_env
     from .previous_goal import previous_f75
@@ -346,6 +348,9 @@ def run_onboard_leg(node, executable, pair, *, directory, drive, evidence, **set
     if (leg not in ('F75', 'HOME') or (leg == 'HOME' and not previous)
             or (leg == 'F75' and (previous or (Path(directory)/'owner.db').exists()))):
         raise ValueError('expected F75 followed by a separate HOME request')
+    # A destination may arrive long after the original HOME was captured.
+    if _pins(node) != {b'M': map_gid, b'P': settings.get('pose_gid')}:
+        raise ValueError('HOME sources changed while waiting for destination')
     with onboard_reader(node, settings['peer_gids']) as read_frame:
         return run_leg(node, executable, pair, leg, directory=directory, drive=drive,
                        evidence=evidence, read_frame=read_frame, onboard=True, **settings)

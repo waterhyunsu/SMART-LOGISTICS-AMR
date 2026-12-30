@@ -47,6 +47,7 @@ def test_one_live_home_and_separate_calls(session):
         args, settings = owner.call_args
         assert args == (node, 'binary', pair)
         assert settings['peer_gids'] == tuple(writers[t][0].endpoint_gid for t in trip.NAV)
+        assert settings['map_gid'] == writers['/map'][0].endpoint_gid
         assert settings['grid_gid'] == b'g'*16
         assert settings['planner_gid'] == writers['/plan'][0].endpoint_gid
         assert settings['pose_gid'] == writers[trip.AMCL][0].endpoint_gid
