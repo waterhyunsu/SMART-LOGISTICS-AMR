@@ -60,12 +60,15 @@ class Observation:
 
     def live_valid(self, now, revision):
         """Current operating conditions only. Idle and stop qualification are separate."""
+        return self.clearance is True and self._live_inputs(now, revision)
+
+    def _live_inputs(self, now, revision):
         return (_valid_gid(self.odom_gid) and self.revision == revision and _valid_pose(self.pose)
                 and sample_current(now, self.stamp)
                 and type(self.voltage) in (float, int) and 11.20 <= self.voltage <= 13.
                 and type(self.raw_near_hits) is int and self.raw_near_hits == 0
                 and all(v is True for v in (
-                    self.hw_ready, self.clearance, self.localized, self.navigation_ready,
+                    self.hw_ready, self.localized, self.navigation_ready,
                     self.continuous_ready, self.supervised, self.logistics_idle, self.clock_ok)))
 
     def with_stop_evidence(self, drive, evidence):
@@ -115,6 +118,7 @@ class FieldNavigation:
         self._needs_plan = self._replay or self._planned
         from .direct_trip import F75Pair
         direct = not bench and self._planned and type(targets) is F75Pair
+        self._direct = direct
         if not bench:
             if not direct and not isinstance(targets, FieldFiles):
                 raise ValueError('REAL needs reconciled field files')
@@ -190,7 +194,10 @@ class FieldNavigation:
             return token
 
     def _idle_at_origin(self):
-        return (self._origin in self._points and self._fresh() and self._obs.idle()
+        return self._fresh() and self._stationary_at_origin()
+
+    def _stationary_at_origin(self):
+        return (self._origin in self._points and self._obs.idle()
                 and self._obs.goal_id is None and self._at(self._origin))
 
     def finish_logistics(self, mission_id, token, *, reconciled=False):
@@ -261,6 +268,21 @@ class FieldNavigation:
         """Readiness for a local planning action. Does not reserve either slot."""
         with self._lock:
             return self._can_prepare(waypoint_id) and not self._conditions().approved
+
+    def can_preview(self, waypoint_id):
+        """Allow a stationary F75 path query only. No reservation or motion grant."""
+        with self._lock:
+            obs = self._obs
+            if not self._direct or obs is None or obs.clearance is not False:
+                return self._can_prepare(waypoint_id) and not self._conditions().approved
+            if (waypoint_id not in self._choices or self._ticket or self._permit is not None
+                    or self._claiming or self._sent or self._halted or not self._endpoint
+                    or not obs._live_inputs(self._clock(), self._revision) or obs.stop_blockers()
+                    or not self._stationary_at_origin() or self._ledger.logistics_claim()):
+                return False
+            # context() can latch REVIEW. Only read the last reserved leg here.
+            last = self._ledger.last_leg()
+            return last is None or last['state'] == 'ARRIVED'
 
     def grant(self, command_id, waypoint_id, *, plan_id=None, path=None, plan_stamp=None,
               decided_at=None):

@@ -86,7 +86,7 @@ class DirectLeg:
 
     def request(self, waypoint):
         if (self._used or self._proposal or waypoint not in ('F75', 'HOME')
-                or not self._owner.can_plan(waypoint)):
+                or not self._owner.can_preview(waypoint)):
             raise ValueError('direct leg unavailable')
         self._proposal = Proposal(uuid4().hex, waypoint, self._revision)
         return self._proposal

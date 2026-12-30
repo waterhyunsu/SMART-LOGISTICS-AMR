@@ -8,8 +8,9 @@ struct Visibility {
   int64_t observed_ns{};
   bool covered{};
   std::optional<int64_t> decision_ns{};
+  int64_t lifecycle_ns{};
   bool current(int64_t now) const {
-    if (decision_ns) return FieldTimes{observed_ns,*decision_ns}.current(now);
+    if (decision_ns) return FieldTimes{observed_ns,*decision_ns,lifecycle_ns}.current(now);
     return observed_ns>0 && observed_ns<=now && now-observed_ns<100000000;
   }
 };

@@ -6,7 +6,9 @@
 #include "turtlebot3_node/dynamixel_sdk_wrapper.hpp"
 #include "turtlebot3_node/odometry.hpp"
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/file.h>
@@ -47,19 +49,44 @@ struct Parked {
   BoardPublishers &pubs;
   Intake &intake;
   PeerRoute *peer;
-  bool f75;
+  bool f75, post_relay;
   int64_t stamp=0,start=0,read_completed=0;
   uint32_t last=0,peak=0;
   std::array<int32_t,2> lo{},hi{};
   int min_cv=1300;
-  void check_interval(const ros_input::BoardRead &b) const {
-    check(b.board_ms>last && b.board_ms-last<100 && b.read_at>start &&
-          b.read_at-start<100000000 && b.stamp>stamp,"board interval");
+  int64_t prev_sdk=0,prev_publish=0,spin_peak=0,peer_ns=0;
+  static constexpr int64_t limit_ns=100000000;
+  // Format only on a hold. The SDK duration is wall elapsed, including descheduling.
+  [[noreturn]] void hold(const char *reason,int64_t at,int64_t sdk_ns=-1,
+                         const ros_input::BoardRead *b=nullptr) const {
+    std::ostringstream out;
+    out<<"board interval: "<<reason<<" host_gap_us="<<(start ? (at-start)/1000 : -1)
+       <<" sdk_us="<<(sdk_ns<0 ? -1 : sdk_ns/1000)
+       <<" prev_sdk_us="<<prev_sdk/1000<<" prev_publish_us="<<prev_publish/1000
+       <<" max_spin_us="<<spin_peak/1000<<" peer_us="<<peer_ns/1000;
+    if (b) out<<" board_delta_ms="<<int64_t(b->board_ms)-last;
+    throw std::runtime_error(out.str());
+  }
+  void check_host(int64_t at,int64_t wall) const {
+    if (!stamp) return;
+    if (at<=start || at-start>=limit_ns) hold("host_gap",at);
+    if (wall<=stamp) hold("wall_clock",at);
+  }
+  void check_interval(const ros_input::BoardRead &b,int64_t sdk_ns=-1) const {
+    check_host(b.read_at,b.stamp);
+    if (b.board_ms<=last || b.board_ms-last>=100)
+      hold(b.board_ms==last ? "board_repeat" :
+           b.board_ms<last ? "board_regressed" : "board_gap",b.read_at,sdk_ns,&b);
   }
   void sample() {
     const auto t=local_time();
+    // A late wakeup already invalidates the interval. Do not start another read.
+    check_host(t.mono,t.wall);
     sdk.read_data_set();
     read_completed=local_time().mono;
+    const auto sdk_ns=read_completed-t.mono;
+    if (sdk_ns>=limit_ns || (stamp && read_completed-start>=limit_ns))
+      hold("read_deadline",t.mono,sdk_ns);
     if (!sdk.guard_fault.load() && !sdk.get_data_from_device<uint8_t>(149,1)) {
       const auto status=BoardGrant::read(sdk);
       check(status.phase!=WheelStatus::inhibited || status.event,
@@ -79,7 +106,7 @@ struct Parked {
     for (int a=150;a<174;++a) check(!byte(a),"residual command");
     if (!stamp) lo=hi=b.ticks;
     else {
-      check_interval(b);
+      check_interval(b,sdk_ns);
       peak=std::max(peak,b.board_ms-last);
     }
     last=b.board_ms;
@@ -90,7 +117,11 @@ struct Parked {
       check(int64_t(hi[i])-lo[i]<=2,"encoder excursion");
     }
     min_cv=std::min(min_cv,sdk.get_data_from_device<int32_t>(42,4));
+    const auto before_publish=local_time().mono;
     pubs.publish(sdk,b);
+    prev_publish=local_time().mono-before_publish;
+    prev_sdk=sdk_ns;
+    spin_peak=peer_ns=0;
   }
   void spin() {
     exec.spin_once(std::chrono::milliseconds(2));
@@ -102,7 +133,11 @@ struct Parked {
     uint32_t reports=0, locked_reports=0, inhibited_reports=0;
     const auto until=local_time().mono+(inspect?26000000000LL:120000000000LL);
     while (local_time().mono<until) {
-      if (peer) check(peer->ready(node),"lost pinned Nav2 endpoints");
+      if (peer) {
+        const auto before_peer=local_time().mono;
+        check(peer->ready(node),"lost pinned Nav2 endpoints");
+        peer_ns=local_time().mono-before_peer;
+      }
       sample();
       // Reuse the same read. A parked legacy board remains inspectable.
       const auto status=BoardGrant::read(sdk);
@@ -114,14 +149,16 @@ struct Parked {
       if (locked) ++locked_reports;
       if (!inspect) check(locked,"missing board lock report");
       do {
+        const auto before_spin=local_time().mono;
         spin();
+        spin_peak=std::max(spin_peak,local_time().mono-before_spin);
         if (!inspect) {
           pollfd req{0,POLLIN,0};
           if (poll(&req,1,0)) {
             check(req.revents==POLLIN && !intake.blocked(),"lost supervisor or obstructed");
             if (!intake.feed.attached()) {
               check(packet(0)=="sensors","expected sensor receiver");
-              intake.feed.attach(proof_fd,f75 ? &node : nullptr);
+              intake.feed.attach(proof_fd,f75 ? &node : nullptr,post_relay);
             } else if (intake.parked(stamp)) {
               if (initial_report) return;
               check(packet(0)=="idle","expected stationary output request");
@@ -213,9 +250,12 @@ int main(int argc,char **argv) try {
 #endif
   const bool peer_inspect=argc==4 && std::string(argv[1])=="--inspect-peer";
 #if defined(MOVEIT_MOTOR_TIMER) && defined(MOVEIT_FIELD_INPUT_ACK) && !defined(MOVEIT_FIELD_TEST_PTY)
-  const bool f75=(argc==4 || argc==5) && std::string(argv[1])=="--supervised-f75";
+  const std::string mode=(argc==4 || argc==5) ? argv[1] : "";
+  const bool onboard=mode=="--supervised-onboard-f75" || mode=="--supervised-onboard-f75-post";
+  const bool post_relay=mode=="--supervised-f75-post" || mode=="--supervised-onboard-f75-post";
+  const bool f75=onboard || post_relay || mode=="--supervised-f75";
 #else
-  constexpr bool f75=false;
+  constexpr bool f75=false, post_relay=false, onboard=false;
 #endif
   const bool peer_live=f75 || ((argc==4 || argc==5) && std::string(argv[1])=="--supervised-peer");
   const bool stream=peer_inspect || (argc==2 && std::string(argv[1])=="--inspect-feed");
@@ -225,8 +265,15 @@ int main(int argc,char **argv) try {
 #else
   check(inspect || peer_live || (argc==2 && std::string(argv[1])=="--supervised"),"expected one mode");
 #endif
+  std::optional<PostAudit> posts;
+  if (const char *path=getenv("MOVEIT_INSPECT_PROFILE")) {
+    check(inspect,"post profile requires inspection mode");
+    check(std::filesystem::is_regular_file(path),"expected post profile file");
+    std::ifstream input(path);
+    posts.emplace(PostAudit{read_geometry(input)});
+  }
   std::optional<PeerRoute> peer;
-  if (peer_inspect || peer_live) peer.emplace(argv[2],argv[3],argc==5 ? field_uuid(argv[4]) : Goal{});
+  if (peer_inspect || peer_live) peer.emplace(argv[2],argv[3],argc==5 ? field_uuid(argv[4]) : Goal{},onboard);
   int proof_fd=-1;
   if (!inspect) {
     require_parent(0);
@@ -281,7 +328,7 @@ int main(int argc,char **argv) try {
     }
   }
   BoardPublishers pubs(*node);
-  Intake intake(*node,true);
+  Intake intake(*node,true,posts ? &*posts : nullptr);
   if (stream) intake.feed.attach(proof_fd);
 #ifdef MOVEIT_FIELD_TEST_PTY
   const char *path=getenv("MOVEIT_FIELD_PTY");
@@ -294,16 +341,24 @@ int main(int argc,char **argv) try {
   Driver sdk({port,200,1000000,2.f});
   exclusive(port);
   sdk.init_read_memory(0,174);
-  Parked parked{sdk,*node,exec,pubs,intake,peer ? &*peer : nullptr,f75};
+  Parked parked{sdk,*node,exec,pubs,intake,peer ? &*peer : nullptr,f75,post_relay};
   parked.await_reservation(inspect,proof_fd);
-  if (inspect) {rclcpp::shutdown();return 0;}
+  if (inspect) {
+    if (posts) {
+      std::cout<<"profile_matches="<<posts->matches<<" profile_remaining="<<posts->remaining
+               <<" profile_masked_rays="<<posts->masked_rays
+               <<" profile_unscored_scans="<<posts->unscored_scans<<" authorized=false\n";
+    }
+    rclcpp::shutdown();
+    return 0;
+  }
   const auto plan=reservation(0);
   Binding binding{plan.goal_id,endpoint(*node,"/cmd_vel","collision_monitor"),
       {pubs.imu_id(),pubs.joints_id(),endpoint(*node,"/moveit/imu_corrected"),
        endpoint(*node,"/odom")},endpoint(*node,"/scan"),
        endpoint(*node,"/navigate_to_pose/_action/status","bt_navigator")};
   if (peer) peer->handoff(binding);
-  FieldProof proof(proof_fd,plan,f75);
+  FieldProof proof(proof_fd,plan,f75,onboard);
   Supervisor local{parked,proof};
   const bool ok=run_with_intake(0,sdk,*node,exec,pubs,binding,plan,local,"REAL",intake,
     [&](const std::string &op,uint64_t seq){return local.verify(op,seq);},std::move(on_ready));

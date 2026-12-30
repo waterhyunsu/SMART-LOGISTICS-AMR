@@ -104,7 +104,9 @@ class PlanRequest:
         if self._aborted:
             return
         self._aborted = True
-        if self._accept is not None:
+        if self._accept is None:
+            self._client.destroy()
+        else:
             if self._accept.done():
                 self._cancel(self._accept)
             else:

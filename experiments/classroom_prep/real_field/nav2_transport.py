@@ -4,6 +4,7 @@ The ROS loop provides admission, authenticated ownership, current localization,
 the motion interlocks and independent stop evidence. Call poll even after loss
 so a late acceptance is canceled. An action result alone never proves a stop.
 """
+from dataclasses import dataclass
 import math
 import time
 from uuid import UUID, uuid4
@@ -12,6 +13,22 @@ from uuid import UUID, uuid4
 ACTION = '/navigate_to_pose'
 _IN_FLIGHT = ('pending', 'active', 'canceling')
 _DEFAULT = object()
+
+
+@dataclass(frozen=True, slots=True)
+class TransportSnapshot:
+    """Local action client evidence only. No Nav2-wide idle or stop inference.
+
+    goal_id identifies the last send attempt, retained on rejection, loss and
+    completion. status_gid is the pinned publisher, not a fresh graph check.
+    pending_dispatch covers unresolved acceptance. outstanding additionally
+    covers result and cancellation waits. Loss keeps both interlocks set.
+    """
+    goal_id: str | None
+    status_gid: bytes | None
+    state: str
+    pending_dispatch: bool
+    outstanding: bool
 
 
 def _done(future):
@@ -58,6 +75,13 @@ class Nav2Transport:
     def reason(self):
         return self._reason
 
+    def snapshot(self) -> TransportSnapshot:
+        """Read the serialized owner's state without polling or advancing futures."""
+        state = self._state
+        pending = state in ('pending', 'lost') or (state == 'canceling' and self._handle is None)
+        return TransportSnapshot(self._goal_id, self._owner, state, pending,
+                                 state in _IN_FLIGHT or state == 'lost')
+
     def _endpoint(self):
         """Refuse simulated time, split/duplicate services and server replacement."""
         try:
@@ -75,6 +99,8 @@ class Nav2Transport:
             return None
 
     def available(self):
+        if self._client is None:
+            return False
         owner = self._endpoint()
         if owner is None or self._state == 'lost':
             return False
@@ -174,10 +200,14 @@ class Nav2Transport:
     def retire(self):
         """Final owner call. Fence the client and catch acceptance after shutdown.
 
-        Leave the executor alive to process callbacks. Sending a cancellation
-        never clears a review lock or constitutes evidence of termination.
+        An idle or completed client must leave the node before the next leg.
+        Keep the executor and client alive for uncertain goals. Sending a
+        cancellation never clears a review lock or proves termination.
         """
         if self._state not in _IN_FLIGHT and self._state != 'lost':
+            if self._client is not None:
+                self._client.destroy()
+                self._client = None
             return
         self._lose('owner_closed')
         # poll() is serialized with retirement. Transfer a pending acceptance

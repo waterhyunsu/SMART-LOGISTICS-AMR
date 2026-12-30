@@ -95,6 +95,17 @@ class _Board:
     moving: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class SensorSnapshot:
+    """Monotonic seconds for the oldest sensor and the matched wheel group."""
+    stamp: float
+    feedback_stamp: float
+    voltage: float
+    raw_near_hits: int
+    stopped: bool
+    odom_gid: bytes
+
+
 class LiveSensors:
     """One serialized session with operator-provisioned, per-topic GIDs.
 
@@ -185,12 +196,37 @@ class LiveSensors:
         result, self._message = self._message, None
         return result
 
+    def _stopped(self):
+        return (self.odometry() is not None and self._quiet
+                and not any(p.moving for p in self._pending.values()))
+
+    def consume_startup(self, wall_ns, steady_ns):
+        """Consume an early wheel group only while the initial scan/battery is absent."""
+        if (not self.paired_ready() or self._window.oldest_ns(wall_ns, steady_ns) is not None
+                or self._window.reason):
+            raise ValueError('cannot discard a complete, expired or failed frame')
+        self._ready = False
+        self._message = None
+
+    def snapshot(self, wall_ns, steady_ns) -> SensorSnapshot | None:
+        """Read the current frame before restrict() without consuming it."""
+        if not self.paired_ready() or self._voltage is None:
+            return None
+        oldest = self._window.oldest_ns(wall_ns, steady_ns)
+        if oldest is None:
+            return None
+        try:
+            stamp = _seconds(oldest, steady_ns)
+        except ValueError:
+            return None
+        return SensorSnapshot(stamp, self._odom[1], self._voltage, self._near,
+                              self._stopped(), self._sources['/odom'])
+
     def restrict(self, observation, wall_ns, steady_ns):
         self._ready = False
         self._message = None
         obs = self._window.restrict(observation, wall_ns, steady_ns)
-        if (self.odometry() is None or not self._quiet
-                or any(p.moving for p in self._pending.values())):
+        if not self._stopped():
             obs = replace(obs, stopped=False)
         if (self._failed or self._voltage is None or not _number(obs.voltage)
                 or not 11.20 <= obs.voltage <= 13. or type(obs.raw_near_hits) is not int

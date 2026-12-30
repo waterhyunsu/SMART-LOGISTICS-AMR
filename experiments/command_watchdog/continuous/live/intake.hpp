@@ -2,10 +2,35 @@
 #include <sensor_msgs/msg/battery_state.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include "../sdk_leg.hpp"
+#include "../self_scan.hpp"
 #include <map>
 #include "sensor_feed.hpp"
 
 namespace moveit_guard::continuous {
+// Optional stationary comparison. Neither of the derived scans leaves this audit.
+struct PostAudit {
+  SelfGeometry profile;
+  size_t matches=0, remaining=0, masked_rays=0, unscored_scans=0;
+
+  void observe(const PostLaser &raw,unsigned near) {
+    remaining+=near;
+    try {
+      const auto views=split_scan(raw,profile);
+      for (size_t i=0;i<raw.ranges.size();++i) {
+        if (std::isnan(raw.ranges[i])) continue;
+        if (std::isnan(views.obstacles.ranges[i])) {
+          ++matches;
+          --remaining;
+        }
+        if (std::isnan(views.visibility.ranges[i])) ++masked_rays;
+      }
+    } catch (const std::invalid_argument &) {
+      // Partial sweeps or no direct rays. Keep every raw near hit unresolved.
+      ++unscored_scans;
+    }
+  }
+};
+
 // One serialized executor. No device access, ROS publishers or automatic approval.
 class Intake {
   using Imu = sensor_msgs::msg::Imu;
@@ -68,7 +93,9 @@ public:
   SensorFeed feed;
   size_t startup_partial=0, groups=0, scans=0, post_only=0, mixed_or_other=0;
   size_t post_boundary_points=0, other_points=0;
-  explicit Intake(rclcpp::Node & node, bool audit_only=false) : node_(node), audit_only_(audit_only) {
+  explicit Intake(rclcpp::Node & node, bool audit_only=false, PostAudit *posts=nullptr)
+      : node_(node), audit_only_(audit_only) {
+    if (posts && !audit_only) throw std::invalid_argument("inspection only");
     listen<Imu>("/imu",[this](auto t,auto v){pending_[t].raw=v;});
     listen<Imu>("/moveit/imu_corrected",[this](auto t,auto v){pending_[t].corrected=v;});
     listen<Joint>("/joint_states",[this](auto t,auto v){pending_[t].joints=v;});
@@ -76,7 +103,7 @@ public:
     listen<Battery>("/battery_state",[this](auto,auto v){
       if (!v.msg->present || !v.msg->header.frame_id.empty() || !(v.msg->voltage >= 11.2f && v.msg->voltage <= 13.f)) fault("battery");
     });
-    listen<Laser>("/scan",[this](auto,auto v){
+    listen<Laser>("/scan",[this,posts](auto,auto v){
       const auto s = ros_input::scan(*v.msg,false);
       ++scans;
       if (s.raw_near_hits) {
@@ -90,6 +117,7 @@ public:
       if (!audit_only_ && laser_.msg && !parked_scan_) fault("unconsumed scan");
       parked_scan_=false;
       laser_=v;
+      if (posts) posts->observe(*v.msg,s.raw_near_hits);
     });
   }
   Intake(const Intake &)=delete;

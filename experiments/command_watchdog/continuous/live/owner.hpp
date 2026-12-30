@@ -22,7 +22,7 @@ bool serve_live_leg(int fd, SDK & sdk, const Binding & binding,
           !proof.current(now.mono) || !proof.covered)
         throw std::invalid_argument("missing independent visibility");
       if (proof.decision_ns)
-        meta.field=FieldTimes{proof.observed_ns,*proof.decision_ns};
+        meta.field=FieldTimes{proof.observed_ns,*proof.decision_ns,proof.lifecycle_ns};
       auto input=intake.join(receiver,read,std::move(meta),proof.covered,stopping);
       if (!stopping) input.manual=owner.take_local_approval();
       return input;

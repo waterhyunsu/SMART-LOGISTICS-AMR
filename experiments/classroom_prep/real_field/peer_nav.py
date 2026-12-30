@@ -1,7 +1,7 @@
 """Stationary Jazzy peer check only. No goals, synthetic pose or activation."""
 import argparse
 from collections import deque
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, ExitStack, nullcontext
 from ipaddress import IPv4Address, IPv4Network
 from math import isfinite
 import os
@@ -18,6 +18,14 @@ NAV = {CMD: ('collision_monitor', 'geometry_msgs/msg/TwistStamped'),
        STATUS: ('bt_navigator', 'action_msgs/msg/GoalStatusArray')}
 SENSORS = {'/scan': (None, 'sensor_msgs/msg/LaserScan'),
            '/odom': ('moveit_field_odom', 'nav_msgs/msg/Odometry')}
+FIELD_SENSORS = {'/scan': ('ld08_driver', SENSORS['/scan'][1]),
+                 '/moveit/imu_corrected': ('moveit_imu_corrector', 'sensor_msgs/msg/Imu')}
+FIELD_RELAY_SENSORS = {
+    '/scan': ('moveit_post_scan', SENSORS['/scan'][1]),
+    '/moveit/scan_raw': FIELD_SENSORS['/scan'],
+    '/moveit/visibility_scan': ('moveit_post_scan', SENSORS['/scan'][1]),
+    '/moveit/imu_corrected': FIELD_SENSORS['/moveit/imu_corrected'],
+}
 NODES = ('collision_monitor', 'bt_navigator')
 REPLAY_SENSORS = {'/scan': ('moveit_replay_odom', SENSORS['/scan'][1]),
                   '/odom': ('moveit_replay_odom', SENSORS['/odom'][1])}
@@ -50,9 +58,12 @@ def pins(node, expected, *, wait=False):
         p = pubs[0]
         # The DDS endpoint can precede the ROS participant metadata at
         # startup and outlast it at shutdown. Never attribute such samples.
-        if wait and (expected is SENSORS or expected is REPLAY_SENSORS) and 'UNKNOWN' in p.node_name:
-            continue
         gid = bytes(p.endpoint_gid)
+        if (wait and any(expected is group for group in
+                         (NAV, SENSORS, REPLAY_SENSORS, FIELD_SENSORS, FIELD_RELAY_SENSORS))
+                and p.node_name == '_NODE_NAME_UNKNOWN_' and p.topic_type == kind
+                and len(gid) == 16 and any(gid)):
+            continue
         if (p.topic_type != kind or p.node_namespace != '/'
                 or (owner and owner != p.node_name)
                 or len(gid) != 16 or not any(gid) or gid in result):
@@ -63,13 +74,19 @@ def pins(node, expected, *, wait=False):
         return tuple(g.hex() for g in result)
 
 
-def peer_arguments(node, peers):
-    """Bind an explicit PC route. Discovery alone can never choose the writers."""
+def peer_arguments(node, peers, *, onboard=False):
+    """Bind known endpoints. A missing static peer never selects onboard mode."""
+    if type(onboard) is not bool or (onboard and peers is None):
+        raise ValueError('missing onboard Nav2 writers')
     if peers is None:
         if 'ROS_STATIC_PEERS' in os.environ:
             raise ValueError('missing peer pins')
         return ['--supervised']
-    check_env(os.environ)
+    if onboard:
+        from .onboard_nav import check_env as check_local
+        check_local(os.environ)
+    else:
+        check_env(os.environ)
     if (type(peers) is not tuple or len(peers) != 2
             or not all(type(g) is bytes and len(g) == 16 and any(g) for g in peers)
             or peers[0] == peers[1]):
@@ -77,7 +94,7 @@ def peer_arguments(node, peers):
     expected = tuple(g.hex() for g in peers)
     if pins(node, NAV) != expected:
         raise ValueError('unexpected peer route')
-    return ['--supervised-peer', *expected]
+    return ['--supervised-onboard-f75' if onboard else '--supervised-peer', *expected]
 
 
 def lifecycle(node, name, configure=False, *, localization=False):
@@ -281,7 +298,7 @@ def observe(node, children, seconds, *, model=False, capture=None, trace=None):
         if trace is not None:
             trace['rows'].append(sensor_row(topic, stamp, now, mono, info))
         if capture is not None and topic == '/scan' and stamp > 0:
-            capture.scan(msg, stamp)
+            capture.scan(msg, stamp, received_ns=now)
         if topic == '/odom' and stamp > 0:
             recent.append(msg)
             if capture is not None:
@@ -396,6 +413,10 @@ def main():
                         help='stationary map server and AMCL only, requires model and new capture')
     parser.add_argument('--offline-replay', action='store_true',
                         help='isolated PC, replay publisher only, never a field result')
+    parser.add_argument('--align-parked', action='store_true',
+                        help='align static AMCL to cell centres on a private map copy')
+    parser.add_argument('--f75-refresh', action='store_true',
+                        help='request 50 ms no-motion updates after the first aligned pose')
     parser.add_argument('--replay-cell-centres', action='store_true',
                         help='Jazzy 1.3.14: compare AMCL cell centres on a private replay topic')
     parser.add_argument('--replay-model', choices=['beam', 'likelihood_field_prob',
@@ -404,6 +425,10 @@ def main():
     parser.add_argument('--timing-file', type=Path, metavar='NEW_ABSOLUTE_FILE',
                         help='PC timing trace in an existing private directory (0700)')
     args = parser.parse_args()
+    if args.f75_refresh and not args.align_parked:
+        parser.error('--f75-refresh requires --align-parked and --localize')
+    if args.align_parked and (not args.localize or args.replay_cell_centres or args.replay_model):
+        parser.error('parked alignment requires localization without replay overrides')
     if (args.replay_cell_centres or args.replay_model) and not args.offline_replay:
         parser.error('map and sensor-model comparisons require offline replay')
     if args.offline_replay:
@@ -429,6 +454,8 @@ def main():
         if args.offline_replay:
             capture.centered = args.replay_cell_centres
             capture.replay_model = args.replay_model
+        if args.align_parked:
+            capture.align_parked()
     import rclpy
     import yaml
     from ament_index_python.packages import get_package_share_directory
@@ -446,7 +473,8 @@ def main():
         if args.waffle_pi_model:
             params['robot_state_publisher'] = model_parameters()
         if args.localize:
-            params.update(capture.params(yaml.safe_load(base.read_text())['amcl']))
+            params.update(capture.params(yaml.safe_load(base.read_text())['amcl'],
+                                         f75_refresh=args.f75_refresh))
         config.write_text(yaml.safe_dump(params))
         rclpy.init(args=[])
         node = rclpy.create_node('moveit_stationary_peer', start_parameter_services=False)
@@ -455,7 +483,9 @@ def main():
             if node.get_node_names() != [node.get_name()]:
                 raise RuntimeError('start on the PC first in an empty peer domain')
             with inactive(node, config, model=args.waffle_pi_model,
-                          localization=bool(args.localize)) as children:
+                          localization=bool(args.localize)) as children, ExitStack() as refresh:
+                if args.f75_refresh:
+                    capture.refresh_stack = refresh
                 observe(node, children, args.seconds, model=args.waffle_pi_model,
                         capture=capture, trace=trace)
         finally:

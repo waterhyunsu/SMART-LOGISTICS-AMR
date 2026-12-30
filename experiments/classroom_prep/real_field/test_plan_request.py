@@ -6,10 +6,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from .destinations import Proposal
 from .field_inputs import read_action_path
 from .plan_request import ACTION, PlanRequest, PlannedPath
 from .test_field_inputs import GID, MS, STEADY, WALL, path, stamped
-from .web_control import Proposal
 
 
 action = pytest.importorskip('rclpy.action')
@@ -77,6 +77,16 @@ def test_only_local_single_leg_and_one_consumption(rig):
     r.handle.cancel_goal_async.assert_not_called()
 
 
+def test_retire_completed_plan_releases_client_once(rig):
+    rig.accept.set_result(rig.handle)
+    rig.result.set_result(rig.reply)
+    assert rig.plan.poll() == PlannedPath(PROPOSAL, rig.reply.result.path)
+    rig.plan.abort()
+    rig.plan.abort()
+    rig.client.destroy.assert_called_once_with()
+    rig.handle.cancel_goal_async.assert_not_called()
+
+
 def test_planner_identity_and_no_sim_checked_before_send(rig):
     rig.plan.abort()
     with pytest.raises(ValueError):
@@ -139,6 +149,7 @@ def test_late_acceptance_cancels_only_once(rig, fault):
         with pytest.raises(RuntimeError):
             r.plan.poll()
     r.plan.abort()
+    r.client.destroy.assert_not_called()
     r.accept.set_result(r.handle)
     r.plan.abort()
     assert r.plan.poll() is None

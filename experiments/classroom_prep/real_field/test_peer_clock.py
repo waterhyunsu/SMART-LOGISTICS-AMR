@@ -85,3 +85,50 @@ def test_reply_breakdown_keeps_callback_and_transport_separate():
     meta = dict(source_timestamp=3*MS, received_timestamp=2*MS)
     assert reply_breakdown(7, 2*MS, 10*MS, meta) == dict(
         seq=7, prepare_ms=1., dds_ms=-1., callback_ms=8.)
+
+
+def test_probe_heartbeat_is_local_to_two_clock_writers(monkeypatch):
+    import os
+    from xml.etree import ElementTree
+    from .peer_clock import probe_heartbeat
+
+    key = 'FASTRTPS_DEFAULT_PROFILES_FILE'
+    monkeypatch.delenv(key, raising=False)
+    trace = {}
+    with pytest.raises(RuntimeError, match='end probe'):
+        with probe_heartbeat(trace):
+            profiles = ElementTree.parse(os.environ[key]).findall('.//{*}data_writer')
+            assert [p.attrib for p in profiles] == [
+                {'profile_name': '/moveit_clock/probe20/query'},
+                {'profile_name': '/moveit_clock/probe20/echo'}]
+            for profile in profiles:
+                assert profile.findtext('{*}times/{*}heartbeatPeriod/{*}sec') == '0'
+                assert profile.findtext('{*}times/{*}heartbeatPeriod/{*}nanosec') == '20000000'
+                assert profile.find('{*}qos') is None
+            raise RuntimeError('end probe')
+    assert key not in os.environ
+    assert trace['heartbeat_ms'] == 20 and trace['synthetic_transport_only']
+    monkeypatch.setenv(key, 'other.xml')
+    with pytest.raises(ValueError), probe_heartbeat({}):
+        pytest.fail('must not replace external settings')
+    assert os.environ[key] == 'other.xml'
+
+
+def test_tuned_echo_cannot_pair_with_an_unmarked_source(monkeypatch):
+    from . import peer_clock
+    observed = []
+
+    def record(mode, seconds, trace, topics):
+        observed.append((mode, tuple(topics), trace.copy()))
+
+    monkeypatch.setattr(peer_clock, 'check_env', lambda env: None)
+    monkeypatch.setattr(peer_clock, '_exchange', record)
+    monkeypatch.delenv('FASTRTPS_DEFAULT_PROFILES_FILE', raising=False)
+    for mode in ('source', 'echo'):
+        peer_clock.run(mode, 2, trace={})
+        peer_clock.run(mode, 2, trace={}, heartbeat_20ms=True)
+    assert observed[0][1] == observed[2][1] == ('/moveit_clock/query', '/moveit_clock/echo')
+    assert observed[1][1] == observed[3][1] == ('/moveit_clock/probe20/query',
+                                                '/moveit_clock/probe20/echo')
+    assert observed[1][2]['synthetic_transport_only']
+    assert observed[3][2]['synthetic_transport_only']

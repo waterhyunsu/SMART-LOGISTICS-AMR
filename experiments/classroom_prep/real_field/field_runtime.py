@@ -80,6 +80,7 @@ class FieldRuntime:
         self._planner = (PlanRequest(node, planner_status_gid, clock=_now)
                          if planner_status_gid is not None else None)
         self._preview = self._planning = self._confirmation = self._last_planned = None
+        self._preview_only = False
         self._driver = PlannedDriver(watchdog, self._area, clock=_now)
         self._node, self._output_gid = node, None
         self._transport = Nav2Transport(node, self._target_clear)
@@ -132,6 +133,9 @@ class FieldRuntime:
 
     def sensor(self, topic, message, gid, sequence):
         feed = self._direct_feed
+        if feed and feed.stop is not None and topic in feed.stop.types:
+            feed.stop.receive(topic, message, gid, sequence)
+            return
         if feed and topic in feed.sources:
             feed.receive(topic, message, gid, sequence)
             return
@@ -170,6 +174,20 @@ class FieldRuntime:
         return ((ticket.goal_uuid if ticket else None, *self._latest_pair),
                 self._sensors.odometry()[1])
 
+    def direct_sources(self):
+        """Take immutable sensor and dispatch facts on this same owner turn."""
+        if not self._device_frame or self._direct_feed is None:
+            self._fault()
+        now = _times()
+        sample = self._sensors.snapshot(*now)
+        dispatch = self._transport.snapshot()
+        if sample is None:
+            if self.owner.reservation() is not None or dispatch.state != 'idle':
+                self._fault()
+            self._sensors.consume_startup(*now)
+            self._device_frame = False
+        return sample, dispatch
+
     def paired_ready(self):
         """Run step once per complete board tuple, irrespective of callback order."""
         return self._sensors.paired_ready()
@@ -188,15 +206,23 @@ class FieldRuntime:
     def pending(self):
         return self._console.pending()
 
+    def can_preview(self, target):
+        return self._area.current() and self.owner.can_preview(target)
+
     def begin_plan(self, proposal):
         """Compute only. Never grant permission from a planner response."""
         if self._preview and self._preview[0] != self.pending():
             self._preview = None
         if (self._planner is None or self._planning or self._preview or proposal is None
                 or self._last_planned == proposal
-                or proposal != self.pending() or not self.owner.can_plan(proposal.waypoint_id)
-                or not self._area.current()):
+                or proposal != self.pending() or not self._area.current()):
             raise ValueError('unavailable or busy planner')
+        from .direct_trip import DirectLeg
+        preview_only = not self.owner.can_plan(proposal.waypoint_id)
+        if preview_only and (type(self._console) is not DirectLeg
+                             or not self.owner.can_preview(proposal.waypoint_id)):
+            raise ValueError('unavailable or busy planner')
+        self._preview_only = preview_only
         self._planning = self._last_planned = proposal
         try:
             return self._planner.begin(proposal, self._targets[proposal.waypoint_id])
@@ -220,8 +246,9 @@ class FieldRuntime:
         if self._planning is None:
             return None
         try:
+            ready = self.owner.can_preview if self._preview_only else self.owner.can_plan
             if (self._planning != self.pending() or not self._area.current()
-                    or not self.owner.can_plan(self._planning.waypoint_id)):
+                    or not ready(self._planning.waypoint_id)):
                 raise ValueError('planning inputs changed')
             result = self._planner.poll()
             if result is None:
@@ -232,6 +259,12 @@ class FieldRuntime:
         except Exception:
             self._retire_planner()
             raise
+        if self._preview_only:
+            # This query started without motion clearance. Never promote it
+            # to a grant, even if the field cleared during the planner call.
+            self._retire_planner()
+            length = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
+            raise RuntimeError(f'정지 중 경로 {length:.2f} m 계산 완료. 통과 공간 미확인으로 구동 보류')
         self._preview = self._planning, path, stamp
         self._planning = None
         return path, stamp
@@ -344,7 +377,7 @@ class FieldRuntime:
                                       *odom, issued.seq, issued.stamp, issued.velocity,
                                       self._pose[:2]), update)
 
-    def step(self, observation, *, issued=None, replan=None, supervision_stamp=None):
+    def step(self, observation, *, issued=None, replan=None, supervision_stamp=None, lifecycle_ns=None):
         """One paired frame per cycle. No interpolation over lost sensor or driver data."""
         try:
             if type(observation) is not Observation:
@@ -384,7 +417,7 @@ class FieldRuntime:
                     if not 0 < supervisor <= steady:
                         self._fault()
                     wheel = min(_ns(self._sensors.odometry()[1]), supervisor)
-                    if not self._device.observe(obs, ticket, wheel_ns=wheel):
+                    if not self._device.observe(obs, ticket, wheel_ns=wheel, lifecycle_ns=lifecycle_ns):
                         self._fault()
                 elif not self._device.observe(obs, ticket):
                     self._fault()
@@ -526,7 +559,8 @@ def checked_image(path, expected):
 
 @contextmanager
 def device_control_session(node, executable, files, revision, *, sensor_gids,
-                           peer_gids=None, direct_leg=None, host_sha256=None, **settings):
+                           peer_gids=None, direct_leg=None, host_sha256=None, post_relay=False, onboard=False,
+                           **settings):
     """Single local supervisor; requires independent field evidence each step.
 
     No approval, goal, clock echo or fake observation is supplied here.
@@ -545,13 +579,20 @@ def device_control_session(node, executable, files, revision, *, sensor_gids,
             or os.environ.get('MOVEIT_FIELD_PTY') is not None):
         raise ValueError('expected a private local field build')
     from .peer_nav import peer_arguments
-    args = peer_arguments(node, peer_gids)
+    args = peer_arguments(node, peer_gids, onboard=onboard)
     from .direct_trip import F75Pair
     direct = type(files) is F75Pair
+    if onboard and not direct:
+        raise ValueError('onboard control requires a direct F75 pair')
+    if type(post_relay) is not bool or (post_relay and not direct):
+        raise ValueError('post relay requires a direct F75 pair')
     if direct:
         if direct_leg not in ('F75', 'HOME') or not peer_gids or not host_sha256:
             raise ValueError('missing direct owner configuration')
-        args[0] = '--supervised-f75'
+        if not onboard:
+            args[0] = '--supervised-f75'
+        if post_relay:
+            args[0] += '-post'
         if direct_leg == 'HOME':
             from .previous_goal import previous_f75
             previous = previous_f75(settings['directory'], revision)
@@ -565,7 +606,7 @@ def device_control_session(node, executable, files, revision, *, sensor_gids,
         control, child, proof, evidence = [
             stack.enter_context(s) for _ in range(2)
             for s in socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)]
-        device = DeviceWatchdog(control, proof, direct=direct)
+        device = DeviceWatchdog(control, proof, direct=direct, onboard=onboard)
         child_options = {}
         if direct:
             image = stack.enter_context(checked_image(path, host_sha256))
@@ -576,7 +617,7 @@ def device_control_session(node, executable, files, revision, *, sensor_gids,
         evidence.close()
         try:
             sources = _device_sources(node, pins, proc)
-            peer_arguments(node, peer_gids)
+            peer_arguments(node, peer_gids, onboard=onboard)
             with control_session(node, device, files, revision,
                                  sensor_gids=sources, **settings) as session:
                 yield session

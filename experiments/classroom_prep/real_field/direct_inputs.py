@@ -112,6 +112,102 @@ def _location(msg, gid, expected_gid, wall, steady):
     return planar(msg.pose.pose.position, msg.pose.pose.orientation), stamp
 
 
+_LIVE_CHECKS = ('hw_ready', 'clearance', 'localized', 'navigation_ready', 'continuous_ready',
+                'supervised', 'logistics_idle', 'no_active_goal', 'no_pending_dispatch', 'clock_ok')
+
+
+def direct_frame_reader(read_supervision, *, stop_observer=None):
+    """Adapt an independent local reader for run_leg(read_frame=...).
+
+    read_supervision(context) returns (Observation keyword fields, replan or None).
+    Supply the original monotonic stamp, map revision and all live interlocks.
+    The device provides stopped unless independently vetoed. Only reviewed
+    evidence can supply a positive brake or communication-loss finding.
+    An attached Nav2StopObserver belongs to this leg. It can only narrow
+    independent idle evidence after the reserved goal has actually been sent.
+    """
+    from .device_watchdog import _fresh as decision_fresh, _id
+    from .field_sensors import SensorSnapshot
+    from .nav2_transport import TransportSnapshot, _IN_FLIGHT
+
+    allowed = {*_LIVE_CHECKS, 'stamp', 'revision', 'stopped',
+               'brake_verified', 'comm_loss_verified'}
+    states = (*_IN_FLIGHT, 'idle', 'rejected', 'canceled', 'succeeded', 'aborted')
+    if not callable(read_supervision):
+        raise ValueError('missing independent supervision')
+
+    bound = None
+
+    def read_frame(context, *, sensors, dispatch):
+        nonlocal bound
+        reservation, odom, gid = context
+        if (type(sensors) is not SensorSnapshot or sensors.odom_gid != gid
+                or type(sensors.stopped) is not bool or not _number(sensors.voltage)
+                or not 11.20 <= sensors.voltage <= 13.
+                or type(sensors.raw_near_hits) is not int or sensors.raw_near_hits < 0):
+            raise ValueError('missing or invalid device sample')
+        if (type(dispatch) is not TransportSnapshot
+                or dispatch.state not in states
+                or dispatch.outstanding is not (dispatch.state in _IN_FLIGHT)
+                or type(dispatch.pending_dispatch) is not bool
+                or (dispatch.state == 'idle') != (dispatch.goal_id is None)
+                or (dispatch.goal_id is not None and (
+                    dispatch.goal_id != reservation or not _id(dispatch.goal_id)
+                    or not _valid_gid(dispatch.status_gid)))):
+            raise ValueError('missing or conflicting dispatch')
+        result = read_supervision(context)
+        if type(result) is not tuple or len(result) != 2 or type(result[0]) is not dict:
+            raise ValueError('missing field supervision')
+        fields, replan = result[0].copy(), result[1]
+        now, wall = time.monotonic_ns(), time.time_ns()
+        feedback = _ns(sensors.feedback_stamp)
+        oldest = _ns(sensors.stamp)
+        source, _ = _wheel_pose(odom, gid, sensors.odom_gid, wall, now)
+        if (not decision_fresh(_ns(fields.get('stamp')), now)
+                or not decision_fresh(feedback, now) or not _fresh(now, oldest)
+                or oldest > feedback or abs(feedback - (now - (wall-source))) >= CLOCK_STEP_NS):
+            raise ValueError('stale or unmatched field decision')
+        if (type(fields.get('revision')) is not str or not fields['revision'].strip()
+                or type(fields.get('stopped', sensors.stopped)) is not bool
+                or any(fields.get(k) is not None and fields[k] is not False
+                       for k in ('brake_verified', 'comm_loss_verified'))):
+            raise ValueError('invalid field supervision')
+        if replan is not None and (not dispatch.goal_id or type(replan) is not tuple
+                                   or len(replan) != 3 or replan[0] != dispatch.goal_id):
+            raise ValueError('unbound field replan')
+        if fields.keys() - allowed or any(type(fields.get(k)) is not bool for k in _LIVE_CHECKS):
+            raise ValueError('missing or unexpected field interlock')
+        if stop_observer is not None:
+            if stop_observer.odom_gid() != gid:
+                raise ValueError('different odometry in stop observer')
+            if bound is None and reservation is not None:
+                if dispatch.goal_id is not None or not _id(reservation):
+                    raise ValueError('bind stop observer before goal dispatch')
+                stop_observer.bind(reservation)
+                bound = reservation
+            if bound != reservation:
+                raise ValueError('stop observer reservation changed')
+            if dispatch.goal_id is not None:
+                report = stop_observer.report(local_queue_empty=(
+                    fields['no_pending_dispatch'] and not dispatch.pending_dispatch))
+                if report.get('goal_id') != bound:
+                    raise ValueError('stop report belongs to another goal')
+                if (report.get('no_active_goal') is True and
+                        stop_observer.evidence.publishers.get('parent') != dispatch.status_gid):
+                    raise ValueError('stop observer parent publisher differs')
+                for key in ('no_active_goal', 'no_pending_dispatch'):
+                    fields[key] = fields[key] and report.get(key) is True
+        return Observation(
+            stamp=fields['stamp'], revision=fields['revision'], pose=None,
+            voltage=sensors.voltage, raw_near_hits=sensors.raw_near_hits, odom_gid=gid,
+            stopped=sensors.stopped and fields.get('stopped', sensors.stopped),
+            goal_id=dispatch.goal_id, brake_verified=fields.get('brake_verified'),
+            comm_loss_verified=fields.get('comm_loss_verified'),
+            **{key: fields[key] for key in _LIVE_CHECKS}), replan
+
+    return read_frame
+
+
 def direct_observation(observation, *, drive, evidence, pose, pose_gid,
                        expected_pose_gid, velocity):
     """Restrict a local sample with a measured map pose and physical velocity.
@@ -138,9 +234,7 @@ def direct_observation(observation, *, drive, evidence, pose, pose_gid,
         raise ValueError('missing odom_gid')
     if pose_gid == observation.odom_gid:
         raise ValueError('shared pose and odometry publisher')
-    for field in ('hw_ready', 'clearance', 'localized', 'navigation_ready', 'continuous_ready',
-                  'supervised', 'logistics_idle', 'stopped', 'no_active_goal',
-                  'no_pending_dispatch', 'clock_ok'):
+    for field in (*_LIVE_CHECKS, 'stopped'):
         if type(getattr(observation, field)) is not bool:
             raise ValueError(f'missing or invalid {field}')
     if type(drive) is not DriveConfig or not drive.complete():

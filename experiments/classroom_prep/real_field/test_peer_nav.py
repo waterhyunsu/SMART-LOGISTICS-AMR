@@ -280,3 +280,48 @@ def test_optional_dds_metadata_cannot_mask_a_late_sensor(missing):
     timing.add(2, 3)
     assert 'stages' not in timing.report()
     assert not timing.report()['time_ready']
+
+
+@pytest.mark.parametrize('topic', [peer.CMD, peer.STATUS])
+def test_nav_discovery_before_sensor_start_only(topic):
+    graph = endpoints()
+    node = SimpleNamespace(get_publishers_info_by_topic=graph.get)
+    item = graph[topic][0]
+    item.node_name, item.node_namespace = '_NODE_NAME_UNKNOWN_', '_NODE_NAMESPACE_UNKNOWN_'
+    assert peer.pins(node, peer.NAV, wait=True) is None
+    with pytest.raises(ValueError):
+        peer.pins(node, peer.NAV)
+    item.node_name, item.node_namespace = peer.NAV[topic][0], '/'
+    assert peer.pins(node, peer.NAV) == ('01'*16, '02'*16)
+
+
+@pytest.mark.parametrize('flags', [[], ['--localize', 'map', 'prior']])
+def test_f75_refresh_requires_aligned_localization(monkeypatch, capsys, flags):
+    monkeypatch.setattr('sys.argv', ['peer_nav', '--f75-refresh', *flags])
+    with pytest.raises(SystemExit):
+        peer.main()
+    assert 'requires --align-parked' in capsys.readouterr().err
+
+
+def test_onboard_uses_pinned_writers_without_pc(monkeypatch):
+    for k, v in env().items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv('TURTLEBOT3_MODEL', 'waffle_pi')
+    monkeypatch.setenv('LDS_MODEL', 'LDS-02')
+    graph = endpoints()
+    ids = tuple(graph[k][0].endpoint_gid for k in peer.NAV)
+    node = SimpleNamespace(get_publishers_info_by_topic=graph.get)
+    with pytest.raises(ValueError):
+        peer.peer_arguments(node, ids, onboard=True)
+    monkeypatch.delenv('ROS_STATIC_PEERS')
+    assert peer.peer_arguments(node, ids, onboard=True) == [
+        '--supervised-onboard-f75', *[g.hex() for g in ids]]
+    with pytest.raises(ValueError):
+        peer.peer_arguments(node, ids)
+    with pytest.raises(ValueError):
+        peer.peer_arguments(node, None, onboard=True)
+    with pytest.raises(ValueError):
+        peer.peer_arguments(node, ids[::-1], onboard=True)
+    graph[peer.CMD].append(graph[peer.CMD][0])
+    with pytest.raises(ValueError):
+        peer.peer_arguments(node, ids, onboard=True)

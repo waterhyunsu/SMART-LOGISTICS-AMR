@@ -16,8 +16,8 @@ inline bool idle_peer_status(const action_msgs::msg::GoalStatusArray &msg,
       int64_t{stamp.sec}*1000000000LL+stamp.nanosec<opened;
 }
 
-// Discovery is restricted to a single configured LAN peer. Endpoint IDs
-// come from the trusted PC session, never from the first writer discovered.
+// Pin both publishers in either the isolated onboard graph or the one-peer
+// graph. The caller must explicitly opt into onboard mode before opening I/O.
 class PeerRoute {
   using Status=action_msgs::msg::GoalStatusArray;
   using Velocity=geometry_msgs::msg::TwistStamped;
@@ -50,16 +50,26 @@ class PeerRoute {
     return p.node_name()==name && p.node_namespace()=="/" && p.topic_type()==type;
   }
 public:
-  PeerRoute(const std::string &sender,const std::string &nav,const Goal &previous={}):
+  PeerRoute(const std::string &sender,const std::string &nav,const Goal &previous={},bool onboard=false):
       sender_(id(sender)),nav_(id(nav)),previous_(previous) {
     const auto domain=env("ROS_DOMAIN_ID");
     in_addr addr{};
-    if (sender_==nav_ || inet_pton(AF_INET,env("ROS_STATIC_PEERS").c_str(),&addr)!=1 ||
+    if (sender_==nav_ ||
         domain.empty() || domain.size()>3 || domain.find_first_not_of("0123456789")!=std::string::npos ||
         std::stoi(domain)<1 || std::stoi(domain)>232 ||
         env("RMW_IMPLEMENTATION")!="rmw_fastrtps_cpp" || env("SKIP_DEFAULT_XML")!="1" ||
         getenv("FASTRTPS_DEFAULT_PROFILES_FILE") || getenv("FASTDDS_DEFAULT_PROFILES_FILE") ||
         getenv("FASTDDS_ENVIRONMENT_FILE"))
+      throw std::invalid_argument("expected dedicated DDS domain");
+    if (onboard) {
+      if (getenv("ROS_STATIC_PEERS") || env("ROS_AUTOMATIC_DISCOVERY_RANGE")!="LOCALHOST" ||
+          getenv("ROS_DISCOVERY_SERVER") || getenv("ROS_LOCALHOST_ONLY") || getenv("ROS_NAMESPACE") ||
+          getenv("MOVEIT_FIELD_PTY") || getenv("MOVEIT_OFFLINE_REPLAY") || getenv("MOVEIT_IMU_TRIAL") ||
+          env("ROS_DISTRO")!="jazzy" || env("TURTLEBOT3_MODEL")!="waffle_pi" || env("LDS_MODEL")!="LDS-02")
+        throw std::invalid_argument("isolated onboard graph required");
+      return;
+    }
+    if (inet_pton(AF_INET,env("ROS_STATIC_PEERS").c_str(),&addr)!=1)
       throw std::invalid_argument("expected dedicated static peer");
     const uint32_t ip=ntohl(addr.s_addr);
     if (!(ip>>24==10 || ip>>20==0xac1 || ip>>16==0xc0a8))

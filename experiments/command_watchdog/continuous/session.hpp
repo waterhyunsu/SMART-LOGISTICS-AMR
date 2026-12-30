@@ -44,19 +44,23 @@ struct Scan {
   unsigned post_candidates = 0;  // subset only, never subtract from the stop count
   unsigned post_boundary_hits = 0;  // outside the band, diagnostic only; still an obstacle
 };
-// F75 only, both in the co-located supervisor's monotonic time domain.
+// F75 only. Onboard also carries the original Nav2 lifecycle query time.
 // A new wheel group cannot renew the oldest contributing observation.
 struct FieldTimes {
-  int64_t source_ns{}, decision_ns{};
+  int64_t source_ns{}, decision_ns{}, lifecycle_ns{};
   bool current(int64_t now) const {
     return source_ns>0 && source_ns<=decision_ns && decision_ns<=now &&
-           now-source_ns<180000000 && now-decision_ns<100000000;
+           now-source_ns<180000000 && now-decision_ns<100000000 &&
+           (!lifecycle_ns || (lifecycle_ns>0 && lifecycle_ns<=now && now-lifecycle_ns<100000000));
   }
   bool follows(const FieldTimes &old) const {
-    return source_ns>=old.source_ns && decision_ns>old.decision_ns;
+    return source_ns>=old.source_ns && decision_ns>old.decision_ns &&
+           (!old.source_ns || bool(lifecycle_ns)==bool(old.lifecycle_ns)) &&
+           lifecycle_ns>=old.lifecycle_ns;
   }
   bool same(const FieldTimes &old) const {
-    return source_ns==old.source_ns && decision_ns==old.decision_ns;
+    return source_ns==old.source_ns && decision_ns==old.decision_ns &&
+           lifecycle_ns==old.lifecycle_ns;
   }
 };
 struct Input {

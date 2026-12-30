@@ -51,21 +51,26 @@ inline LegPlan reservation(int fd) {
 class FieldProof {
   int fd_;
   const LegPlan leg_;
-  const bool f75_;
+  const bool f75_, onboard_;
   FieldTimes last_{};
   std::string last_phase_;
   uint64_t last_seq_=0;
   bool approved_=false;
 public:
-  FieldProof(int fd,const LegPlan & leg,bool f75=false):fd_(fd),leg_(leg),f75_(f75) {}
+  FieldProof(int fd,const LegPlan & leg,bool f75=false,bool onboard=false)
+      :fd_(fd),leg_(leg),f75_(f75),onboard_(onboard) {
+    if (onboard_ && !f75_) throw std::invalid_argument("onboard requires F75");
+  }
   FieldEvidence take(const std::string & phase,uint64_t seq) {
     std::istringstream input(packet(fd_));
     std::string op,goal,plan,event;
     uint64_t number{};
-    int64_t stamp{},grant{},decision{};
+    int64_t stamp{},grant{},decision{},lifecycle{};
     const auto now=local_time().mono;
     if (!(input>>op>>goal>>plan>>event>>number>>stamp>>grant) ||
-        (f75_ && (input.peek()!=' ' || !(input>>decision))) || !input.eof() ||
+        (f75_ && (input.peek()!=' ' || !(input>>decision))) ||
+        (onboard_ && (input.peek()!=' ' || !(input>>lifecycle) || lifecycle<=0)) ||
+        !input.eof() ||
         op!="proof" || event!=phase || number!=seq ||
         field_uuid(goal)!=leg_.goal_id || field_uuid(plan)!=leg_.plan_id ||
         stamp<last_.source_ns ||
@@ -78,7 +83,8 @@ public:
     value.view={leg_.goal_id,leg_.plan_id,stamp,true};
     if (f75_) {
       value.view.decision_ns=decision;
-      const FieldTimes times{stamp,decision};
+      value.view.lifecycle_ns=lifecycle;
+      const FieldTimes times{stamp,decision,lifecycle};
       // These two control packets may share an existing observation. Neither
       // may change its oldest source while reusing the wheel decision.
       const bool shared=(phase=="preflight" && seq==1 && last_phase_=="bind" && !last_seq_) ||
@@ -87,7 +93,7 @@ public:
         throw std::invalid_argument("repeated or reversed field decision");
     }
     if (!value.view.current(now)) throw std::invalid_argument("expired field evidence");
-    last_={stamp,decision};
+    last_={stamp,decision,lifecycle};
     last_phase_=phase;
     last_seq_=seq;
     value.localized=value.interlocks=value.watchdog=true;
