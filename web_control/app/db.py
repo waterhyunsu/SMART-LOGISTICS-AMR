@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS job_requests (
     attempts    INTEGER NOT NULL DEFAULT 0,
     last_error  TEXT,
     created_at  TEXT NOT NULL,
-    updated_at  TEXT NOT NULL
+    updated_at  TEXT NOT NULL,
+    origin      TEXT                   -- 최초 접수 화면. 과거 주문·미지정은 NULL
 );
 
 CREATE TABLE IF NOT EXISTS handoff_events (
@@ -56,9 +57,13 @@ class Database:
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.executescript(SCHEMA)
-            self._conn.commit()
+            # Serialize the schema check and migration if two workers open an old ledger.
+            self._conn.execute("BEGIN IMMEDIATE")
+            columns = self._conn.execute("PRAGMA table_info(job_requests)")
+            if not any(row["name"] == "origin" for row in columns):
+                self._conn.execute("ALTER TABLE job_requests ADD COLUMN origin TEXT")
 
     def execute(self, sql: str, params=()) -> int:
         # Roll back a failed COMMIT before another request can reuse this connection.

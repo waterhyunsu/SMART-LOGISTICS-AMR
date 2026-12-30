@@ -4,41 +4,53 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#13233b">
-  <title>MOVEIT 수하물 인계</title>
+  <title>MOVEIT 운반 요청 · 수하물 인계</title>
   <link rel="stylesheet" href="/handoff.css">
   <link rel="stylesheet" href="/unloading.css">
 </head>
 <body>
-<!-- 로봇에 가로로 붙인 휴대폰에서 현장 직원이 쓰는 화면. 주문 등록은 여기서도 된다(대기·출발 대기 때). 지도·실행·복구 조작은 없다 (관제 PC 화면 /) -->
+<!-- 로봇에 가로로 붙인 휴대폰에서 현장 직원이 쓰는 화면. 주문 등록은 대기·운행 중에 가능하다. 지도·실행·복구 조작은 없다 (관제 PC 화면 /) -->
 <header>
-  <div class="brand">MOVE<i>IT</i></div><div class="title">수하물 인계</div>
+  <div class="brand">MOVE<i>IT</i></div><div class="title">수하물 운반</div><span id="phone-mode"></span>
   <div class="order" id="order"></div>
   <a class="mocksens hide" id="mocksens" href="/sensors" target="_blank" title="MOCK 전용: 실제 적재함 센서 대신 가방 넣기/꺼내기">센서 (MOCK)</a>
   <div class="conn off" id="conn">연결 중</div>
-  <button class="logbtn" id="logbtn" aria-label="최근 기록 보기"><span>!</span></button>
+  <button class="logbtn" id="logbtn" aria-label="최근 기록 보기">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M3 10a9 9 0 1 1 2 8M3 4v6h6M12 7v5l3 2"/>
+    </svg>
+  </button>
 </header>
 <main>
-  <section class="left">
+  <section class="left" aria-label="현장 안내">
     <div class="where" id="where"></div>
-    <div class="say" id="say"></div>
+    <h1 class="say" id="say"></h1>
     <div id="unloading-alert" role="status" aria-atomic="true" hidden></div>
     <div class="sub" id="sub"></div>
-    <!-- 짐 운반 주문 (12/28): 수거·전달 지점을 골라 등록. 실행(출발)은 관제 PC가 A에 요청한다 -->
+    <div id="trip-next" class="trip-next hide"></div>
+    <div id="my-order" class="receipt hide" role="status"></div>
     <div class="porder hide" id="porder">
       <div class="pohere"><span id="po-lbl">현재 위치</span> <b id="po-here">-</b></div>
-      <button class="btn pobtn" id="po-open">짐 운반 주문 ›</button>
+      <button class="btn pobtn" id="po-open" aria-controls="po-detail">짐 운반 요청하기</button>
       <div class="podetail hide" id="po-detail">
-        <div class="prow"><span class="pl">수거</span><span class="chips" id="po-pick"></span></div>
-        <div class="prow"><span class="pl">전달</span><span class="chips" id="po-drop"></span></div>
+        <div class="prow"><span class="pl">수거</span><span class="chips" id="po-pick" role="group" aria-label="수거 지점"></span></div>
+        <div class="prow"><span class="pl">전달</span><span class="chips" id="po-drop" role="group" aria-label="전달 지점"></span></div>
         <div class="prow"><button class="btn pobtn" id="po-btn" disabled>주문 등록</button><button class="poclose" id="po-close">닫기</button></div>
       </div>
-      <div class="pomsg" id="po-msg"></div>
+      <div class="pomsg" id="po-msg" role="status"></div>
     </div>
   </section>
-  <section class="right">
+  <section class="right" aria-label="적재함과 인계 확인">
+    <div class="slot-head">
+      <svg width="21" height="21" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="7" width="18" height="14" rx="3"/><path d="M9 7V3h6v4M8 7v14M16 7v14"/>
+      </svg>
+      적재함 센서 <span id="slot-summary"></span>
+    </div>
     <div class="slots" id="slots"></div>
-    <button class="btn locked hide" id="btn" disabled></button>
+    <button class="btn locked hide" id="btn" aria-describedby="note" disabled></button>
     <div class="note" id="note"></div>
+    <p class="approval hide" id="po-approval">출발은 관제 PC에서 승인합니다.</p>
     <button class="btn navgo hide" id="navgo">무적재 이동 ›</button>
   </section>
 </main>

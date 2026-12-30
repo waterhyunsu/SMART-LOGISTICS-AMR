@@ -33,7 +33,7 @@ source /opt/ros/jazzy/setup.bash
 
 S1로 움직이기 시작한 뒤 발생한 경우에는 경고 문구만으로 서버와 클라이언트 중 지연된 쪽을 특정할 수 없다. Jazzy의 `BtActionNode`는 ROS 시각으로 계산한 남은 시간이 이미 소진되면 해당 tick에서 응답을 읽기 전에 실패할 수 있다. 기본 SIM 동작 그대로 두 프로세스의 수락 응답을 계측하는 방법과 실제 대조 결과는 [S1 경로 요청 진단](diagnostics/planner_ack/README.md)에 있다.
 
-시작 시 지도 서버, AMCL 순서로 lifecycle ACTIVE를 확인한다. 노드마다 제한 시간은 45초이며, 시간 초과 로그에 마지막으로 확인한 상태를 남긴다. 읽기 전용 GetState 응답이 10초 안에 오지 않으면 해당 요청을 제거하고 남은 시간 안에서 새로 조회한다. 시간이 소진되면 목표를 보내기 전에 종료한다. `failed to send response to /map_server/change_state`가 있으면 지도 읽기 로그와 상태 전환 응답을 함께 확인한다. Jazzy Fast DDS는 요청을 받은 뒤 응답 수신자와의 연결이 제한 시간 안에 확인되지 않으면 응답을 쓰기 전에 종료할 수 있다. 공항 SIM은 응답 유실을 재현한 map_server·controller_server·smoother_server·waypoint_follower·velocity_smoother·collision_monitor의 change_state 응답 writer에 500ms를 허용한다(기본 100ms). 별도 DDS 프로필을 사용하거나 다른 미들웨어를 선택한 경우에는 운영자 설정을 따른다. 지도 서버가 INACTIVE에 머물면 출발을 보류하며 상태 전환 명령을 다시 보내지 않는다.
+시작 시 지도 서버, AMCL 순서로 lifecycle ACTIVE를 확인한다. 노드마다 제한 시간은 45초이며, 시간 초과 로그에 마지막으로 확인한 상태를 남긴다. 읽기 전용 GetState 응답이 10초 안에 오지 않으면 해당 요청을 제거하고 남은 시간 안에서 새로 조회한다. 시간이 소진되면 목표를 보내기 전에 종료한다. `failed to send response to /map_server/change_state`가 있으면 지도 읽기 로그와 상태 전환 응답을 함께 확인한다. Jazzy Fast DDS는 요청을 받은 뒤 응답 수신자와의 연결이 제한 시간 안에 확인되지 않으면 응답을 쓰기 전에 종료할 수 있다. 공항 SIM은 응답 유실을 재현한 map_server·controller_server·smoother_server·planner_server·waypoint_follower·velocity_smoother·collision_monitor의 change_state 응답 writer에 500ms를 허용한다(기본 100ms). 별도 DDS 프로필을 사용하거나 다른 미들웨어를 선택한 경우에는 운영자 설정을 따른다. 지도 서버가 INACTIVE에 머물면 출발을 보류하며 상태 전환 명령을 다시 보내지 않는다.
 
 공항 SIM의 D 프로세스에서 `/dispatch_goal`을 접수하고도 응답 전송에 실패한 기록이 있어, 이 응답 writer에만 별도로 500ms를 허용한다. 기본 Fast DDS 환경에서만 적용하며 사용자 DDS 설정을 유지한다. A의 접수 확인 기한(5초)은 그대로다. 응답이 유실되면 목표를 다시 보내지 않고 복구 대기로 전환한다.
 

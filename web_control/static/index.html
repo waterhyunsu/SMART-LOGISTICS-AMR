@@ -12,6 +12,10 @@
   <div class="brand">MOVE<i>IT</i></div>
   <h1>수하물 관제</h1>
   <span id="mode-badge" class="chip mode"></span>
+  <nav class="workspaces" aria-label="업무 화면">
+    <a href="/kiosk" target="_blank" rel="noopener">직원 접수</a>
+    <a href="/handoff" target="_blank" rel="noopener">휴대폰 운반·인계</a>
+  </nav>
   <span id="attention" class="chip warn" hidden></span>
   <div class="links">
     <a href="/navigate" class="navlink" title="강의실 무적재 이동 (현재 위치 → S1, HOME)">무적재 이동</a>
@@ -30,21 +34,25 @@
   <section class="card area-map">
     <div class="card-head">
       <h2>운행 지도 <span id="wp-count" class="muted"></span></h2>
-      <span class="muted small">점선 = A가 승인한 방문 순서</span>
+      <span id="map-summary" class="small muted"></span>
     </div>
-    <canvas id="map" width="900" height="560"></canvas>
+    <canvas id="map" width="900" height="560" aria-label="운행 지점과 현재 계획에 따른 예상 경로"></canvas>
     <div id="visit-seq" class="visit-seq"></div>
     <div class="legend">
       <span><i class="lg target"></i>현재 목표</span>
-      <span><i class="lg plan"></i>방문 순서</span>
+      <span><i class="lg pickup"></i>수거</span>
+      <span><i class="lg dropoff"></i>전달</span>
+      <span id="lg-plan" hidden><i class="lg plan"></i>예상 경로</span>
       <span><i class="lg home"></i>HOME</span>
       <span id="lg-robot" hidden><i class="lg robot"></i>로봇 (MOCK 위치)</span>
       <span id="robot-text" class="muted"></span>
+      <span id="map-gap" hidden>점유 지도에서 길을 찾지 못한 구간이 있습니다.</span>
     </div>
   </section>
 
   <!-- 진행 중인 주문 + 적재함 + 운행 승인 -->
   <section class="card area-now">
+    <div id="phone-request" role="status" hidden></div>
     <div class="card-head"><h2>진행 중인 주문</h2><span id="now-job" class="muted"></span></div>
     <div id="now-route" class="now-route"></div>
     <div id="now-status" class="now-status"></div>
@@ -62,24 +70,25 @@
 
   <!-- 주문 등록 + 주문별 진행 -->
   <section class="card area-orders">
-    <div class="card-head"><h2>주문</h2><span class="muted small">주문 접수 · 미션 실행 · 인계는 서로 다른 조작입니다</span></div>
+    <div class="card-head"><h2>운반 주문 <span id="order-count" class="muted"></span></h2>
+      <span class="muted small">주문을 등록한 뒤 관제에서 출발을 승인합니다.</span></div>
     <form id="job-form" class="row">
       <label>수거 <select name="pickup"></select></label>
       <span class="muted">→</span>
       <label>전달 <select name="dropoff"></select></label>
       <button type="submit" class="primary" disabled>주문 등록</button>
       <button type="button" id="new-job" hidden>새 주문 작성</button>
-      <span id="form-msg" class="small muted">상태는 A(Mission Manager)가 확정한 값만 표시합니다</span>
+      <span id="form-msg" class="small muted">운행 중 주문을 추가해도 현재 목표는 유지됩니다.</span>
     </form>
-    <table id="job-table">
+    <div class="table-scroll"><table id="job-table">
       <thead><tr><th>주문</th><th>구간</th><th>배정 칸</th><th>수거</th><th>전달</th><th>처리 상태</th></tr></thead>
       <tbody></tbody>
-    </table>
+    </table></div>
   </section>
 
   <!-- 최근 기록 + 상세 기록 -->
   <section class="card area-log">
-    <div class="card-head"><h2>최근 기록 · 경고 · 오류 · 재전송</h2>
+    <div class="card-head"><h2>운행 기록</h2>
       <a class="small btn-link" href="/api/events.csv" download>기록 내려받기 (CSV)</a>
       <button type="button" id="detail-toggle" class="small">상세 기록</button></div>
     <ul id="recent" class="recent"></ul>

@@ -458,6 +458,9 @@ class MockMissionManager:
         alert = self._track_unloading()
         steps = [{**s, "status": self.step_status(sid)} for sid, s in self.steps.items()]
         job_ids = list(dict.fromkeys(s["job_id"] for s in self.steps.values()))
+        robot = {**self.robot, "at": self.at_wp, "moving_to": self.move["to"] if self.move else None}
+        if self.move:  # 관제 지도에서만 쓰는 구간 정보. 원래 MOCK 좌표와 운행 시간은 그대로 둔다.
+            robot["mock_leg"] = {"start": dict(self.move["from"]), "progress": self.move.get("progress", 0.0)}
         return {
             "source": "MOCK",
             "mission_id": self.mission_id,
@@ -474,7 +477,7 @@ class MockMissionManager:
             "deferred_order": list(self.candidate) if self.candidate is not None else None,
             "steps": steps,
             "jobs": [{"job_id": j, "status": self.job_status(j)} for j in job_ids],
-            "robot": {**self.robot, "at": self.at_wp, "moving_to": self.move["to"] if self.move else None},
+            "robot": robot,
             **({"bag_slots": dict(self.bag_slots(), observed_after_arrival=self.waiting)}
                if self.bag_sensors else {}),
             **({"unloading_alert": alert} if alert else {}),
@@ -495,6 +498,7 @@ class MockMissionManager:
         if self.move:
             m = self.move
             k = min(1.0, (time.monotonic() - m["t0"]) / m["dur"])
+            m["progress"] = k
             b = self._xy(m["to"])
             self.robot = {"x": m["from"]["x"] + (b["x"] - m["from"]["x"]) * k,
                           "y": m["from"]["y"] + (b["y"] - m["from"]["y"]) * k}
