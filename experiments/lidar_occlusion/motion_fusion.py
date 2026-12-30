@@ -15,6 +15,21 @@ from .swept_shadow import Capsule
 from .translated_view import _project_disk, _tiles
 
 
+_MAX_SPEED_M_S = .65
+_MAX_YAW_DEG_S = 240.
+
+
+def ray_span_ns(count, time_increment_s):
+    """Smallest whole-nanosecond span enclosing every ray from the first."""
+    if (type(count) is not int or count < 1 or type(time_increment_s) not in (int, float)
+            or not isfinite(time_increment_s) or time_increment_s < 0):
+        raise ValueError('invalid ray timing')
+    span = (count-1)*time_increment_s*1e9
+    if not isfinite(span):
+        raise ValueError('invalid ray span')
+    return ceil(span)
+
+
 @dataclass(frozen=True)
 class Pose:
     stamp_s: float
@@ -33,8 +48,8 @@ class Pose:
 
 def _check_pair(a, b):
     dt = b.stamp_s-a.stamp_s
-    if (dt < 0 or hypot(b.x-a.x, b.y-a.y) > .65*dt+1e-6
-            or abs(wrap(b.yaw_deg-a.yaw_deg)) > 240*dt+1e-6):
+    if (dt < 0 or hypot(b.x-a.x, b.y-a.y) > _MAX_SPEED_M_S*dt+1e-6
+            or abs(wrap(b.yaw_deg-a.yaw_deg)) > _MAX_YAW_DEG_S*dt+1e-6):
         raise ValueError('non-monotone clock or discontinuous odometry')
 
 
@@ -65,6 +80,47 @@ def _align(times, poses):
                    a.yaw_deg+f*wrap(b.yaw_deg-a.yaw_deg))
 
 
+def _source_poses(scan, stamp, poses, offsets, intervals, now):
+    """Align by raw time, then put poses back in bearing order.
+
+    Offsets and independent measurement bounds are integer ns from the
+    same sweep origin. A relative-only fit is suitable for replay, never
+    visibility. No offset or pose is invented for an empty angular bin.
+    """
+    n = len(scan.ranges)
+    if len(offsets) != n or (intervals is not None and len(intervals) != n):
+        raise ValueError('source timing must match angular bins')
+    times, seen = {0}, set()
+    errors = [0.] * n
+    for i, dt in enumerate(offsets):
+        bound = None if intervals is None else intervals[i]
+        if dt is None:
+            if not isnan(scan.ranges[i]) or bound is not None:
+                raise ValueError('missing timestamp on a return')
+            continue
+        if (type(dt) is not int or not 0 <= dt < 180_000_000 or dt in seen
+                or not isfinite(scan.ranges[i]) or scan.ranges[i] <= 0):
+            raise ValueError('invalid ray offset or return')
+        seen.add(dt)
+        times.add(dt)
+        if intervals is not None:
+            if (not isinstance(bound, (list, tuple)) or len(bound) != 2
+                    or any(type(t) is not int for t in bound)
+                    or not 0 <= bound[0] <= dt <= bound[1] < 180_000_000):
+                raise ValueError('invalid acquisition interval')
+            times.update(bound)
+            errors[i] = max(dt-bound[0], bound[1]-dt) / 1e9
+    if not seen:
+        raise ValueError('no measured rays')
+    ordered = sorted(times)
+    stamps = [stamp + t/1e9 for t in ordered]
+    if stamps[-1] > now or any(a >= b for a, b in zip(stamps, stamps[1:])):
+        raise ValueError('future or unresolved ray time')
+    aligned = dict(zip(ordered, _align(stamps, poses), strict=True))
+    return ([aligned.get(dt) for dt in offsets], aligned[0], aligned[ordered[-1]],
+            errors, intervals is None or any(errors))
+
+
 @dataclass(frozen=True)
 class _Frame:
     scan: Scan
@@ -75,10 +131,18 @@ class _Frame:
     rotation: float
     hits: tuple
     rays: tuple
+    hit_errors: tuple
+    timing_uncertain: bool
 
-    def sees(self, tile, laser=None):
+    def beyond(self, i, outer):
+        depth = self.scan.ranges[i]
+        return self.scan.valid(depth) and depth < self.scan.maximum and depth > outer
+
+    def sees(self, tile, laser=None, *, limits=None):
         # Enlarge the target by worst intra-scan motion. No interpolation
         # through missing beams, including at the circular seam.
+        if self.timing_uncertain:
+            return False
         x, y, r = tile
         view = _project_disk((x, y, r+self.drift), laser or self.laser, self.rotation)
         s = self.scan
@@ -93,8 +157,9 @@ class _Frame:
             lo = max(0, ceil((angle-half)/s.step))
             hi = min(len(s.ranges)-1, floor((angle+half)/s.step))
             for i in range(lo, hi+1):
-                depth = s.ranges[i]
-                if not s.valid(depth) or depth >= s.maximum or depth <= view.outer_m:
+                if limits is not None and view.outer_m > limits.get(i, 0.):
+                    limits[i] = view.outer_m
+                if not self.beyond(i, view.outer_m):
                     return False
                 if laser is not None:
                     sampled |= abs(i*s.step-angle) <= view.half_deg+EPS
@@ -154,11 +219,17 @@ class MotionFusion:
         self.offset = tuple(offset_m)
         self.radius = radius_m
         self.frames = deque()
+        self._ray_limits = None
         self._last_now = 0.
         self._valid = False
 
-    def add(self, scan, stamp_s, poses, *, time_increment_s=0., now_s, visibility_scan=None):
-        """Stamp is the first ray. A zero increment assumes simultaneous rays.
+    def add(self, scan, stamp_s, poses, *, time_increment_s=0., now_s, visibility_scan=None,
+            ray_offsets_ns=None, ray_intervals_ns=None):
+        """Stamp is the sweep origin, on the same local time axis as poses.
+
+        Supply either a uniform increment or per-bin offsets from ray_timing.
+        Only independently established exact intervals permit visibility in
+        the per-bin mode. A fitted receipt ceiling is not an exact interval.
 
         Pass synchronized body and optional visibility scans. The latter can
         only add NaNs for visibility, never suppress body hits. Pose supplies yaw.
@@ -170,20 +241,32 @@ class MotionFusion:
                 and now_s < stamp_s+.180):
             raise ValueError('invalid or stale scan timing')
         view = _visibility(scan, visibility_scan)
-        times = [stamp_s+i*time_increment_s for i in range(len(scan.ranges))]
-        if times[-1] > now_s:
-            raise ValueError('future ray')
-        trajectory = list(_align(times, poses))
+        if ray_offsets_ns is None:
+            if ray_intervals_ns is not None:
+                raise ValueError('intervals require ray offsets')
+            times = [stamp_s+i*time_increment_s for i in range(len(scan.ranges))]
+            if times[-1] > now_s:
+                raise ValueError('future ray')
+            trajectory = list(_align(times, poses))
+            first, base = trajectory[0], trajectory[-1]
+            errors, uncertain = None, False
+        else:
+            if time_increment_s:
+                raise ValueError('cannot mix source offsets and a uniform increment')
+            trajectory, first, base, errors, uncertain = _source_poses(
+                scan, stamp_s, poses, ray_offsets_ns, ray_intervals_ns, now_s)
         if self.frames:
             last = self.frames[-1].base
             if stamp_s <= last.stamp_s:
                 raise ValueError('overlapping or repeated scans')
-            _check_pair(last, trajectory[0])
-        base = trajectory[-1]
+            _check_pair(last, first)
         lx, ly = base.transform(*self.offset)
         drift = rotation = 0.
-        hits, rays = [], []
+        hits, rays, hit_errors = [], [], []
         for i, p in enumerate(trajectory):
+            if p is None:
+                rays.append(None)
+                continue
             ox, oy = p.transform(*self.offset)
             drift = max(drift, hypot(ox-lx, oy-ly))
             rotation = max(rotation, abs(wrap(p.yaw_deg-base.yaw_deg)))
@@ -193,15 +276,28 @@ class MotionFusion:
             # Preserve positive sub-minimum echoes as blockers too.
             if 0 < d <= scan.maximum:
                 hits.append((ox+d*cos(a), oy+d*sin(a)))
+                if errors is not None:
+                    # The same translation and angular limits as _check_pair.
+                    arm = hypot(*self.offset)+d
+                    speed_bound = _MAX_SPEED_M_S + radians(_MAX_YAW_DEG_S)*arm
+                    hit_errors.append(errors[i]*speed_bound)
         while self.frames and now_s-self.frames[0].stamp > 1.+EPS:
             self.frames.popleft()
         self.frames.append(_Frame(view, stamp_s, base, (lx, ly, base.yaw_deg),
-                                  drift, rotation, tuple(hits), tuple(rays)))
+                                  drift, rotation, tuple(hits), tuple(rays),
+                                  tuple(hit_errors), uncertain))
         self._last_now = now_s
         self._valid = True
 
     def report(self, *, now_s, length_m=.75, heading_deg=0.):
         """Counts refer to covering disks, except occupied counts measured echoes."""
+        return self._evaluate(now_s, length_m, heading_deg, current_only=False)
+
+    def has_current_view(self, *, now_s, length_m=.75, heading_deg=0.):
+        """Exactly report()['state'] == 'current', without diagnostic counts or turns."""
+        return self._evaluate(now_s, length_m, heading_deg, current_only=True)
+
+    def _evaluate(self, now_s, length_m, heading_deg, *, current_only):
         if (not self._valid or not isfinite(now_s) or not isfinite(heading_deg)
                 or now_s < self._last_now
                 or now_s >= self.frames[-1].stamp+.180):
@@ -214,29 +310,76 @@ class MotionFusion:
         c, s = cos(radians(heading)), sin(radians(heading))
         lx, ly, _ = current.laser
         ox, oy = lx-base.x, ly-base.y
-        sweep = Capsule(length_m, self.radius, (ox*c+oy*s, oy*c-ox*s), 0., 0.)
+        # A 1-degree grid can place narrow far tiles between all LDS-02
+        # beams even in a complete revolution. Align those sectors to the
+        # actual beam centres and cover at least their full angular cells.
+        # Do not close partial sweeps, invent rays or change the depth test.
+        scan = current.scan
+        angles, padding = range(360), 0.
+        # The observed 221-bin turn has a 1.629 degree pitch. Check
+        # the grid size independently of float32 angle rounding.
+        if (scan.full_turn and 221 <= len(scan.ranges) <= 240
+                and 1.5-EPS <= scan.step <= 360./221+EPS):
+            seam = 360. - (len(scan.ranges)-1)*scan.step
+            padding = (max(scan.step, seam)-1.)/2
+            angles = (wrap(scan.angle(i)-heading_deg) for i in range(len(scan.ranges)))
+        sweep = Capsule(length_m, self.radius, (ox*c+oy*s, oy*c-ox*s), 0., padding)
         counts = dict(occupied=0, unknown=0, recent=0, current=0)
         for f in frames:
-            for x, y in f.hits:
+            for i, (x, y) in enumerate(f.hits):
+                margin = f.hit_errors[i] if f.hit_errors else 0.
                 dx, dy = x-base.x, y-base.y
                 u, v = c*dx+s*dy, c*dy-s*dx
-                if hypot(u-min(length_m, max(0., u)), v) <= self.radius+EPS:
+                if hypot(u-min(length_m, max(0., u)), v) <= self.radius+margin+EPS:
+                    if current_only:
+                        return False
                     counts['occupied'] += 1
 
-        others = [f for f in frames[:-1] if _different_view(f.laser, current.laser)]
+        if current.timing_uncertain:
+            if current_only:
+                return False
+            state = 'occupied' if counts['occupied'] else 'unknown'
+            return dict(state=state, counts=counts, turn_deg=None, turn_state=state,
+                        timing_uncertain=True, motion_authorized=False)
+
+        limits = None
+        if current_only:
+            # Reuse only exact ray/target geometry, never the clearance decision.
+            # All hits above and every required depth below are checked anew.
+            # A partial set can veto, never admit.
+            key = (sweep, heading, base.x, base.y, current.laser, current.drift,
+                   current.rotation, scan.start, scan.step, scan.minimum, scan.maximum,
+                   current.rays)
+            if self._ray_limits is not None and self._ray_limits[0] == key:
+                _, required, complete = self._ray_limits
+                if not all(current.beyond(i, depth) for i, depth in required.items()):
+                    return False
+                if complete:
+                    return True
+            limits = {}
+        else:
+            others = [f for f in frames[:-1] if _different_view(f.laser, current.laser)]
         missing = []
-        for angle in range(360):
+        for angle in angles:
             interval = sweep.at(angle)['forward']['possible_new_m']
             if interval is None:
                 continue
-            for x, y, r in _tiles(angle+heading, interval, 0., 0.):
+            for x, y, r in _tiles(angle+heading, interval, 0., padding):
                 tile = lx+x, ly+y, r
-                if current.sees(tile):
+                if current.sees(tile, limits=limits):
                     counts['current'] += 1
+                elif current_only:
+                    self._ray_limits = key, limits, False
+                    return False
                 else:
                     missing.append(tile)
                     seen = any(f.sees(tile) for f in others)
                     counts['recent' if seen else 'unknown'] += 1
+        if current_only:
+            if not counts['current']:
+                return False
+            self._ray_limits = key, limits, True
+            return True
         state = next((k for k, v in counts.items() if v), 'unknown')
         turn, status = self._suggest(current, missing, state)
         return dict(state=state, counts=counts, turn_deg=turn, turn_state=status,

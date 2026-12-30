@@ -2,6 +2,7 @@
 from dataclasses import replace
 import math
 import os
+import signal
 from pathlib import Path
 import struct
 import subprocess
@@ -21,9 +22,23 @@ def board_report(board, phase=0, event=0):
     struct.pack_into('<II', board._memory, 112, 0x4d570200 + phase, event)
 
 
+@pytest.mark.parametrize('mode,reason', [
+    ('--virtual-supervised', 'post profile requires inspection mode'),
+    ('--inspect', 'missing base_scan_mm_v1'),
+])
+def test_profile_rejected_before_startup(tmp_path, mode, reason):
+    assert Path(BINARY).name == 'field_owner_pty'
+    profile = tmp_path/'invalid'
+    profile.write_text('invalid')
+    result = subprocess.run([BINARY, mode], capture_output=True, text=True, timeout=3,
+                            env=dict(os.environ, MOVEIT_INSPECT_PROFILE=str(profile)))
+    assert result.returncode == 4 and reason in result.stderr
+
+
 @pytest.mark.parametrize('case', [
     'post', 'post_near', 'post_shadow', 'release', 'no_grant', 'no_board_grant',
-    'host_loss', 'near', 'legacy', 'v1', 'inhibited', 'unpowered',
+    'host_loss', 'near', 'legacy', 'v1', 'inhibited', 'unpowered', 'frozen_board', 'late_wakeup',
+    'inspect_profile',
 ])
 def test_supervised_leg(case, tmp_path):
     filtered = case.startswith('post')
@@ -95,6 +110,10 @@ def test_supervised_leg(case, tmp_path):
 
         if case == 'near':
             scan.ranges[57] = .164
+        if case == 'inspect_profile':
+            scan.ranges[45] = .161   # Matches the synthetic support.
+            scan.ranges[44] = .25    # External return in the same shadow.
+            scan.ranges[315] = math.nan  # Already missing, not a newly masked ray.
         if filtered:
             scan.ranges[index] = .165 if case == 'post' else .161
             scan.ranges[index-1] = .25 if case == 'post_near' else .75
@@ -115,6 +134,30 @@ def test_supervised_leg(case, tmp_path):
                 board_report(virtual, 4 if blocked else 0)
             if case == 'v1':
                 struct.pack_into('<II', virtual._memory, 112, 0x4d570100, 0)
+            if case in ('frozen_board', 'late_wakeup'):
+                blocked = True
+            if case == 'frozen_board':
+                virtual.freeze_clock = True
+                struct.pack_into('<I', virtual._memory, 10, 1234)
+            if case == 'inspect_profile':
+                profile = tmp_path/'synthetic'
+                profile.write_text('base_scan_mm_v1 -180 180 -180 180 '
+                                   '120 120 9 1 120 -120 9 1 -120 120 9 1 -120 -120 9 1')
+                with virtual as board:
+                    result = subprocess.run(
+                        [BINARY, '--inspect'], capture_output=True, text=True, timeout=35,
+                        env=dict(os.environ, MOVEIT_FIELD_PTY=board.port,
+                                 MOVEIT_INSPECT_PROFILE=str(profile)))
+                    assert result.returncode == 0, result.stderr
+                    assert not board.heartbeats and not board.commands
+                lines = result.stdout.splitlines()
+                raw, = [line for line in lines if line.startswith('streams=')]
+                assert 'blocked=1 authorized=false' in raw
+                n = int(dict(item.split('=') for item in raw.split())['scans'])
+                assert n > 0
+                assert (f'profile_matches=0 profile_remaining={2*n} profile_masked_rays={27*n} '
+                        'profile_unscored_scans=0 authorized=false') in lines
+                return
             with virtual as board, subprocess.Popen(
                     [BINARY, '--virtual-supervised'], stdin=session.c, stdout=session.p,
                     stderr=subprocess.PIPE if blocked else None,
@@ -122,16 +165,51 @@ def test_supervised_leg(case, tmp_path):
                 session.c.close()
                 session.p.close()
                 try:
+                    if case == 'late_wakeup':
+                        # Pause only the PTY child between reads. The mock board
+                        # must see no extra read, heartbeat or command on resume.
+                        deadline = time.monotonic()+4
+                        while len(batteries) < 5 and time.monotonic() < deadline:
+                            time.sleep(.001)
+                        assert len(batteries) >= 5
+                        child.send_signal(signal.SIGSTOP)
+                        try:
+                            time.sleep(.03)
+                            count = len(board.wheels)
+                            time.sleep(.12)
+                        finally:
+                            child.send_signal(signal.SIGCONT)
                     if blocked:
                         _, error = child.communicate(timeout=6)
                         reason = (b'independent stop input unavailable' if case not in ('legacy', 'v1')
                                   else b'missing board lock report')
-                        assert child.returncode == 4 and reason in error
+                        if case == 'late_wakeup':
+                            reason = b'board interval: host_gap'
+                            assert b' sdk_us=-1 ' in error and len(board.wheels) == count, error
+                        if case == 'frozen_board':
+                            reason = b'board interval: board_repeat'
+                            assert b'board_delta_ms=0' in error and b'sdk_us=' in error, error
+                        assert child.returncode == 4 and reason in error, error
                         if case == 'unpowered':
                             assert b'torque off' in error and b'authorized=false' in error
                         assert not board.heartbeats and not board.commands
                         return
+                    # The PTY process and DDS readers start asynchronously. Keep the
+                    # calibration window, then require real input rather than treating
+                    # a fixed sleep as proof that discovery and pairing have finished.
+                    deadline = time.monotonic() + 6.
                     time.sleep(3.3)
+                    while child.poll() is None:
+                        if len(batteries) >= 4:
+                            if not filtered:
+                                break
+                            stamps = {stamp_ns(m) for m in body[-3:]}
+                            if any(stamp_ns(v) in stamps and
+                                   0 <= time.time_ns() - stamp_ns(v) < 180_000_000
+                                   for v in views[-3:]):
+                                break
+                        assert time.monotonic() < deadline, 'missing PTY battery or scan pair'
+                        time.sleep(.005)
                     assert child.poll() is None and len(batteries) >= 4
                     assert sensor_value('/battery_state', batteries[-1]) == pytest.approx(12.2)
                     info, = node.get_publishers_info_by_topic('/mock_owner_status')

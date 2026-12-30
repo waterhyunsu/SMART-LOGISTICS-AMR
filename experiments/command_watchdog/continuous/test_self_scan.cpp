@@ -32,10 +32,51 @@ int main() {
   assert(std::isnan(split.visibility.ranges[46]) && std::isnan(split.visibility.ranges[44]));
   assert(split.visibility.ranges[65]==2.f);
   assert(out.header == raw.header && raw.ranges[45]==.161f);
-  assert(std::isnan(out.ranges[45]) && std::isnan(out.ranges[315]));
+  // A near neighbour can be an external target against the support.
+  assert(out.ranges[45]==.161f && std::isnan(out.ranges[315]));
   assert(out.ranges[135]==.159f && out.ranges[225]==.163f);
   assert(out.ranges[46]==.75f && out.ranges[44]==.25f);
-  assert(ros_input::scan(out,true).raw_near_hits==3);
+  assert(ros_input::scan(out,true).raw_near_hits==4);
+  for (float flank : {0.f, .155f, .30f, 8.f, 100.f, NAN, INFINITY}) {
+    raw.ranges[44]=flank;
+    assert(split_scan(raw,model).obstacles.ranges[45]==.161f);
+  }
+  raw.ranges[44]=2.f;
+  assert(std::isnan(split_scan(raw,model).obstacles.ranges[45]));
+  auto edge=model;
+  edge.posts[0]={.12,.12,.0035,.002};
+  edge.posts[1]={.12,-.12,.0035,.002};
+  edge.max_x_m=.124;
+  assert(edge.valid());
+  // The hit itself is inside but its possible range and bearing span the edge.
+  raw.ranges[315]=.168f;
+  assert(edge.is_self(315*double(raw.angle_increment),raw.ranges[315]));
+  assert(split_scan(raw,edge).obstacles.ranges[315]==.168f);
+  // The physical LDS range applies even when the driver declares 0..100.
+  auto zero_min=raw;
+  zero_min.range_min=0; zero_min.range_max=100;
+  zero_min.ranges[44]=9.f;
+  assert(split_scan(zero_min,model).obstacles.ranges[45]==.161f);
+  assert(std::isnan(split_scan(zero_min,model).visibility.ranges[44]));
+  auto early=model;
+  early.posts[0]={.117,.117,.009,.004};
+  zero_min.ranges[44]=2.f;
+  for(float r : {.158f,.160f}) {
+    zero_min.ranges[45]=r;
+    assert(split_scan(zero_min,early).obstacles.ranges[45]==r);
+  }
+  // Near the 0-degree seam the last beam is the left neighbour only on a full scan.
+  auto seam=raw;
+  seam.angle_min=45*raw.angle_increment;
+  seam.angle_max=seam.angle_min+359*raw.angle_increment;
+  seam.ranges.assign(360,2.f);
+  seam.ranges.front()=.161f;
+  assert(std::isnan(split_scan(seam,model).obstacles.ranges.front()));
+  seam.ranges.back()=.24f;
+  assert(split_scan(seam,model).obstacles.ranges.front()==.161f);
+  seam.ranges.resize(356);
+  seam.angle_max=seam.angle_min+355*raw.angle_increment;
+  assert(split_scan(seam,model).obstacles.ranges.front()==.161f);
   raw.ranges[45]=.1604f; // closer than the calculated surface
   assert(split_scan(raw,model).obstacles.ranges[45]==.1604f);
   raw.ranges.assign(360,0.f);

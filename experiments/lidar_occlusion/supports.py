@@ -85,11 +85,13 @@ def _rear_pair(scan, near_hits):
         near.append(near[0])
     # An extra return before or after a pair must not make it eligible
     # for removal. An intervening close beam already vetoes both hits.
+    # Field sweeps also show a second, deeper echo up to three beams
+    # later. Protect both endpoints even if a support fits the first one.
     for (i, a, first), (j, b, second) in pairwise(near):
         gap = (j - i) % len(scan.ranges) if scan.full_turn else j - i
         if (119.4 - TURN_EPS_DEG <= a <= 121.8 + TURN_EPS_DEG
-                and 122.2 - TURN_EPS_DEG <= b <= 124.3 + TURN_EPS_DEG and gap in (1, 2)
-                and 163 <= first <= 164 and 185 <= second <= 187):
+                and 122.2 - TURN_EPS_DEG <= b <= 124.4 + TURN_EPS_DEG and gap in (1, 2, 3)
+                and 163 <= first <= 164 and 184 <= second <= 214):
             return i, j
     return ()
 
@@ -112,7 +114,8 @@ def review(scan: Scan, supports=(), *, shadows=()):
         if not scan.full_turn and not 0 <= index < n:
             return False
         value = scan.ranges[index % n]
-        return scan.valid(value) and value > NEAR_M
+        # LD08 metadata can advertise 100 m even on an LDS-02.
+        return scan.valid(value) and NEAR_M < value < min(scan.maximum, 8.)
 
     hits, ambiguous = [], []
     for i in near:

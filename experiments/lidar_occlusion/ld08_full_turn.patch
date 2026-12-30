@@ -1,0 +1,470 @@
+--- a/include/pointdata.hpp
++++ b/include/pointdata.hpp
+@@ -22,7 +22,18 @@
+ #include <iostream>
+
++// A device tick belongs to a packet, not to an individual ray or ROS clock.
++struct RaySource
++{
++  int32_t index = -1;  // Raw index in this sweep, or missing.
++  uint16_t packet_stamp = 0;
++  uint8_t packet_slot = 0;
++  int64_t packet_wall_ns = 0;
++  int64_t packet_mono_ns = 0;
++};
++
+ struct PointData
+ {
+   // Polar coordinate representation
++  RaySource source;
+   float angle;
+   uint16_t distance;
+--- a/include/lipkg.hpp
++++ b/include/lipkg.hpp
+@@ -20,4 +20,9 @@
+ #include <stdint.h>
+ #include <array>
++#include <cstdio>
++#include <fcntl.h>
++#include <unistd.h>
++#include <iomanip>
++#include <sstream>
+ #include <string>
+ #include <vector>
+@@ -68,6 +73,53 @@
+   std::vector<uint16_t> distance;
+   std::vector<uint8_t> intensities;
++  std::vector<RaySource> sources;
+ };
+
++
++// Opt-in stationary diagnostics. Read callback times are not acquisition times.
++class OrderLog
++{
++  FILE * file_ = nullptr;
++
++public:
++  OrderLog() = default;
++  OrderLog(const OrderLog &) = delete;
++  OrderLog & operator=(const OrderLog &) = delete;
++  ~OrderLog() {if (file_) std::fclose(file_);}
++  bool enabled() const {return file_ != nullptr;}
++
++  bool open_new(const char * path)
++  {
++    if (!path || !*path) return true;
++    const int fd = ::open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
++    if (fd < 0) return false;
++    file_ = ::fdopen(fd, "w");
++    if (!file_) ::close(fd);
++    return enabled();
++  }
++
++  bool append(const sensor_msgs::msg::LaserScan & scan, const FrameData & frame,
++    int64_t wall, int64_t mono)
++  {
++    if (!enabled() || frame.sources.size() != scan.ranges.size()) return false;
++    std::ostringstream out;
++    out.imbue(std::locale::classic());
++    const auto & t = scan.header.stamp;
++    out << std::setprecision(10) << (1000000000LL*t.sec + t.nanosec)
++        << ' ' << wall << ' ' << mono << ' ' << scan.angle_min << ' ' << scan.angle_increment;
++    for (size_t i = 0; i < frame.sources.size(); ++i) {
++      const auto & ray = frame.sources[i];
++      out << ' ' << scan.ranges[i] << ' ' << ray.index << ' ' << ray.packet_stamp
++          << ' ' << int(ray.packet_slot) << ' ' << ray.packet_wall_ns << ' ' << ray.packet_mono_ns;
++    }
++    out << '\n';
++    const auto row = out.str();
++    if (std::fwrite(row.data(), 1, row.size(), file_) == row.size() &&
++      std::fflush(file_) == 0) return true;
++    std::fclose(file_);
++    file_ = nullptr;
++    return false;
++  }
++};
+
+ class LiPkg
+@@ -89,5 +141,5 @@
+   const std::array<PointData, POINT_PER_PACK> & GetPkgData(void);
+   // parse single packet
+-  bool Parse(const uint8_t * data, int32_t len);
++  bool Parse(const uint8_t * data, int32_t len, int64_t wall = 0, int64_t mono = 0);
+   // transform raw data to stantard data
+   virtual void Transform(std::vector<PointData> & tmp) = 0;
+@@ -107,4 +159,5 @@
+   std::vector<uint8_t> mDataTmp;
+   std::array<PointData, POINT_PER_PACK> mOnePkg;
++  bool saw_wrap_ = false;
+   std::vector<PointData> mFrameTemp;
+   FrameData mFrameData;
+--- a/src/transform.cpp
++++ b/src/transform.cpp
+@@ -80,4 +80,5 @@
+
+     tmp2.push_back(PointData(angle, d, n.confidence, x, y));
++    tmp2.back().source = n.source;
+   }
+
+--- a/src/lipkg.cpp
++++ b/src/lipkg.cpp
+@@ -17,4 +17,7 @@
+ #include "../include/lipkg.hpp"
+ #include <math.h>
++#include <algorithm>
++#include <cmath>
++#include <limits>
+ #include <algorithm>
+
+@@ -68,5 +71,5 @@
+ }
+
+-bool LiPkg::Parse(const uint8_t * data, int32_t len)
++bool LiPkg::Parse(const uint8_t * data, int32_t len, int64_t wall, int64_t mono)
+ {
+   for (int i = 0; i < len; i++) {
+@@ -129,5 +132,5 @@
+         uint32_t diff =
+           ((uint32_t)pkg->end_angle + 36000 - (uint32_t)pkg->start_angle) % 36000;
+-        float step = diff / (POINT_PER_PACK - 1) / 100.0;
++        float step = diff / ((POINT_PER_PACK - 1) * 100.0);
+         float start = static_cast<double>(pkg->start_angle) / 100.0;
+         float end = static_cast<double>(pkg->end_angle % 36000) / 100.0;
+@@ -142,4 +145,8 @@
+           mOnePkg[i] = data;
+           mFrameTemp.push_back(PointData(data.angle, data.distance, data.confidence));
++          mFrameTemp.back().source.packet_stamp = pkg->timestamp;
++          mFrameTemp.back().source.packet_slot = i;
++          mFrameTemp.back().source.packet_wall_ns = wall;
++          mFrameTemp.back().source.packet_mono_ns = mono;
+         }
+         // prevent angle invert
+@@ -172,8 +179,22 @@
+   float last_angle = 0;
+   std::vector<PointData> tmp;
+-  int count = 0;
+   for (auto n = mFrameTemp.begin(); n != mFrameTemp.end(); n++) {
+     // wait for enough data, need enough data to show a circle*/
+     if ((*n).angle - last_angle < (-350.f)) {  // enough data has been obtained
++      // Consume a revolution even when it cannot be published. Reject the
++      // partial first turn and gaps in the raw angles before near filtering.
++      const bool started = saw_wrap_;
++      saw_wrap_ = true;
++      const double spacing = mSpeed / 2300.0;
++      bool complete = started && spacing > 0.0 && !tmp.empty() &&
++        tmp.front().angle < 1.5 * spacing && 360.0 - last_angle <= 1.5 * spacing;
++      for (size_t i = 1; complete && i < tmp.size(); ++i) {
++        const double gap = tmp[i].angle - tmp[i - 1].angle;
++        complete = gap > 0.0 && gap <= 1.5 * spacing;
++      }
++      mFrameTemp.erase(mFrameTemp.begin(), n);
++      if (!complete) {
++        return false;
++      }
+       mFrameData.len = tmp.size();
+       Transform(tmp);  // transform raw data to stantard data
+@@ -195,14 +216,12 @@
+         ToLaserscan(tmp);
+         mIsFrameReady = true;
+-        for (auto i = 0; i < count; i++) {
+-          mFrameTemp.erase(mFrameTemp.begin());
+-        }
+         return true;
+       }
++      return false;
+     } else {
+       tmp.push_back(*n);  //  getting data */
+-    }
+-
+-    count++;
++      tmp.back().source.index = static_cast<int32_t>(tmp.size() - 1);
++    }
++
+     last_angle = (*n).angle;
+   }
+@@ -219,46 +238,95 @@
+ void LiPkg::ToLaserscan(std::vector<PointData> src)
+ {
+-  float angle_min, angle_max, range_min, range_max, angle_increment;
+-
+-  // Adjust the parameters according to the demand
+-  angle_min = ANGLE_TO_RADIAN(src.front().angle);
+-  angle_max = ANGLE_TO_RADIAN(src.back().angle);
+-  range_min = 0.0;
+-  range_max = 100.0;
+-
+-  angle_increment = ANGLE_TO_RADIAN(mSpeed / 2300);
+-
+-  // Calculate the number of scanning points
+-  unsigned int beam_size = ceil((angle_max - angle_min) / angle_increment);
+-  output.angle_min = angle_min;
+-  output.angle_max = angle_max;
+-  output.range_min = range_min;
+-  output.range_max = range_max;
+-  output.angle_increment = angle_increment;
+-  // mSpeed = rotation_degree / sec
+-  output.time_increment = (360 / mSpeed) / ((angle_max - angle_min) / angle_increment);
+-  output.scan_time = 360 / mSpeed;
+-
+-  // First fill all the data with Nan
+-  output.ranges.assign(beam_size, std::numeric_limits<float>::quiet_NaN());
+-  output.intensities.assign(beam_size, std::numeric_limits<float>::quiet_NaN());
+-
+-  for (auto point : src) {
+-    float range = point.distance / 1000.f;
+-    float angle = ANGLE_TO_RADIAN(point.angle);
+-
+-    float index = (angle - output.angle_min) / output.angle_increment;
+-    if (index >= 0.0 && index < beam_size) {
+-      // If the current content is Nan, it is assigned directly
+-      if (std::isnan(output.ranges[index])) {
+-        output.ranges[index] = range;
+-      } else {
+-        // Otherwise, only when the distance is less than the current value, it can be re assigned
+-        if (range < output.ranges[index]) {
+-          output.ranges[index] = range;
+-        }
+-      }
+-      output.intensities[index] = point.confidence;
+-    }
+-  }
+-}
++  // Size the grid from the complete raw rotation, including zero echoes,
++  // before any distance filtering. Motor speed does not set the sample count.
++  constexpr double full_turn = 6.283185307179586;
++  const auto count = static_cast<size_t>(mFrameData.len);
++  // Use a measured bearing for the grid phase. Missing leading samples
++  // leave empty cells. The beam pointing closest to 0 need not be at 0.
++  const double step_deg = 360.0 / count;
++  double phase = std::fmod(src.front().angle, step_deg);
++  // Do not collapse adjacent near returns when a half-cell shift can
++  // keep them distinct. Never move a point outside its nearest cell.
++  auto cell = [&](double angle, double origin) {
++    const long nearest = std::lround((angle - origin) / step_deg);
++    return (nearest + static_cast<long>(count)) % count;
++  };
++  auto collisions = [&](double origin) {
++    std::vector<bool> used(count, false);
++    size_t duplicates = 0;
++    for (const auto & p : src) {
++      if (!p.distance || p.distance > 300 || !(p.angle >= 0 && p.angle <= 360)) continue;
++      const size_t bin = cell(p.angle, origin);
++      if (used[bin]) ++duplicates;
++      used[bin] = true;
++    }
++    return duplicates;
++  };
++  const double alternate = std::fmod(phase + step_deg * 0.5, step_deg);
++  const auto conflicts = collisions(phase);
++  if (conflicts && collisions(alternate) < conflicts) {
++    phase = alternate;
++  }
++  // Align the nearest return to its actual bearing when that preserves
++  // every distinct near hit. No knowledge of the body model is used here.
++  // A change of grid phase must not increase holes in the forward sector.
++  const auto nearest = std::min_element(src.begin(), src.end(),
++    [](const PointData & a, const PointData & b) {return a.distance < b.distance;});
++  if (nearest->distance && nearest->distance <= 300) {
++    const double aligned = std::fmod(nearest->angle, step_deg);
++    std::vector<long> origin(count, -1);
++    std::vector<bool> old_hits(count, false), new_hits(count, false);
++    bool separated = true;
++    for (const auto & p : src) {
++      if (!p.distance || !(p.angle >= 0 && p.angle <= 360)) continue;
++      const auto old = cell(p.angle, phase), next = cell(p.angle, aligned);
++      old_hits[old] = new_hits[next] = true;
++      if (p.distance > 300) continue;
++      auto & prior = origin[next];
++      if (prior != -1 && prior != static_cast<long>(old)) {
++        separated = false;
++        break;
++      }
++      prior = static_cast<long>(old);
++    }
++    auto missing = [&](const std::vector<bool> & hits, double start) {
++      unsigned holes = 0;
++      for (size_t i = 0; i < count; ++i) {
++        const double bearing = std::remainder(start + i * step_deg, 360.0);
++        if (!hits[i] && std::abs(bearing) <= 45.) ++holes;
++      }
++      return holes;
++    };
++    if (separated && std::count(new_hits.begin(), new_hits.end(), true) >=
++      std::count(old_hits.begin(), old_hits.end(), true) &&
++      missing(new_hits, aligned) <= missing(old_hits, phase) &&
++      (!old_hits[cell(0., phase)] || new_hits[cell(0., aligned)])) {
++      phase = aligned;
++    }
++  }
++  output.angle_min = static_cast<float>(phase * full_turn / 360.0);
++  output.angle_increment = static_cast<float>(full_turn / count);
++  output.angle_max = output.angle_min + static_cast<float>(count - 1) * output.angle_increment;
++  output.range_min = 0.0f;
++  output.range_max = 100.0f;
++  output.scan_time = static_cast<float>(360.0 / mSpeed);
++  output.time_increment = output.scan_time / static_cast<float>(count);
++
++  // An empty cell stays unknown, even between two valid returns at the seam.
++  const auto missing = std::numeric_limits<float>::quiet_NaN();
++  mFrameData.sources.assign(count, RaySource{});
++  output.ranges.assign(count, missing);
++  output.intensities.assign(count, missing);
++  for (const auto & point : src) {
++    if (!(point.angle >= 0.0f && point.angle <= 360.0f) || point.distance == 0) {
++      continue;
++    }
++    const size_t bin = cell(point.angle, phase);
++    const float range = point.distance / 1000.0f;
++    if (std::isnan(output.ranges[bin]) || range < output.ranges[bin]) {
++      output.ranges[bin] = range;
++      output.intensities[bin] = point.confidence;
++      mFrameData.sources[bin] = point.source;
++    }
++  }
++}
+--- a/src/cmd_interface_linux.cpp
++++ b/src/cmd_interface_linux.cpp
+@@ -30,5 +30,6 @@
+
+ CmdInterfaceLinux::CmdInterfaceLinux(int32_t ver)
+-: mRxThread(nullptr), mRxCount(0), mReadCallback(nullptr), version(ver)
++: mRxThread(nullptr), mRxCount(0), mReadCallback(nullptr), version(ver),
++  mIsCmdOpened(false), mRxThreadExitFlag(false)
+ {
+   mComHandle = -1;
+@@ -97,14 +98,7 @@
+ bool CmdInterfaceLinux::Close()
+ {
+-  if (mIsCmdOpened == false) {
+-    return true;
+-  }
+-
++  // ReadFromIO can still be inside pselect or FD_ISSET here. Its
++  // descriptor must remain unchanged until the reader has exited.
+   mRxThreadExitFlag = true;
+-
+-  if (mComHandle != -1) {
+-    close(mComHandle);
+-    mComHandle = -1;
+-  }
+
+   if ((mRxThread != nullptr) && mRxThread->joinable()) {
+@@ -115,4 +109,8 @@
+
+   mIsCmdOpened = false;
++  if (mComHandle != -1) {
++    close(mComHandle);
++    mComHandle = -1;
++  }
+
+   return true;
+@@ -165,15 +163,10 @@
+   int32_t len = -1;
+
+-  if (IsOpened()) {
++  if (IsOpened() && mComHandle >= 0 && mComHandle < FD_SETSIZE) {
+     fd_set read_fds;
+     FD_ZERO(&read_fds);
+     FD_SET(mComHandle, &read_fds);
+     int r = pselect(mComHandle + 1, &read_fds, NULL, NULL, &timeout, NULL);
+-    if (r < 0) {
+-      // Select was interrupted
+-      if (errno == EINTR) {
+-        return false;
+-      }
+-    } else if (r == 0) {  // timeout
++    if (r <= 0) {
+       return false;
+     }
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -17,4 +17,6 @@
+ #include <stdio.h>
+ #include <iostream>
++#include <chrono>
++#include <cstdlib>
+
+ #include <rclcpp/rclcpp.hpp>
+@@ -31,5 +33,5 @@
+   auto node = rclcpp::Node::make_shared("laser_scan_publisher");
+   rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr lidar_pub;
+-  rclcpp::Rate loop_rate(100.0);
++
+
+   node->declare_parameter<std::string>("frame_id", "base_scan");
+@@ -41,8 +43,12 @@
+   }
+
+-  LiPkg * pkg;
++  OrderLog log;
++  if (!log.open_new(std::getenv("MOVEIT_LD08_ORDER_FILE"))) {
++    std::cerr << "Cannot create exclusive LD08 order file" << std::endl;
++    return 1;
++  }
++  LD08_LiPkg pkg;
+   std::string product;
+   int32_t ver = 8;
+-  pkg = new LD08_LiPkg;
+
+   CmdInterfaceLinux cmd_port(ver);
+@@ -59,31 +65,37 @@
+   if (port_name.empty() == false) {
+     std::cout << "FOUND LDS-02" << product << std::endl;
++    // A single reader owns the parser, frame buffer and publication.
++    // Never copy the ranges concurrently with the next serial callback.
++    lidar_pub = node->create_publisher<sensor_msgs::msg::LaserScan>(
++      "scan", rclcpp::SensorDataQoS());
++    pkg.setFrameId(frame_id);
+     cmd_port.SetReadCallback(
+-      [&pkg](const char * byte, size_t len) {
+-        if (pkg->Parse((const uint8_t *)(byte), len)) {
+-          pkg->AssemblePacket();
++      [&pkg, &node, &lidar_pub, &log](const char * bytes, size_t len) {
++        using namespace std::chrono;
++        int64_t wall = 0, mono = 0;
++        if (log.enabled()) {
++          wall = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
++          mono = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+         }
++        if (!rclcpp::ok() ||
++          !pkg.Parse(reinterpret_cast<const uint8_t *>(bytes), len, wall, mono) ||
++          !pkg.AssemblePacket()) {
++          return;
++        }
++        pkg.setStamp(node->now());
++        if (rclcpp::ok()) {
++          const auto scan = pkg.GetLaserScan();
++          lidar_pub->publish(scan);
++          if (log.enabled() && !log.append(scan, pkg.GetFrameData(), wall, mono)) {
++            std::cerr << "LD08 order file write failed" << std::endl;
++          }
++        }
++        pkg.ResetFrameReady();
+       });
+-
+-    if (cmd_port.Open(port_name)) {
+-      std::cout << "LDS-02" << product << " started successfully " << std::endl;
++    if (!cmd_port.Open(port_name)) {
++      return 1;
+     }
+-
+-    // char topic_name[20]={0};
+-    // strcat(topic_name,product.c_str());
+-    // strcat(topic_name,"/LDLiDAR");
+-    lidar_pub = node->create_publisher<sensor_msgs::msg::LaserScan>(
+-      "scan", rclcpp::QoS(rclcpp::SensorDataQoS())
+-    );
+-
+-    while (rclcpp::ok()) {
+-      if (pkg->IsFrameReady()) {
+-        pkg->setStamp(node->now());
+-        pkg->setFrameId(frame_id);
+-        lidar_pub->publish(pkg->GetLaserScan());
+-        pkg->ResetFrameReady();
+-      }
+-      loop_rate.sleep();
+-    }
++    rclcpp::spin(node);
++    cmd_port.Close();
+   } else {
+     std::cout << "Can't find LDS-02" << product << std::endl;

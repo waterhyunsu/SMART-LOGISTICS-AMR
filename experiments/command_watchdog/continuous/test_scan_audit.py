@@ -79,7 +79,11 @@ def test_replay_profile_preserves_external_points(audit, tmp_path):
     payload = cdr.serialize_message(msg)
     result = audit(struct.pack('<I', len(payload))+payload, '--split', profile)
     view = json.loads(result.stdout)
-    assert view['self'] == [45]
+    assert view['self'] == []  # preserve the entire ambiguous near cluster
+    msg.ranges[44] = 1.
+    payload = cdr.serialize_message(msg)
+    isolated = audit(struct.pack('<I', len(payload))+payload, '--split', profile)
+    assert json.loads(isolated.stdout)['self'] == [45]
     assert 44 in view['masked'] and 45 in view['masked']
     assert not view['motion_authorized']
     profile.write_text('bad')
