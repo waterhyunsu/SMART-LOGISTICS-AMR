@@ -102,6 +102,43 @@ def test_nav_samples_deadline_and_inactive():
     assert not live.active(jobs, 100, 110)
 
 
+def test_repoll_when_late_get_state_completes_during_spin(monkeypatch):
+    from lifecycle_msgs.msg import State
+    from lifecycle_msgs.srv import GetState
+
+    states = live.States.__new__(live.States)
+    states.node = Mock()
+    states.node.count_services.return_value = 1
+    states.clients = {name: Mock() for name in live.NODES}
+    for client in states.clients.values():
+        client.service_is_ready.return_value = True
+        client.call_async.side_effect = lambda _: Mock()
+    start = 1_000_000_000
+    states.good = start - 40_000_000
+    states.last_query = start
+    jobs = [Mock() for _ in live.NODES]
+    for job in jobs:
+        job.done.return_value = True
+        job.result.return_value = GetState.Response(current_state=State(id=3))
+    states.batch = start, jobs
+    last = jobs[live.NODES.index('collision_monitor')]
+    last.done.return_value = False
+    now = [start + 40_000_000]
+    monkeypatch.setattr(live, 'time', NS(monotonic_ns=lambda: now[0]))
+    states.tick()
+    assert states.fresh() and states.good == start - 40_000_000
+    assert not any(c.call_async.called for c in states.clients.values())
+    last.done.return_value = True
+    now[0] += 1_000_000
+    assert states.fresh() and states.good == start
+    assert states.batch is not None and states.batch[0] == now[0]
+    assert all(c.call_async.call_count == 1 for c in states.clients.values())
+    for future in states.batch[1]:
+        future.done.return_value = False
+    now[0] = start + 100_000_000
+    assert not states.fresh() and states.good == start
+
+
 def test_finished_inactive_batch_vetoes_before_next_timer(monkeypatch):
     states = live.States.__new__(live.States)
     states.good, states.batch = 100, (40_000_100, [Mock() for _ in live.NODES])
