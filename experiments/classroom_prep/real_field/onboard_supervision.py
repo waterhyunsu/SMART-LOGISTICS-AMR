@@ -80,7 +80,12 @@ class States:
 
     def fresh(self):
         # Consume complete replies before the next query without re-dating them.
+        had_batch = self.batch is not None
         self._collect(time.monotonic_ns())
+        if had_batch and self.batch is None and self.good is not None:
+            # The last reply may have arrived during spin after the next query
+            # was due. Keep the 40 ms rate limit and the previous send stamp.
+            self.tick()
         return self.good is not None and _fresh(self.good, time.monotonic_ns())
 
 
