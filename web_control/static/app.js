@@ -323,7 +323,8 @@ function renderRun(a) {
     $('#hold-btn').hidden = !!hold;
     $('#hold-btn').disabled = !live || S.holding || a.mission_status === 'completed';
     $('#release-btn').hidden = !hold;
-    $('#release-btn').textContent = hold?.separate_recovery ? '관제 정지만 해제' : idle ? '자동 배차 재개' : '정지 해제 및 운행 재개';
+    $('#release-btn').textContent = hold?.separate_recovery || a.mission_status === 'completed'
+      ? '관제 정지만 해제' : idle ? '자동 배차 재개' : '정지 해제 및 운행 재개';
     $('#release-btn').disabled = !live || S.holding || !hold?.can_release;
     $('#control-note').textContent = !live ? '연결 확인 필요' : !hold
       ? (idle ? '주문이 들어오면 준비 상태를 확인하고 자동 출발합니다.' : '이상 상황에서는 상단에서 운행을 정지하세요.') : !hold.confirmed
@@ -873,7 +874,8 @@ async function controlTrip(release) {
   if (S.holding || !S.ws || !S.snap?.a_connected || !a?.auto_dispatch || release !== !!hold) return;
   const body = { mission_id: a.mission_id };
   if (release) {
-    const prompt = hold.separate_recovery ? '관제 정지만 해제할까요? 현장 복구가 따로 필요합니다.'
+    const prompt = a.mission_status === 'completed' ? 'HOME 복귀가 끝났습니다. 관제 정지만 해제할까요?'
+      : hold.separate_recovery ? '관제 정지만 해제할까요? 현장 복구가 따로 필요합니다.'
       : !a.steps?.length && !a.current_goal ? '주문이 들어오면 자동으로 배차하도록 재개할까요?'
       : '현장 확인을 마쳤나요? 중단한 운행을 재개합니다.';
     if (!hold.can_release || !window.confirm(prompt)) return;

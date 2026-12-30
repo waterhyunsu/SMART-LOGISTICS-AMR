@@ -190,3 +190,22 @@ def test_no_operator_retries_before_live_state_or_in_auto_mode(desk):
                 streams[0].send(json.dumps(snap))
                 pw.expect(page.locator("#hold-btn")).to_be_enabled()
             assert not page.locator("[data-jretry]:enabled, [data-hretry]:enabled").count()
+
+
+def test_operator_releases_completed_mission_without_resume_prompt(desk):
+    http, _ = desk
+    snap = http.get("/api/state").json()
+    snap["a_state"].update(mission_status="completed", run_authorized=False,
+                           control_hold=dict(confirmed=True, can_release=True, hold_id="last"))
+    with dashboard(http, "/", snap) as (page, _, _):
+        release = page.locator("#release-btn")
+        pw.expect(release).to_have_text("관제 정지만 해제", timeout=1200)
+        dialogs = []
+
+        def dismiss(dialog):
+            dialogs.append(dialog.message)
+            dialog.dismiss()
+
+        page.once("dialog", dismiss)
+        release.click()
+        assert "복귀가 끝났습니다" in dialogs[0] and "재개" not in dialogs[0]

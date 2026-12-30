@@ -139,7 +139,8 @@ class WebMission:
         slots = self.manager.slot_status()
         clear = slots['dispatch_ready'] or (state.waiting and slots['handoff_ready'])
         separate_recovery = state.recovery_required and (
-            self._operator_goal != state.nav_goal_id or bool(self.navigation.bag_resume()))
+            not self._operator_goal or self._operator_goal != state.nav_goal_id
+            or bool(self.navigation.bag_resume()))
         return {'hold_id': self._hold, 'confirmed': confirmed,
                 'separate_recovery': separate_recovery,
                 'can_release': confirmed and clear and self._dispatch_ready()}
@@ -148,14 +149,15 @@ class WebMission:
         self.check_mission(mission_id)
         if not self._hold or self._hold != hold_id:
             raise InputConflict('refresh current hold')
-        if not self._hold_status()['can_release']:
+        status = self._hold_status()
+        if not status['can_release']:
             raise RecoveryPending('stop confirmation, readiness or bag status pending')
         state = self.manager.state
+        if status['separate_recovery'] or self.manager.mission_status == 'completed':
+            # A late HOME arrival or a separate recovery only clears the operator hold.
+            self._hold = None
+            return {'outcome': 'accepted'}
         if state.recovery_required:
-            if (self._operator_goal != state.nav_goal_id or self.navigation.bag_resume()):
-                # Removing this overlay cannot resume a separate recovery or bag incident.
-                self._hold = None
-                return {'outcome': 'accepted'}
             report = self.navigation.last_report
             if (not report or report.lookup.nav_goal_id != state.nav_goal_id
                     or self.navigation.approve_retry(report.lookup, explicitly_approved=True) is None):
