@@ -54,8 +54,9 @@ setInterval(() => {
 const $$ = (id) => document.getElementById(id);
 function tileHtml(t, flags) {
   const v = { detected: ['', '감지됨'], empty: ['', '비어 있음'], unknown: ['?', '확인 필요'] }[t.state];
-  return `<div class="slot ${t.state} ${flags}"><div class="n">${t.n}번 칸</div>
-    <div class="v"><span class="ic">${v[0]}</span>${v[1]}</div>
+  const tag = flags.includes('wrong') ? '확인 필요' : flags.includes('target') ? '대상 칸' : '';
+  return `<div class="slot ${t.state} ${flags}"><div class="n">${t.n}번 칸${tag ? `<span>${tag}</span>` : ''}</div>
+    <div class="v"><span class="ic" aria-hidden="true">${v[0]}</span>${v[1]}</div>
     <div class="i">${t.job ? `주문 #${esc(shortJob(t.job))}` : t.pending ? `주문 #${esc(shortJob(t.pending))} (적재 예정)` : '배정 없음'}</div></div>`;
 }
 
@@ -176,14 +177,14 @@ function view(j, a) {
   }
   if (j.phase === 'idle' || j.phase === 'not_run') return { ...V, where: ['move', j.phase === 'idle' ? '대기 중' : '출발 대기'],
     say: j.phase === 'idle' ? '진행 중인<br>주문이 없습니다' : '관제에서 실행하면<br>출발합니다', sub: '로봇이 도착하면 이 화면에서 안내합니다.' };
-  if (j.phase === 'returning') return { ...V, where: ['move', '모든 인계 완료'], say: 'HOME 복귀 중', sub: '모든 가방을 전달했습니다. 이 화면에서 할 일이 없습니다.', note: '이동 중에는 버튼이 없습니다.' };
+  if (j.phase === 'returning') return { ...V, where: ['move', '모든 인계 완료'], say: 'HOME 복귀 중', sub: '모든 가방을 전달했습니다. 이 화면에서 할 일이 없습니다.', note: 'HOME에 도착하면 운행이 끝납니다.' };
 
   if (j.phase === 'moving' || j.phase === 'dispatching') {
     if (j.phase === 'dispatching') return { ...V, where: ['move', '다음 지점 준비 중'],
       say: lastDone(H.snap) || (steps.some((x) => x.status === 'completed') ? '확인되었습니다' : '곧 출발합니다'),
-      sub: '곧 다음 지점으로 출발합니다. 로봇이 움직이는 동안 가방을 넣거나 꺼내지 마세요.', note: '이동 중에는 버튼이 없습니다.' };
-    return { ...V, where: ['move', `다음: ${esc(wp)} ${kind}`], say: `${esc(toWp(wp))} 이동 중`,
-      sub: `도착하면 ${kind === '적재' ? '넣을' : '꺼낼'} 칸을 안내합니다. 로봇이 움직이는 동안 가방을 넣거나 꺼내지 마세요.`, note: `${lastDone(H.snap) ? `${lastDone(H.snap)} · ` : ''}이동 중에는 버튼이 없습니다.` };
+      sub: '곧 다음 지점으로 출발합니다. 로봇이 움직이는 동안 가방을 넣거나 꺼내지 마세요.', note: 'HOME에 도착하면 운행이 끝납니다.' };
+    return { ...V, where: ['move', kind === '적재' ? '짐 수거하러 가는 중' : '짐 전달하러 가는 중'], say: `${esc(toWp(wp))} 이동 중`,
+      sub: `도착하면 ${kind === '적재' ? '넣을' : '꺼낼'} 칸을 안내합니다. 로봇이 움직이는 동안 가방을 넣거나 꺼내지 마세요.`, note: `${lastDone(H.snap) ? `${lastDone(H.snap)} · ` : ''}도착 후 인계할 수 있습니다.` };
   }
 
   // ---- 도착 (인계 대기)
@@ -245,8 +246,8 @@ function view(j, a) {
     note: rejected || `${t}번 칸 센서가 ${j.step.kind === 'PICKUP' ? '감지하면' : '비었음을 확인하면'} 버튼이 켜집니다.`, nc: rejected ? 'bad' : '' };
   const confirmDrop = needsDropoffConfirmation(j);
   return { ...base, say: confirmDrop ? `<b>${t}번 칸</b>이<br>비었습니다` : sayAsk(j, t),
-    sub: confirmDrop ? '수령인에게 전달한 뒤 <strong>하역 확인</strong>을 눌러 주세요.' : j.step.kind === 'PICKUP' ? pickSub : dropSub,
-    btn: [j.canConfirm ? '' : 'locked', `${t}번 칸 ${kind} 확인`], handoff: j.canConfirm ? j.step.step_id : null,
+    sub: confirmDrop ? '수령인이 가방을 받으면 <strong>짐 인수 확인</strong>을 눌러 주세요.' : j.step.kind === 'PICKUP' ? pickSub : dropSub,
+    btn: [j.canConfirm ? '' : 'locked', `${t}번 칸 ${j.step.kind === 'PICKUP' ? '적재' : '짐 인수'} 확인`], handoff: j.canConfirm ? j.step.step_id : null,
     note: rejected || (otherJob && j.step.kind === 'DROPOFF' ? `${otherJob.n}번 칸 가방은 그대로 두세요.` : after), nc: rejected ? 'bad' : '' };
 }
 const sayAsk = (j, t) => (j.step.kind === 'PICKUP' ? `<b>${t}번 칸</b>에<br>실으셨나요?` : `<b>${t}번 칸</b>에서<br>꺼내셨나요?`);
@@ -277,12 +278,11 @@ function render() {
   if (H.busy && Date.now() - H.busy.since >= RECOVERY_SLOW_MS) v = { ...v, btn: ['locked', '서버 확인이 필요합니다'], note: '응답이 늦어지고 있어요. 다시 누르지 않아도 됩니다.', nc: 'warn' };
   renderUnloadingAlert(j, true);
 
-
   const route = j.route;
   // 연결이 끊겼거나 A가 멈춰 주문을 확인할 수 없을 때는 '주문 없음'이라고 단정하지 않는다 (모두 끝난 것을 확인한 경우만 없음)
   const unsure = ['offline', 'recovery'].includes(j.phase) && !((a.steps || []).length && a.steps.every((x) => x.status === 'completed'));
   $$('order').innerHTML = j.step
-    ? `주문 #${esc(shortJob(j.step.job_id))} <span class="route">${esc(route?.pickup)} → ${esc(route?.dropoff)}</span>`
+    ? `<span>주문 #${esc(shortJob(j.step.job_id))}</span><span class="route">${esc(route?.pickup || '미확인')} → ${esc(route?.dropoff || '미확인')}</span>`
     : `<span style="opacity:.7">${j.phase === 'dispatching' ? '다음 주문 준비 중'
       : j.phase === 'not_run' ? `주문 ${new Set((a.steps || []).map((x) => x.job_id)).size}건 · 관제 실행 전` : unsure ? '주문 상태 미확인' : '진행 중인 주문 없음'}</span>`;
   $$('conn').className = `conn ${H.ws && s.a_connected ? '' : 'off'}`;
@@ -290,6 +290,7 @@ function render() {
 
   $$('where').className = `where ${v.where[0]}`; $$('where').innerHTML = v.where[1];
   $$('say').innerHTML = v.say; $$('sub').innerHTML = v.sub;
+  $$('slot-summary').textContent = !H.ws || !s.a_connected ? '마지막 수신' : slotSummary(j.tiles);
   $$('slots').innerHTML = j.tiles
     ? j.tiles.map((t) => tileHtml(t, `${v.mark[t.n] || ''} ${v.dim ? 'dim' : ''}`)).join('')
     : '<div class="slot unknown" style="grid-column:1/-1"><div class="n">적재함 센서</div><div class="v"><span class="ic">?</span>미연동</div><div class="i">센서 정보 없음</div></div>';
@@ -316,7 +317,7 @@ function render() {
   f.classList.toggle('hide', !show);
   document.body.classList.toggle('navmode', show);
   renderOrder(s, a, j, v);   // 화면 전환을 정한 뒤에 그린다 — 먼저 그리면 무적재 이동에서 돌아온 직후 주문 칸이 다음 상태가 올 때까지(약 2초) 안 보임
-  document.querySelector('header .title').textContent = show ? '무적재 이동' : '수하물 인계';
+  document.querySelector('header .title').textContent = show ? '무적재 이동' : '수하물 운반';
   const go = $$('navgo');
   go.classList.toggle('hide', !navOk || show || !!v.btn);   // 인계 버튼이 있으면 그게 먼저
   go.onclick = () => { H.navOpen = true; render(); };
@@ -325,43 +326,92 @@ function render() {
   if (!$$('log').classList.contains('hide')) renderLog(s, a, j);
 }
 
-// ------------------------------------------------------------------ 짐 운반 주문 (12/28)
-// PC 주문 등록과 같은 규칙: 누를 때 주문 고유값(intent_id)을 만들어 이 탭에 보관하고, 응답을 못 받으면 같은 값으로만
-// '같은 요청 확인'을 보낸다 (E·A에 주문이 두 번 생기지 않음). 실행(출발)은 하지 않는다 — 관제 PC가 A에 요청.
-const PO = { cfg: null, pick: null, drop: null, intent: null, sending: false, msg: '', mc: '', key: '' };
+// 요청 번호만 이 탭에 저장한다. 진행 상태는 현재 미션에서 매번 읽는다.
+const PO = { cfg: null, pick: null, drop: null, intent: null, sending: false, msg: '', mc: '', key: '', ids: [] };
+function renderTrip(a, j, live) {
+  const next = $$('trip-next'), receipt = $$('my-order');
+  next.textContent = '';
+  receipt.replaceChildren();
+  const steps = a.steps || [];
+  if (live && !j.requiresRun && !j.openEvent && a.ready !== false) {
+    const queued = (a.order || []).find(id => id !== j.step?.step_id);
+    const stop = steps.find(x => x.step_id === queued);
+    if (j.step && a.run_authorized && ['pending', 'deferred'].includes(a.plan_status)) {
+      next.textContent = '다음 목적지는 이번 인계 후 확정돼요.';
+    } else if (stop && (a.run_authorized || j.phase === 'not_run')) {
+      next.textContent = `${j.step ? '다음' : '첫 목적지'}　${stop.waypoint_id} · ${stop.kind === 'PICKUP' ? '수거' : '전달'}`;
+    } else if (j.step?.kind === 'DROPOFF' && a.run_authorized && steps.every(st =>
+        st.status === 'completed' || st.step_id === j.step.step_id)) {
+      next.textContent = '다음　HOME 복귀';
+    }
+    for (const id of PO.ids) {
+      const own = steps.filter(st => st.job_id === id);
+      const pick = own.find(st => st.kind === 'PICKUP'), drop = own.find(st => st.kind === 'DROPOFF');
+      if (!pick || !drop) continue;
+      const state = drop.status === 'completed' ? '전달 완료'
+        : drop.status === 'waiting_confirmation' ? '인수 대기'
+        : drop.status === 'executing' ? '전달 중'
+        : pick.status === 'completed' ? '적재 완료'
+        : pick.status === 'waiting_confirmation' ? '적재 대기'
+        : pick.status === 'executing' ? '수거 중'
+        : a.run_authorized ? '수거 대기' : '승인 대기';
+      const row = document.createElement('div');
+      row.textContent = `내 요청 #${shortJob(id)}　${pick.waypoint_id} → ${drop.waypoint_id} · ${state}`;
+      receipt.append(row);
+    }
+  }
+  next.classList.toggle('hide', !next.textContent);
+  receipt.classList.toggle('hide', !receipt.childElementCount);
+}
 function renderOrder(s, a, j, v) {
   const box = $$('porder');
-  // 등록한 주문이 실행됐거나 A 에서 없어졌으면(운행 끝·재시작) '실행하면 출발합니다' 문구를 지운다
-  if (PO.done && s.a_connected) {
-    const there = (a.steps || []).some((x) => x.job_id === PO.done);
-    if (there) PO.doneSeen = true;
-    if (a.run_authorized || (PO.doneSeen && !there)) { PO.done = null; PO.msg = ''; PO.mc = ''; }
-  }
-  const idleView = ['idle', 'not_run'].includes(j.phase) && ['대기 중', '출발 대기'].includes(v.where[1]);
-  const show = !!(PO.cfg && H.ws && s.a_connected && idleView && !document.body.classList.contains('navmode'));
+  const live = H.ws && s.a_connected && !a.recovery_required && !motionUnconfirmed(a)
+    && !document.body.classList.contains('navmode');
+  const moving = j.phase === 'moving' && a.run_authorized && v.where[0] === 'move';
+  const idle = ['idle', 'not_run'].includes(j.phase) && ['대기 중', '출발 대기'].includes(v.where[1]);
+  const show = !!(PO.cfg && live && (idle || moving));
+  if (!show || (moving && !PO.wasMoving)) PO.open = false;
+  PO.wasMoving = moving;
+  PO.enabled = show;
+  const open = show && !!(PO.open || PO.intent || PO.sending);
+  renderTrip(a, j, live && !open && !['bad', 'warn'].includes(v.where[0]));
+  document.body.classList.toggle('choosing', open);
+  document.body.classList.toggle('travelling', !!moving);
   box.classList.toggle('hide', !show);
+  $$('po-approval').classList.toggle('hide', !show || !!moving);
   if (!show) return;
-  // 주문 칸을 펼치면 큰 안내 문구 대신 짧게 (가로 화면 높이)
   const n = new Set((a.steps || []).map((x) => x.job_id)).size;
-  $$('where').textContent = j.phase === 'not_run' ? `출발 대기 · 주문 ${n}건` : '대기 중';
-  $$('say').innerHTML = ''; $$('sub').textContent = j.phase === 'not_run' ? '관제에서 실행하면 출발합니다. 주문을 더 넣을 수 있어요.' : '';
-  // 현재 위치: A가 준 지점(robot.at)만 이름으로. 위치가 없으면(재시작·정지 뒤) '위치 미확인' — HOME으로 가정하지 않음
-  const here = a.robot ? (a.robot.at || '정지 지점 밖') : '위치 미확인';
-  $$('po-lbl').textContent = a.robot ? '현재 위치' : '로봇';   // '현재 위치 위치 미확인'으로 겹치지 않게
-  $$('po-here').textContent = here; $$('po-here').className = a.robot?.at ? '' : 'unk';
-  const open = PO.open || !!PO.intent || PO.sending;   // 목적지 고르기는 버튼을 눌러야 펼친다 (응답 모르는 주문이 있으면 펼쳐 둔다)
+  if (idle) {
+    $$('where').textContent = n ? `주문 ${n}건 · 출발 승인 대기` : '운반 요청';
+    $$('say').textContent = open || n ? '' : '짐을 어디로 보낼까요?';
+    $$('sub').textContent = open || n ? '' : '짐을 맡길 곳과 받을 곳을 선택해 주세요.';
+  } else if (open) {
+    $$('where').textContent = `${j.goal.waypoint_id} 이동 중 · 추가 요청`;
+    $$('say').textContent = $$('sub').textContent = '';
+  }
+  const here = !moving && a.robot?.at && !a.robot.moving_to ? a.robot.at : null;
+  $$('po-lbl').textContent = here ? '로봇 위치' : '로봇';
+  $$('po-here').textContent = here || '위치 미확인';
+  $$('po-here').className = here ? '' : 'unk';
+  $$('po-here').parentElement.classList.toggle('hide', !!moving);
   $$('po-detail').classList.toggle('hide', !open);
-  if (open) $$('sub').textContent = '';   // 펼치면 긴 안내를 접는다 — 낮은 화면(360px)에서 등록 버튼·경고 문구가 잘리지 않게
-  $$('po-open').classList.toggle('hide', open);
-  $$('po-open').disabled = !!orderBlock(a, s.a_connected); $$('po-open').classList.toggle('locked', $$('po-open').disabled);
-  $$('po-open').onclick = () => { PO.open = true; PO.msg = ''; render(); };
+  const trigger = $$('po-open');
+  trigger.classList.toggle('hide', open);
+  trigger.textContent = n ? '+ 짐 운반 추가 요청' : '짐 운반 요청하기';
+  trigger.disabled = !!orderBlock(a, true);
+  trigger.classList.toggle('locked', trigger.disabled);
+  trigger.onclick = () => {
+    PO.pick = PO.cfg.pickups.includes(here) ? here : null;
+    PO.drop = null;
+    PO.open = true; PO.msg = ''; render();
+  };
   $$('po-close').classList.toggle('hide', !!PO.intent || PO.sending);
   $$('po-close').onclick = () => { PO.open = false; render(); };
   // 응답을 모르는 주문은 이미 A 에 들어가 한도(4건)를 채웠을 수 있다 → '같은 요청 확인'은 한도로 막지 않는다 (같은 ID 라 늘어나지 않음)
   const block = (PO.intent ? null : orderBlock(a, s.a_connected)) || (PO.pick && PO.pick === PO.drop && !PO.intent ? '수거 지점과 전달 지점이 같아요. 다른 지점을 골라 주세요.' : null);
   const lockPick = !!orderBlock(a, s.a_connected) || PO.sending || !!PO.intent;   // 응답 모르는 주문이 있으면 지점을 바꾸지 않는다
   const chips = (el, ids, cur, set) => {
-    el.innerHTML = ids.map((id) => `<button class="chip2 ${id === cur ? 'on' : ''}" data-id="${esc(id)}" ${lockPick ? 'disabled' : ''}>${esc(id)}</button>`).join('');
+    el.innerHTML = ids.map((id) => `<button class="chip2 ${id === cur ? 'on' : ''}" data-id="${esc(id)}" aria-pressed="${id === cur}" ${lockPick ? 'disabled' : ''}>${esc(id)}</button>`).join('');
     el.querySelectorAll('button').forEach((b) => { b.onclick = () => { set(b.dataset.id); PO.msg = ''; render(); }; });
   };
   chips($$('po-pick'), PO.cfg.pickups, PO.pick, (id) => { PO.pick = id; });
@@ -369,19 +419,22 @@ function renderOrder(s, a, j, v) {
   const btn = $$('po-btn');
   btn.disabled = !!block || PO.sending || !PO.pick || !PO.drop;
   btn.className = `btn pobtn ${btn.disabled ? 'locked' : ''}`;
-  btn.innerHTML = PO.sending ? '<span class="spin"></span>등록 중' : PO.intent ? '같은 요청 확인' : `${esc(PO.pick)} → ${esc(PO.drop)} 주문 등록`;
+  btn.textContent = PO.sending ? '요청 중' : PO.intent ? '같은 요청 확인'
+    : !PO.pick ? '짐을 맡길 곳을 선택하세요' : !PO.drop ? '받을 곳을 선택하세요'
+    : `${PO.pick} → ${PO.drop} 운반 요청`;
   btn.onclick = sendOrder;
   const m = $$('po-msg');
   m.className = `pomsg ${block ? 'bad' : PO.mc}`; m.textContent = block || PO.msg;
+  m.classList.toggle('hide', !block && PO.mc === 'ok' && (!!$$('my-order').childElementCount || !n));
 }
 async function sendOrder() {
-  if (PO.sending) return;
+  if (!PO.enabled || PO.sending || $$('po-btn').disabled || $$('po-detail').classList.contains('hide')) return;
   PO.sending = true;
   const again = !!PO.intent;   // '같은 요청 확인'
   try {
     if (!PO.intent) {
       const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (x) => x.toString(16).padStart(2, '0')).join('');
-      PO.intent = { intent_id: id, pickup: PO.pick, dropoff: PO.drop };
+      PO.intent = { intent_id: id, pickup: PO.pick, dropoff: PO.drop, origin: 'phone' };
     }
     try { sessionStorage.setItem(PO.key, JSON.stringify(PO.intent)); } catch { /* 저장 못 해도 보낸다 */ }
     render();
@@ -395,9 +448,13 @@ async function sendOrder() {
       return;
     }
     note(`주문 ${KO[r.status]} ${PO.intent.pickup} → ${PO.intent.dropoff} (#${shortJob(r.job_id)})`, '주문', r.status === 'ACCEPTED' ? 'info' : 'warn');
-    PO.msg = r.status === 'ACCEPTED' ? `주문 #${shortJob(r.job_id)} 등록됨 — 관제에서 실행하면 출발합니다.` : `주문 #${shortJob(r.job_id)}: ${KO[r.status]}${r.reason ? ` (${reasonKo(r.reason)})` : ''}`;
+    PO.msg = r.status === 'ACCEPTED' ? `주문 #${shortJob(r.job_id)} 등록됨 · ${PO.intent.pickup} → ${PO.intent.dropoff}` : `주문 #${shortJob(r.job_id)}: ${KO[r.status]}${r.reason ? ` (${reasonKo(r.reason)})` : ''}`;
     PO.mc = r.status === 'ACCEPTED' ? 'ok' : 'bad';
-    if (r.status === 'ACCEPTED') { PO.open = false; PO.done = r.job_id; PO.doneSeen = false; }
+    if (r.status === 'ACCEPTED') {
+      PO.open = false;
+      PO.ids = [r.job_id, ...PO.ids.filter(id => id !== r.job_id)].slice(0, 12);
+      try { sessionStorage.setItem(PO.key + '.jobs', JSON.stringify(PO.ids)); } catch { /* 탭 메모리 유지 */ }
+    }
     PO.intent = null; try { sessionStorage.removeItem(PO.key); } catch { /* 무시 */ }
   } catch (err) {
     if (err.status === 422 || err.status === 409) { PO.intent = null; try { sessionStorage.removeItem(PO.key); } catch { /* 무시 */ } }
@@ -496,10 +553,15 @@ connect();
   try {
     const cfg = await (await fetch('/api/config')).json();
     const pickups = (cfg.pickups || []).filter((id) => id !== 'HOME'), dropoffs = (cfg.dropoffs || []).filter((id) => id !== 'HOME');
+    $$('phone-mode').textContent = cfg.run_mode;
     if (pickups.length && dropoffs.length) {
       PO.cfg = { pickups, dropoffs }; PO.key = `moveit.phoneOrder.${cfg.run_mode}`;
       try { PO.intent = JSON.parse(sessionStorage.getItem(PO.key) || 'null'); } catch { PO.intent = null; }
-      PO.pick = PO.intent?.pickup || pickups[0]; PO.drop = PO.intent?.dropoff || dropoffs.find((id) => id !== PO.pick) || dropoffs[0];
+      try {
+        const ids = JSON.parse(sessionStorage.getItem(PO.key + '.jobs'));
+        if (Array.isArray(ids)) PO.ids = ids.filter(id => typeof id === 'string').slice(0, 12);
+      } catch { /* 번호가 없으면 전체 운행 상태만 표시 */ }
+      PO.pick = PO.intent?.pickup; PO.drop = PO.intent?.dropoff;
       if (PO.intent) { PO.msg = '응답을 받지 못한 주문이 있어요. 같은 요청 확인을 눌러 주세요.'; PO.mc = 'bad'; }
       render();
     }

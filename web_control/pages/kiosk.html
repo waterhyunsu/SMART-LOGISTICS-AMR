@@ -3,31 +3,69 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MOVEIT 직원용 운반 접수</title>
+  <title>MOVEIT · 직원용 수하물 접수</title>
   <link rel="stylesheet" href="/kiosk.css">
 </head>
 <body>
-<!-- 고정 키오스크 (직원용): 첫 화면 → 운반 현황 확인 / 운반 등록. 실행(출발) 승인은 PC 관제, 적재·하역 확인은 로봇 휴대폰 -->
-<header><div class="brand">MOVE<i>IT</i></div><span id="mode">직원용</span><h1 id="title">가방 운반</h1><button class="back hide" id="back">‹ 처음으로</button><div class="conn off" id="conn">연결 중</div></header>
+<header>
+  <div class="brand">MOVE<i>IT</i></div><h1 id="title">수하물 접수</h1>
+  <span id="mode">직원용</span><div class="conn off" id="conn" role="status">연결 중</div>
+</header>
 <main>
-  <div class="here"><span id="here-lbl">로봇 현재 위치</span> <b id="here">-</b></div>
+  <div class="toolbar">
+    <button class="back hide" id="back">‹ 처음으로</button>
+    <div class="here"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22S4 14 4 9a8 8 0 1 1 16 0c0 5-8 13-8 13Z"/><circle cx="12" cy="9" r="3"/></svg>
+      <span id="here-lbl">로봇 현재 위치</span><b id="here">-</b>
+    </div>
+  </div>
   <section class="home" id="v-home">
-    <button class="big" id="to-list"><b>운반 현황 확인</b><span id="home-count">운반 현황 확인 중</span></button>
-    <button class="big main" id="to-new" disabled><b>운반 등록</b><span id="home-new">서버 연결 중</span></button>
+    <p class="eyebrow">교통약자 이동지원 서비스</p>
+    <h2>수하물 운반 접수</h2>
+    <p class="intro">승객의 수하물을 맡아 담당 직원에게 전달하는 서비스입니다.</p>
+    <div class="actions">
+      <button class="big main" id="to-new" disabled>
+        <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M18 12V5h12v7M15 41v2m18-2v2M18 20v13m12-13v13"/><rect x="8" y="12" width="32" height="28" rx="5"/></svg>
+        <b>운반 접수</b><span id="home-new">서버 연결 중</span>
+      </button>
+      <button class="big" id="to-list">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><circle cx="20" cy="20" r="14"/><path d="m30 30 12 12M14 20l4 4 8-8"/></svg>
+        <b>운반 현황 조회</b><span id="home-count">운반 현황 확인 중</span>
+      </button>
+    </div>
+    <p class="guide">출발은 <b>관제 PC</b>에서 승인하고, 적재·하역은 <b>로봇의 인계 화면</b>에서 확인합니다.</p>
   </section>
   <section class="order hide" id="v-new">
-    <h2>어디서 가져갈까요?</h2><div class="stops" id="pick"></div>
-    <h2>어디로 보낼까요?</h2><div class="stops" id="drop"></div>
-    <button class="go" id="go" disabled>지점을 골라 주세요</button>
-    <p class="msg" id="msg" role="status"></p>
+    <div class="choose">
+      <h2 id="pick-title"><span>1</span> 수거 지점</h2>
+      <div class="stops" id="pick" role="group" aria-labelledby="pick-title"></div>
+      <h2 id="drop-title"><span>2</span> <b id="drop-label">전달 지점</b></h2>
+      <div class="stops" id="drop" role="group" aria-labelledby="drop-title"></div>
+    </div>
+    <aside>
+      <h2>접수 내용 확인</h2>
+      <div class="route" aria-live="polite" aria-atomic="true">
+        <div>수거<b id="route-pick">미선택</b></div>
+        <div>전달<b id="route-drop">미선택</b></div>
+      </div>
+      <p class="guide" id="order-guide"></p>
+      <button class="go" id="go" disabled>지점을 골라 주세요</button>
+      <p class="msg" id="msg" role="status"></p>
+    </aside>
   </section>
-  <section class="list hide" id="v-list"><h2>운반 현황 <span id="count"></span></h2><div id="jobs"></div></section>
+  <section class="list hide" id="v-list">
+    <div class="list-head"><h2>운반 현황 <span id="count"></span></h2>
+      <label for="lookup">운반 번호</label>
+      <input id="lookup" type="search" autocomplete="off" autocapitalize="characters" placeholder="번호 끝 4자리" maxlength="16" spellcheck="false">
+    </div>
+    <div id="jobs"></div>
+  </section>
 </main>
-<div class="done hide" id="done" role="dialog" aria-label="등록 완료"><div class="card">
-  <div class="k">운반 번호</div><div class="no" id="done-no"></div><div class="rt" id="done-rt"></div>
-  <p>운반을 등록했습니다. 운행은 관제에서 관리합니다.</p>
+<dialog class="card" id="done" aria-labelledby="done-title">
+  <h2 id="done-title">수하물 운반 접수 완료</h2>
+  <p class="k">운반 번호</p><div class="no" id="done-no"></div><div class="rt" id="done-rt"></div>
+  <p id="done-guide" role="status"></p>
   <div class="two"><button class="go sub" id="done-list">현황 보기</button><button class="go" id="done-ok">확인</button></div>
-</div></div>
+</dialog>
 <script src="/common.js"></script>
 <script src="/kiosk.js"></script>
 </body>

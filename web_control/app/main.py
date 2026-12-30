@@ -19,6 +19,7 @@ import csv
 import io
 import json
 import logging
+import math
 import os
 import sqlite3
 import time
@@ -33,7 +34,7 @@ from pydantic import BaseModel, Field
 from .db import Database
 from .mission_client import MissionClient, MissionConflict, MissionInputError, MissionRecoveryPending, MissionTimeout
 from .navigation import register_navigation
-from .requests_service import RequestRejected, RequestService
+from .requests_service import JobOrigin, RequestRejected, RequestService
 from .timeline import Timeline
 
 KEEPALIVE_SEC = 2.0   # 바뀐 것이 없어도 이 간격으로 상태를 다시 보낸다 (화면의 연결 끊김 감지용)
@@ -94,6 +95,7 @@ class JobIn(BaseModel):
     intent_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     pickup: str
     dropoff: str
+    origin: JobOrigin | None = None  # 화면 표시용 자기신고 값. 인증·권한 판단에 사용하지 않는다.
 
 
 class HandoffIn(BaseModel):
@@ -151,6 +153,15 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
             from .mock_mission import MockMissionManager
             client = MockMissionManager(waypoints, speed_scale=float(os.getenv("MOCK_SPEED", "4")),
                                         bag_sensors=os.getenv("MOCK_BAG_SLOTS", "1") != "0")
+            delay = os.getenv("MOCK_NEXT_MISSION_AFTER_SEC")
+            if delay is not None:
+                try:
+                    seconds = float(delay)
+                    if not math.isfinite(seconds) or seconds <= 0:
+                        raise ValueError
+                except ValueError as exc:
+                    raise ValueError("MOCK_NEXT_MISSION_AFTER_SEC는 유한한 양수여야 합니다") from exc
+                client.next_mission_after = seconds
 
     if auto_sync is None:
         auto_sync = os.getenv("AUTO_SYNC", "1") != "0"
@@ -346,7 +357,7 @@ def create_app(db_path: str | Path | None = None, client: MissionClient | None =
         if body.pickup == body.dropoff:
             raise HTTPException(422, "수거 지점과 전달 지점이 같습니다")
         try:
-            return await svc.request_job(body.pickup, body.dropoff, intent_id=body.intent_id)
+            return await svc.request_job(body.pickup, body.dropoff, intent_id=body.intent_id, origin=body.origin)
         except RequestRejected as e:
             raise HTTPException(409, str(e)) from e
 

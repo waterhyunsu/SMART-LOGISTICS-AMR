@@ -508,6 +508,8 @@ def test_phone_order_survives_lost_response_and_reload_without_starting(make_cli
 
         page.route("**/api/job-requests", register)
         page.locator("#po-open").click(timeout=5000)
+        page.locator("#po-pick [data-id=PICKUP_1]").click()
+        page.locator("#po-drop [data-id=DROP_1]").click()
         submit = page.locator("#po-btn")
         pw.expect(submit).to_be_in_viewport(ratio=1)
         submit.click(timeout=5000)

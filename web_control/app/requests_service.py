@@ -25,6 +25,7 @@ SIM(A HTTP 게이트웨이, WEB_SIM.md)에서는:
 """
 import time
 import uuid
+from typing import Literal
 
 from .db import FINAL_STATUSES, OPEN_STATUSES, Database, now
 from .mission_client import (
@@ -32,6 +33,7 @@ from .mission_client import (
 )
 
 
+JobOrigin = Literal["phone", "kiosk", "pc"]
 _OPEN_SQL = "(" + ",".join(f"'{x}'" for x in OPEN_STATUSES) + ")"
 
 
@@ -56,14 +58,15 @@ class RequestService:
             await self.on_change()
 
     # ------------------------------------------------------------------ Job 요청
-    async def request_job(self, pickup: str, dropoff: str, *, intent_id: str | None = None) -> dict:
+    async def request_job(self, pickup: str, dropoff: str, *, intent_id: str | None = None,
+                          origin: JobOrigin | None = None) -> dict:
         rid = f"req-{intent_id or uuid.uuid4().hex}"
         jid = f"JOB-{uuid.uuid4().hex.upper()}"
         t = now()
         inserted = self.db.execute(
-            "INSERT INTO job_requests(request_id, pickup, dropoff, status, job_id, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?) ON CONFLICT(request_id) DO NOTHING",
-            (rid, pickup, dropoff, "PENDING_SEND", jid, t, t),
+            "INSERT INTO job_requests(request_id, pickup, dropoff, status, job_id, created_at, updated_at, origin) "
+            "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(request_id) DO NOTHING",
+            (rid, pickup, dropoff, "PENDING_SEND", jid, t, t, origin),
         )
         if not inserted:
             row = self.get_job_request(rid)

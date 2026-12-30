@@ -48,8 +48,11 @@ canvas#map { width: 100%; height: auto; display: block; border-radius: 12px; bac
 .lg { display: inline-block; width: 16px; height: 4px; margin-right: 5px; vertical-align: middle; border-radius: 2px; }
 .lg.robot { background: #2563eb; width: 10px; height: 10px; border-radius: 50%; }
 .lg.plan { background: repeating-linear-gradient(90deg, var(--blue) 0 4px, transparent 4px 7px); }
-.lg.target { background: var(--teal); width: 12px; height: 12px; border-radius: 3px; }
-.lg.home { background: #fff; border: 1.5px solid #475569; width: 12px; height: 12px; border-radius: 3px; }
+.lg.target { border: 2px solid #7628b8; width: 13px; height: 13px; border-radius: 3px; }
+.lg.pickup, .lg.dropoff, .lg.home { width: 10px; height: 10px; margin: 0 7px 2px 2px; transform: rotate(45deg); }
+.lg.pickup { background: #007c75; }
+.lg.dropoff { background: #d97706; }
+.lg.home { background: #475569; }
 
 /* 진행 중인 주문 */
 .now-route { font-size: 26px; font-weight: 800; letter-spacing: -.5px; margin: 2px 0 12px; }
@@ -118,7 +121,7 @@ tr.other-mission td, li.other-mission { opacity: .55; }
 .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; font-size: 13px; margin: 0; }
 .kv dt { color: var(--muted); white-space: nowrap; } .kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .seg { display: inline-flex; align-items: center; gap: 4px; margin-right: 10px; } .seg b { font-size: 12px; margin-right: 2px; }
-.jobno { font-size: 1.1em; letter-spacing: .02em; }
+.jobno { font-size: 1.1em; letter-spacing: .02em; white-space: nowrap; cursor: help; }
 
 /* 운행 기록 (경고·정지·복구·도착) */
 .ev-tag.ev-ok { background: #dcfce7; color: #166534; } .ev-tag.ev-info { background: #e8efff; color: #1d4ed8; }
@@ -127,3 +130,46 @@ tr.other-mission td, li.other-mission { opacity: .55; }
 
 #unloading-alert { font-size: 15px; font-weight: 700; overflow-wrap: anywhere; }
 #unloading-alert[data-level="control"] { color: var(--red); background: var(--red-bg); border-color: var(--red); }
+
+/* 관제와 직원 입력은 서로 다른 화면에서 연다. */
+.workspaces { display:flex; gap:4px; align-items:center; }
+.workspaces a { color:#e1eaf3; font-size:14px; font-weight:600; padding:7px 10px; text-decoration:none; border-radius:7px; }
+.workspaces a:hover { background:#2b415a; }
+#map { border:1px solid var(--line); }
+#map-summary { color:#405879; }
+#map-gap { color:#a33916; font-weight:700; }
+#phone-request { margin:0 0 16px; padding:12px 14px; border-radius:10px; background:#e6f7f3;
+  color:#10574f; line-height:1.55; overflow-wrap:anywhere; }
+#phone-request strong { display:inline-block; border-radius:5px; padding:2px 7px; background:#086c61;
+  color:white; font-size:13px; vertical-align:2px; }
+#phone-request b { margin:0 5px; font-size:19px; color:var(--navy); }
+#phone-request div { margin-top:5px; font-weight:600; word-break:keep-all; }
+.order-source { display:inline-block; margin-left:4px; font-size:13px; color:#465c73; white-space:nowrap; }
+#now-job { font-variant-numeric:tabular-nums; color:#495e76; }
+#now-job b { font-size:16px; color:var(--navy); }
+#order-count { color:#42617c; }
+.table-scroll, #detail { overflow-x:auto; }
+#job-table { min-width:610px; }
+#map-summary, .slot, #recent, #now-route { overflow-wrap:anywhere; }
+@media (min-width:981px) {
+  #grid { max-width:1760px; margin:auto; grid-template-columns:minmax(0,1.6fr) minmax(365px,1fr); }
+  #map { max-height:54vh; object-fit:contain; }
+  #job-form select { min-width:100px; }
+}
+@media (max-width:1150px) {
+  header.top { gap:8px; padding:10px 14px; }
+  .links { gap:10px; flex-wrap:wrap; }
+  .workspaces { gap:0; }
+}
+@media (max-width:700px) {
+  #grid { padding:10px; gap:10px; }
+  .card { border-radius:12px; padding:14px; }
+  .links, .workspaces { margin:0; width:100%; font-size:12px; }
+  .workspaces a { padding:7px 8px; }
+  .links .where { display:none; }
+  .row { gap:6px; }
+  #job-form label { display:flex; gap:6px; align-items:center; }
+  .slot { padding:10px; }
+  .slot-v { font-size:17px; }
+  .now-route { font-size:22px; }
+}

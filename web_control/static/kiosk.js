@@ -5,7 +5,14 @@ const STALE_MS = 6000, IDLE_MS = 60000, DONE_MS = 10000;   // 응답 끊김 · �
 const el = (id) => document.getElementById(id);
 const say = (t) => String(t || '').replace(/주문/g, '운반 요청').replace(/(^|\s)A가 /g, '$1로봇 서버가 ');   // PC·휴대폰과 같이 쓰는 안내 문구(common.js)를 이 화면 말로
 const hhmm = (v) => { const d = new Date(v); return isNaN(d) ? '-' : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
-function go_(view) { K.view = view; K.touch = Date.now(); if (view === 'home' && !K.intent) { K.pick = K.drop = null; K.msg = ''; } render(); }
+function go_(view) {
+  K.view = view;
+  K.touch = Date.now();
+  if (view === 'home' && !K.intent) { K.pick = K.drop = null; K.msg = ''; }
+  if (view !== 'list') el('lookup').value = '';
+  render();
+  window.scrollTo(0, 0);
+}
 // 로봇 위치: A 가 준 값만 쓴다. 지점 이름 → 도착 확인 대기 지점 → 가는 중 → 모르면 '위치 미확인' (HOME 으로 가정하지 않음)
 function place(a, live, nav) {
   const g = a.current_goal;
@@ -46,13 +53,21 @@ function stage(job, a, live) {
   return s[0] < 4 && !live ? [s[0], `${s[1]} (마지막 확인)`, 'warn'] : s;
 }
 
+function orderGuide(a, live) {
+  if (!live || a.recovery_required || motionUnconfirmed(a) || a.handoff_requires_run)
+    return '관제 PC에서 운행 상태를 확인해 주세요.';
+  if (!a.run_authorized) return '관제 PC에서 출발을 승인하면 운반을 시작합니다.';
+  return a.current_goal ? '현재 목표를 유지합니다. 이번 인계 후 다음 순서를 확인하세요.'
+    : '운행 중입니다. 운반 현황에서 수거 순서를 확인하세요.';
+}
+
 function render() {
   const s = K.snap, a = s?.a_state || {}, live = !!(K.ws && s?.a_connected);
   el('conn').className = `conn ${live ? '' : 'off'}`; el('conn').textContent = !K.ws ? '연결 끊김' : live ? '연결됨' : '로봇 서버 응답 없음';
   for (const v of ['home', 'new', 'list']) el(`v-${v}`).classList.toggle('hide', K.view !== v);
   document.body.classList.toggle('at-home', K.view === 'home');
   el('back').classList.toggle('hide', K.view === 'home'); el('back').disabled = K.sending;
-  el('title').textContent = { home: '가방 운반', new: '운반 등록', list: '운반 현황' }[K.view];
+  el('title').textContent = { home: '직원용 접수대', new: '수하물 운반 접수', list: '운반 현황 조회' }[K.view];
   const [at, unk] = place(a, live, s?.nav); el('here').textContent = at; el('here-lbl').textContent = at === '위치 미확인' ? '로봇' : '로봇 현재 위치'; el('here').className = unk ? 'unk' : '';
   if (!K.cfg || !s) return;
   const block = !K.ws ? '연결이 끊겨 등록할 수 없습니다. 잠시 기다려 주세요.' : say(orderBlock(a, s.a_connected));
@@ -61,14 +76,20 @@ function render() {
   const tiles = (box, ids, cur, other, set) => {
     const html = ids.map((id) => `<button class="stop ${id === cur ? 'on' : ''}" data-id="${esc(id)}" aria-pressed="${id === cur}" ${lock || id === other ? 'disabled' : ''}>${esc(id)}</button>`).join('');
     if (box.dataset.html === html) return;
+    const focus = box.contains(document.activeElement) ? document.activeElement.dataset.id : null;
     box.innerHTML = html; box.dataset.html = html;
+    if (focus) Array.from(box.children).find((b) => b.dataset.id === focus)?.focus({ preventScroll: true });
     box.querySelectorAll('button').forEach((b) => { b.onclick = () => { set(b.dataset.id === cur ? null : b.dataset.id); K.msg = ''; K.touch = Date.now(); render(); }; });
   };
   tiles(el('pick'), K.cfg.pickups, K.pick, K.drop, (v) => { K.pick = v; });
   tiles(el('drop'), K.cfg.dropoffs, K.drop, K.pick, (v) => { K.drop = v; });
+  el('route-pick').textContent = K.pick || '미선택';
+  el('route-drop').textContent = K.drop || '미선택';
+  el('order-guide').textContent = orderGuide(a, live);
+  if (el('done').open) el('done-guide').textContent = orderGuide(a, live);
   const go = el('go');
   go.disabled = K.sending || (K.intent ? !live : !!block || !K.pick || !K.drop);
-  go.textContent = K.sending ? '등록 중…' : K.intent ? '등록됐는지 확인하기' : block ? '지금은 등록할 수 없습니다' : K.pick && K.drop ? `${K.pick} → ${K.drop} 운반 등록` : '지점을 골라 주세요';
+  go.textContent = K.sending ? '등록 중…' : K.intent ? '등록됐는지 확인하기' : block ? '지금은 등록할 수 없습니다' : K.pick && K.drop ? '운반 접수하기' : '지점을 골라 주세요';
   el('msg').textContent = K.intent ? K.msg : block || K.msg;
   // 이번 운행의 운반 + 이 화면이 완료를 본 운반 + 결과를 모르는 운반
   const rows = [];
@@ -90,25 +111,30 @@ function render() {
   rows.sort(([x], [y]) => String(y.created_at).localeCompare(String(x.created_at)));   // 새 것이 위
   el('count').textContent = open.length ? `진행 ${open.length}건` : '';
   el('home-count').textContent = open.length ? `진행 중인 운반 ${open.length}건${live ? '' : ' (마지막 확인)'}` : none;
-  el('home-new').textContent = K.intent ? '등록됐는지 확인할 운반이 있습니다' : block || '가방을 옮길 곳을 고릅니다';
-  el('jobs').innerHTML = rows.slice(0, 30).map(([j, [n, t, c]]) => `<div class="job ${n === 4 ? 'fin' : c}"><span class="tm">${esc(hhmm(j.created_at))}</span><span class="no">#${esc(shortJob(j.job_id))}</span><span class="rt">${esc(j.pickup)} → ${esc(j.dropoff)}</span><span class="st">${esc(t)}</span></div>`).join('')
-    || `<div class="empty">${none}</div>`;
+  el('home-new').textContent = K.intent ? '등록됐는지 확인할 운반이 있습니다' : block || '수거 지점과 전달 지점을 선택합니다';
+  const query = el('lookup').value.trim().replace(/^#/, '').toUpperCase();
+  const result = query ? rows.filter(([j]) => shortJob(j.job_id).includes(query)) : rows;
+  const empty = query && live && !lostSteps ? '해당 번호의 운반 기록이 없습니다.' : none;
+  el('jobs').innerHTML = result.slice(0, 30).map(([j, [n, t, c]]) => `<div class="job ${n === 4 ? 'fin' : c}"><span class="tm">${esc(hhmm(j.created_at))}</span><span class="no">#${esc(shortJob(j.job_id))}</span><span class="rt">${esc(j.pickup)} → ${esc(j.dropoff)}</span><span class="st">${esc(t)}</span></div>`).join('')
+    || `<div class="empty">${empty}</div>`;
 }
 
 function keep(v) { K.intent = v; try { v ? sessionStorage.setItem(K.key, JSON.stringify(v)) : sessionStorage.removeItem(K.key); } catch { /* 저장 못 해도 진행 */ } }
 async function send() {
-  if (K.sending || !K.ws || !K.snap?.a_connected || el('go').disabled) return;
+  if (K.view !== 'new' || el('done').open || K.sending || !K.ws || !K.snap?.a_connected || el('go').disabled) return;
   const again = !!K.intent; K.sending = true;
   if (!again) keep({ intent_id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (x) => x.toString(16).padStart(2, '0')).join(''), pickup: K.pick, dropoff: K.drop });
   render();
   const q = K.intent;
   try {
-    let r = await api('/api/job-requests', { method: 'POST', body: JSON.stringify(q) });
+    let r = await api('/api/job-requests', { method: 'POST', body: JSON.stringify({ ...q, origin: 'kiosk' }) });
     if (again && r?.request_id === `req-${q.intent_id}` && OPEN.includes(r.status) && r.status !== 'RECOVERY_PENDING') r = await api(`/api/job-requests/${encodeURIComponent(r.request_id)}/retry`, { method: 'POST' });
     if (r?.request_id !== `req-${q.intent_id}` || !r.job_id || !['ACCEPTED', 'REJECTED', 'CONFLICT'].includes(r.status)) throw new Error('unknown');
     keep(null); K.pick = K.drop = null;
     if (r.status === 'ACCEPTED') {
-      K.msg = ''; el('done-no').textContent = `#${shortJob(r.job_id)}`; el('done-rt').textContent = `${q.pickup} → ${q.dropoff}`; el('done').classList.remove('hide');
+      K.msg = ''; el('done-no').textContent = `#${shortJob(r.job_id)}`; el('done-rt').textContent = `${q.pickup} → ${q.dropoff}`;
+      el('done-guide').textContent = el('order-guide').textContent;
+      el('done').showModal();
       clearTimeout(K.doneT); K.doneT = setTimeout(() => close_('home'), DONE_MS);
     } else K.msg = `등록되지 않았습니다. ${say(reasonKo(r.reason)) || KO[r.status] || ''}`;
   } catch (e) {
@@ -116,7 +142,9 @@ async function send() {
     else K.msg = '등록됐는지 아직 모릅니다. 버튼을 눌러 확인해 주세요. 두 번 등록되지 않습니다.';
   } finally { K.sending = false; K.touch = Date.now(); await refresh(K); render(); }
 }
-function close_(view) { clearTimeout(K.doneT); el('done').classList.add('hide'); go_(view); }
+function close_(view) { clearTimeout(K.doneT); el('done').close(); go_(view); }
+el('done').oncancel = (e) => { e.preventDefault(); close_('home'); };
+el('lookup').oninput = () => { K.touch = Date.now(); render(); };
 el('go').onclick = send; el('done-ok').onclick = () => close_('home'); el('done-list').onclick = () => close_('list');
 el('to-new').onclick = () => go_('new'); el('to-list').onclick = () => go_('list'); el('back').onclick = () => go_('home');
 addEventListener('pointerdown', () => { K.touch = Date.now(); });
@@ -131,6 +159,9 @@ connect();
       }
       el('mode').textContent = `직원용 · ${c.run_mode}`;
       K.key = `moveit.kiosk.${c.run_mode}`; K.cfg = { pickups: ids(c.pickups), dropoffs: ids(c.dropoffs) };
+      if (K.cfg.dropoffs.length && K.cfg.dropoffs.every((id) => /^G\d+$/.test(id))) {
+        el('drop-label').textContent = '전달 탑승구';
+      }
       try { K.intent = JSON.parse(sessionStorage.getItem(K.key) || 'null'); } catch { K.intent = null; }
       if (K.intent) { K.pick = K.intent.pickup; K.drop = K.intent.dropoff; K.msg = '등록됐는지 확인하지 못한 운반이 있습니다. 버튼을 눌러 확인해 주세요. 두 번 등록되지 않습니다.'; K.view = 'new'; }
       render();

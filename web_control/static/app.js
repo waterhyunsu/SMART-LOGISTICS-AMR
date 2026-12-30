@@ -85,6 +85,7 @@ function render() {
   renderSlots(a);
   renderRun(a);
   renderVisit(a, s.handoffs);
+  renderTripSummary(a, current);
   renderJobs(view);
   renderRecent(s);
   renderDetail(a, s);
@@ -157,9 +158,13 @@ function renderRecovery(a) {
 // ------------------------------------------------------------------ 진행 중인 주문
 function renderNow(a, j, stale) {
   const step = j.step, goal = j.goal;
-  $('#now-job').innerHTML = step ? `주문 <b>#${esc(shortJob(step.job_id))}</b> <span class="muted small">${esc(step.job_id)}</span>` : '';
-  $('#now-route').innerHTML = j.route
-    ? `<b>${esc(j.route.pickup)}</b> 수거 <span class="arrow">→</span> <b>${esc(j.route.dropoff)}</b> 전달`
+  const queued = j.phase === 'not_run' && a.steps?.find((x) => x.step_id === a.order?.[0]);
+  const jobId = step?.job_id || queued?.job_id;
+  const request = jobId && S.snap.job_requests?.find((r) => r.job_id === jobId);
+  const route = j.route || (queued && jobRoute(S.snap, jobId));
+  $('#now-job').innerHTML = jobId ? `${originLabel(request)} <b title="${esc(jobId)}">#${esc(shortJob(jobId))}</b>` : '';
+  $('#now-route').innerHTML = route
+    ? `<b>${esc(route.pickup)}</b> 수거 <span class="arrow">→</span> <b>${esc(route.dropoff)}</b> 전달`
     : `<span class="muted">${(a.jobs || []).length ? '진행 중인 구간 없음' : '등록된 주문 없음'}</span>`;
 
   const wp = goal?.waypoint_id;
@@ -179,13 +184,13 @@ function renderNow(a, j, stale) {
       ? '다음 지점 준비 중 <span class="small">(인계 수락됨)</span>' : '출발 준비 중 <span class="small">(실행 승인됨)</span>']
     : j.phase === 'returning' ? ['move', 'HOME 복귀 중 <span class="small">(인계 없음)</span>']
     : j.phase === 'completed' ? ['done', '모든 인계와 HOME 복귀가 끝났습니다']
-    : j.phase === 'not_run' ? ['idle', '주문 등록됨 · <b>미션 실행 요청</b>을 누르면 A가 확인 뒤 출발합니다']
+    : j.phase === 'not_run' ? ['idle', '접수 완료 · 출발 승인 대기']
     : ['idle', '대기 중'];
   $('#now-status').className = `now-status ${cls}`;
   $('#now-status').innerHTML = `<div>${text}</div>${next && step && !a.recovery_required
     ? (a.plan_status === 'deferred'
-      ? '<div class="small">다음 지점은 이번 인계 후 다시 계산합니다 (새 주문 반영)</div>'
-      : `<div class="small">다음 ${nextText(a, next)} · 계획 v${a.active_version ?? 0}</div>`) : ''}`;
+      ? '<div class="small">이번 인계를 마치면 다음 방문 순서가 확정됩니다.</div>'
+      : `<div class="small">다음 ${nextText(a, next)}</div>`) : ''}`;
 
   // 인계 버튼 (판정은 common.js judgeHandoff, 현장 화면과 같다)
   const box = $('#now-action');
@@ -255,6 +260,8 @@ function renderSlots(a) {
 }
 
 // ------------------------------------------------------------------ 운행 승인
+const planBadge = (status) => status === 'deferred' ? '<span class="st st-deferred">계획 변경 보류</span>'
+  : status ? badge(status) : '';
 function renderRun(a) {
   // 미션 상태 (#mission-status: PR #32 slot_lab verify_browser.py 가 '완료'를 확인한다)
   // A의 active는 주문 등록 직후부터 인계 대기까지 포함한다.
@@ -267,7 +274,8 @@ function renderRun(a) {
   $('#run-state').innerHTML = a.mission_id && a.mission_status !== 'completed' && !a.recovery_required
     ? badge(a.run_authorized ? 'run_on' : a.current_goal ? 'run_unapproved' : 'run_off') : '';
   $('#plan-line').innerHTML = a.mission_id
-    ? `계획 v${a.active_version ?? 0} ${a.plan_status ? badge(a.plan_status) : ''}${a.ready === false ? ' · <span class="err">C·D 준비 안 됨</span>' : ''}`
+    ? [(['failed', 'timeout', 'rejected'].includes(a.plan_status) ? planBadge(a.plan_status) : ''),
+       a.ready === false ? '<span class="err">로봇 준비 상태 확인 필요</span>' : ''].filter(Boolean).join(' · ')
     : '';
   // 무적재 이동이 A의 활성 명령이거나 E가 보낸 무적재 명령의 결과가 불확실하면 새 미션 실행을 잠근다 (A1_MOCK.md 2절).
   // 화면 잠금일 뿐이고 최종 판정은 A (직접 요청하면 A가 outcome=rejected, reason=owner_busy 로 거절)
@@ -285,7 +293,7 @@ function renderRun(a) {
 }
 
 // 주문 등록: A가 받을 수 없는 상태면 미리 잠그고 이유를 보여 준다 (A가 최종 판단 — 잠금은 안내용)
-const FORM_HINT = '상태는 A(Mission Manager)가 확정한 값만 표시합니다';
+const FORM_HINT = '운행 중 주문을 추가해도 현재 목표는 유지됩니다.';
 function renderOrderForm(a) {
   const block = !S.ws ? '웹 연결이 끊겨 주문을 보낼 수 없습니다.' : orderBlock(a, S.snap?.a_connected);
   S.orderBlocked = !!block;
@@ -314,10 +322,49 @@ function renderVisit(a, handoffs) {
   $('#visit-seq').innerHTML = items.join('<span class="sep">→</span>');
 }
 
+function renderTripSummary(a, current) {
+  const jobs = a.jobs || [];
+  const delivered = jobs.filter((job) => job.status === 'completed').length;
+  $('#order-count').textContent = current ? `총 ${jobs.length}건 · 전달 완료 ${delivered}건` : '';
+  $('#map-summary').textContent = !current ? '상태 확인 중'
+    : a.recovery_required ? '복구 확인 중' : a.mission_status === 'completed' ? '운행 완료'
+    : a.mission_status === 'returning_home' ? 'HOME 복귀 중' : !jobs.length ? '운행 대기'
+    : a.ready === false ? '준비 대기' : a.run_authorized === true ? '운행 승인' : '승인 대기';
+}
+
 // ------------------------------------------------------------------ 주문별 진행 (A 상태)
+// 접수 화면은 안내용이다. 주문 수락과 운행 승인은 A의 상태를 따른다.
+function originLabel(request) {
+  switch (request?.origin) {
+    case 'phone': return '휴대폰 요청';
+    case 'kiosk': return '직원 접수';
+    case 'pc': return '관제 접수';
+    default: return '미상';
+  }
+}
+
+function renderPhoneRequest(view, steps) {
+  const box = $('#phone-request');
+  const a = view.a_state;
+  // 최신 접수부터 표시하고 수거를 시작하면 진행 중인 주문으로 넘긴다.
+  const request = (view.job_requests || []).find((r) => r.origin === 'phone' && r.status === 'ACCEPTED'
+    && r.mission_id === a.mission_id && steps[r.job_id]?.PICKUP?.status === 'pending');
+  box.hidden = !request || !S.ws || !view.a_connected || a.recovery_required
+    || a.handoff_requires_run || motionUnconfirmed(a);
+  if (box.hidden) { box.replaceChildren(); return; }
+  const action = a.ready !== true ? '로봇 준비 상태를 확인하세요.'
+    : a.run_authorized ? (a.current_goal ? `현재 목표 ${esc(a.current_goal.waypoint_id)} 유지 · 해당 지점의 인계를 먼저 마치세요.` : '운행 중입니다. 다음 수거 순서를 기다려 주세요.')
+    : $('#run-btn').disabled ? '출발 승인 대기 중입니다.' : '출발 승인 필요 · 아래에서 미션 실행을 요청하세요.';
+  const html = `<strong>휴대폰 요청</strong> <b>${esc(request.pickup)} → ${esc(request.dropoff)}</b>
+    <span title="${esc(request.job_id)}">#${esc(shortJob(request.job_id))}</span><div>${action}</div>`;
+  if (box.innerHTML !== html) box.innerHTML = html;
+}
+
 function renderJobs(view) {
   const a = view.a_state || {};
   const steps = {}; (a.steps || []).forEach((x) => { (steps[x.job_id] ||= {})[x.kind] = x; });
+  renderPhoneRequest(view, steps);
+  const requests = new Map((view.job_requests || []).map((r) => [r.job_id, r]));
   const b = a.bag_slots, cur = a.current_goal?.step_id;
   const stepBadge = (s) => !s ? '' : badge(s.status === 'executing' && motionUnconfirmed(a) ? 'motion_unknown' : s.status);
   $('#job-table tbody').innerHTML = (a.jobs || []).map((j) => {
@@ -326,7 +373,7 @@ function renderJobs(view) {
     const planned = b && b.target_slot && p && cur === p.step_id;
     const slot = !b ? '<span class="muted">-</span>' : held >= 0 ? `${held + 1}번` : planned ? `${b.target_slot}번 <span class="muted small">(적재 예정)</span>` : '<span class="muted">-</span>';
     const now = (p && cur === p.step_id) || (d && cur === d.step_id);
-    return `<tr class="${now ? 'now' : ''}"><td><b class="jobno">#${esc(shortJob(j.job_id))}</b> <span class="muted small">${esc(j.job_id)}</span></td><td>${esc(p?.waypoint_id)} → ${esc(d?.waypoint_id)}</td>
+    return `<tr class="${now ? 'now' : ''}"><td><b class="jobno" title="${esc(j.job_id)}" aria-label="주문 ${esc(j.job_id)}">#${esc(shortJob(j.job_id))}</b> <span class="order-source">${originLabel(requests.get(j.job_id))}</span></td><td>${esc(p?.waypoint_id)} → ${esc(d?.waypoint_id)}</td>
       <td>${slot}</td><td>${stepBadge(p)}</td><td>${stepBadge(d)}</td><td>${badge(j.status === 'active' ? 'job_active' : j.status)}</td></tr>`;
   }).join('') || '<tr><td colspan="6" class="muted">A에 등록된 주문이 없습니다</td></tr>';
 }
@@ -364,12 +411,12 @@ function renderRecent(s) {
     if (h) {
       const w = handoffWhere(h.step_id), other = cur && h.mission_id !== cur;
       return `<li class="${other ? 'other-mission' : ''}"><span class="t">${hms(t)}</span>
-        <span><b>${esc(w.at || '-')} ${w.kind} 확인 #${esc(shortJob(String(h.step_id).replace(/-(PICKUP|DROPOFF)$/, '')))}</b> <span class="muted small">${w.route ? `${esc(w.route.pickup)} → ${esc(w.route.dropoff)}` : ''}${other ? ' · 이전 미션' : ''}</span></span>
+        <span><b title="${esc(h.step_id)}">${esc(w.at || '-')} ${w.kind} 확인 #${esc(shortJob(String(h.step_id).replace(/-(PICKUP|DROPOFF)$/, '')))}</b> <span class="muted small">${w.route ? `${esc(w.route.pickup)} → ${esc(w.route.dropoff)}` : ''}${other ? ' · 이전 미션' : ''}</span></span>
         ${badge(h.status)}${h.attempts > 1 ? `<span class="small muted">${h.attempts}회 전송</span>` : ''}
         ${h.last_error ? `<span class="small err">${esc(reasonKo(h.last_error))}</span>` : h.status === 'REJECTED' ? '<span class="small err">A가 사유를 주지 않음</span>' : ''}
         ${handoffRetryButton(h, s)}</li>`;
     }
-    return `<li><span class="t">${hms(t)}</span><span><b>주문 접수 ${esc(r.pickup)} → ${esc(r.dropoff)}${r.job_id ? ` #${esc(shortJob(r.job_id))}` : ''}</b> <span class="muted small">${esc(r.job_id || '')}</span></span>
+    return `<li><span class="t">${hms(t)}</span><span><b title="${esc(r.job_id || r.request_id)}">${originLabel(r)} · ${esc(r.pickup)} → ${esc(r.dropoff)}${r.job_id ? ` #${esc(shortJob(r.job_id))}` : ''}</b></span>
       ${badge(r.status)}${r.attempts > 1 ? `<span class="small muted">${r.attempts}회 전송</span>` : ''}
       ${r.last_error || r.reason ? `<span class="small err">${esc(reasonKo(r.last_error || r.reason))}</span>` : ''}
       ${['PENDING_SEND', 'UNCONFIRMED'].includes(r.status) ? `<button class="retry small" data-jretry="${esc(r.request_id)}">재전송</button>` : ''}</li>`;
@@ -391,7 +438,7 @@ function renderDetail(a, s) {
   $('#mission-detail').innerHTML = a.mission_id ? `<dl class="kv">
       <dt>미션 ID</dt><dd class="mono">${esc(a.mission_id)}</dd>
       <dt>출처</dt><dd>${esc(a.source || '-')}</dd>
-      <dt>계획</dt><dd>v${a.active_version ?? 0} ${a.plan_status ? badge(a.plan_status) : ''}</dd>
+      <dt>계획</dt><dd>v${a.active_version ?? 0} ${planBadge(a.plan_status)}</dd>
       <dt>비용표</dt><dd class="mono">${esc(a.cost_revision || '-')}</dd>
       <dt>현재 목표</dt><dd class="mono">${esc(a.current_goal ? `${a.current_goal.step_id || 'HOME 복귀'} @ ${a.current_goal.waypoint_id}` : '-')}</dd>
       <dt>남은 순서</dt><dd class="mono">${esc((a.order || []).join(' → ') || '-')}</dd>
@@ -437,24 +484,32 @@ function renderMockTools(a) {
 // ------------------------------------------------------------------ 지도
 const canvas = $('#map'), ctx = canvas.getContext('2d');
 // ------------------------------------------------------------------ 배경 지도 (Nav2 점유 격자, 표시 전용)
-// 서버가 지도 yaml·pgm 원본을 그대로 준다 → 여기서 PGM(P5)을 읽어 색만 입힌다. 좌표 계산은 하지 않는다.
+// 서버가 지도 yaml·pgm의 색만 바꾼다. 경로 계산에는 원본을 사용한다.
 async function loadMap(meta) {
-  const buf = new Uint8Array(await (await fetch(meta.image_url)).arrayBuffer());
+  const response = await fetch(meta.image_url, {signal: AbortSignal.timeout(5000)});
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const buf = new Uint8Array(await response.arrayBuffer());
   let i = 0; const tok = [];
   while (tok.length < 4) {                                       // 헤더: P5 W H maxval (주석 # 무시)
-    while (/\s/.test(String.fromCharCode(buf[i]))) i++;
-    if (buf[i] === 35) { while (buf[i] !== 10) i++; continue; }
-    let t = ''; while (!/\s/.test(String.fromCharCode(buf[i]))) t += String.fromCharCode(buf[i++]);
+    while (i < buf.length && /\s/.test(String.fromCharCode(buf[i]))) i++;
+    if (i >= buf.length) throw new Error('지도 헤더 누락');
+    if (buf[i] === 35) { while (i < buf.length && buf[i] !== 10) i++; continue; }
+    let t = ''; while (i < buf.length && !/\s/.test(String.fromCharCode(buf[i]))) t += String.fromCharCode(buf[i++]);
     tok.push(t);
   }
   i++;                                                            // maxval 뒤 공백 1바이트
   if (tok[0] !== 'P5') throw new Error('PGM(P5) 지도만 지원');
   const W = +tok[1], H = +tok[2], max = +tok[3];
+  if (![W, H, max].every((v) => Number.isInteger(v) && v > 0) || max > 255 || buf.length - i !== W * H)
+    throw new Error('지도 크기 또는 형식 오류');
   const off = document.createElement('canvas'); off.width = W; off.height = H;
   const c2 = off.getContext('2d'), img = c2.createImageData(W, H);
+  const wall = [191, 207, 222, 255], free = [251, 253, 255, 255], unknown = [222, 230, 239, 255];
   for (let k = 0; k < W * H; k++) {
-    const p = Math.round(buf[i + k] * 255 / max);   // 지도 파일(PGM) 회색값 그대로 — 따로 색칠하지 않음 (휴대폰 무적재 지도와 같음)
-    img.data.set([p, p, p, 255], k * 4);
+    const shade = buf[i + k] / max;
+    const occupancy = meta.negate ? shade : 1 - shade;
+    img.data.set(occupancy > meta.occupied_thresh ? wall :
+      occupancy < meta.free_thresh ? free : unknown, k * 4);
   }
   c2.putImageData(img, 0, 0);
   S.map = { ...meta, W, H, canvas: off, grid: buildGrid(buf.subarray(i, i + W * H), W, H, max, meta) };
@@ -532,10 +587,29 @@ function gridPath(g, a, b) {    // 8방향 A* → 시야가 트인 점끼리 이
   return pts;
 }
 function routeSegment(a, b) {
-  if (!S.map?.grid) return [a, b];
+  if (!S.map?.grid) return null;
   const key = `${a[0].toFixed(1)},${a[1].toFixed(1)}>${b[0].toFixed(1)},${b[1].toFixed(1)}`;
   if (!S.paths.has(key)) { if (S.paths.size > 200) S.paths.clear(); S.paths.set(key, gridPath(S.map.grid, a, b)); }
   return S.paths.get(key);   // null이면 길 없음
+}
+
+// MOCK 서버는 지점 사이를 직선 보간한다. 지도에서는 같은 진행률로 예상 경로를 잘라
+// 현재 점과 남은 선을 함께 그린다. 외부 위치는 보정하지 않는다.
+function mockRemainingPath(a) {
+  const leg = a.robot?.mock_leg, goal = S.wps[a.robot?.moving_to];
+  if (S.config.run_mode !== 'MOCK' || a.source !== 'MOCK' || !S.map?.grid || !leg || !goal) return null;
+  const path = routeSegment([leg.start.x, leg.start.y], [goal.x, goal.y]);
+  if (!path) return [];  // 연결할 길이 없으면 벽 위에 위치를 추정하지 않는다.
+  const lengths = path.slice(1).map(([x, y], i) => Math.hypot(x - path[i][0], y - path[i][1]));
+  let distance = leg.progress * lengths.reduce((sum, len) => sum + len, 0);
+  for (const [i, len] of lengths.entries()) {
+    if (len > 0 && distance < len) {
+      const [x, y] = path[i], [u, v] = path[i + 1], t = distance / len;
+      return [[x + (u - x) * t, y + (v - y) * t], ...path.slice(i + 1)];
+    }
+    distance -= len;
+  }
+  return [path.at(-1)];
 }
 
 function view() {
@@ -573,16 +647,26 @@ function draw(a) {
   const target = a.current_goal ? a.current_goal.waypoint_id : null;
   // 방문 순서 (A 승인 순서). 실제 위치가 없으면(SIM) 현재 목표부터 그린다.
   const route = [];
-  if (a.robot) route.push([a.robot.x, a.robot.y]);
+  const remaining = mockRemainingPath(a);
+  const position = remaining ? remaining[0] : a.robot && [a.robot.x, a.robot.y];
+  if (position) route.push(position);
   [a.current_goal && a.current_goal.step_id, ...(a.order || [])].filter(Boolean).forEach((id) => { const w = S.wps[stepWp[id]]; if (w) route.push([w.x, w.y]); });
   if (['active', 'returning_home'].includes(a.mission_status) && S.wps.HOME) route.push([S.wps.HOME.x, S.wps.HOME.y]);
-  if (route.length > 1) {
+  const gap = $('#map-gap');
+  const canDraw = !!S.map?.grid && route.length > 1;
+  $('#lg-plan').hidden = !canDraw;
+  gap.hidden = remaining?.length !== 0 && (!!S.map?.grid || route.length < 2);
+  gap.textContent = S.map?.grid ? '지도에서 길을 찾지 못한 구간이 있습니다.'
+    : S.config.map && !S.mapFailed ? '지도를 불러오는 중입니다.'
+    : '지도가 없어 예상 경로를 표시할 수 없습니다. 방문 순서를 확인하세요.';
+  if (canDraw) {
     ctx.lineWidth = 3; ctx.setLineDash([9, 7]);
     for (let i = 1; i < route.length; i++) {
-      const seg = routeSegment(route[i - 1], route[i]);
-      ctx.strokeStyle = seg ? (i === 1 ? '#1d4ed8' : 'rgba(29,78,216,0.45)') : 'rgba(220,38,38,0.6)';   // 길을 못 찾으면 빨간 직선
+      const seg = i === 1 && remaining?.length ? remaining : routeSegment(route[i - 1], route[i]);
+      if (!seg) { gap.hidden = false; continue; }
+      ctx.strokeStyle = i === 1 ? '#1d4ed8' : 'rgba(29,78,216,0.55)';
       ctx.beginPath();
-      (seg || [route[i - 1], route[i]]).forEach(([x, y], k) => { const [X, Y] = px(x, y, v); k ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y); });
+      seg.forEach(([x, y], k) => { const [X, Y] = px(x, y, v); k ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y); });
       ctx.stroke();
     }
     ctx.setLineDash([]);
@@ -591,26 +675,29 @@ function draw(a) {
   for (const w of Object.values(S.wps)) {
     const [X, Y] = px(w.x, w.y, v);
     const now = w.id === target, home = w.id === 'HOME';
-    const r = now ? 9 : 7;
+    const r = now ? 10 : 7;
     ctx.beginPath(); ctx.moveTo(X, Y - r); ctx.lineTo(X + r, Y); ctx.lineTo(X, Y + r); ctx.lineTo(X - r, Y); ctx.closePath();
-    ctx.fillStyle = now ? '#0f766e' : home ? '#475569' : '#f59e0b'; ctx.fill();
-    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = home ? '#475569' : S.config.pickups.includes(w.id) ? '#007c75' : '#d97706'; ctx.fill();
+    ctx.strokeStyle = now ? '#7628b8' : '#fff'; ctx.lineWidth = now ? 3 : 1.5; ctx.stroke();
     ctx.font = `bold ${now ? 15 : 13}px Pretendard, "Noto Sans KR", sans-serif`;
-    const tw = ctx.measureText(w.id).width, bw = tw + (now ? 14 : 10), bh = now ? 24 : 20, lx = X + r + 5;
-    ctx.fillStyle = now ? '#0f766e' : 'rgba(255,255,255,0.92)'; ctx.strokeStyle = now ? '#0f766e' : home ? '#475569' : '#cbd5e1'; ctx.lineWidth = 1.2;
+    const tw = ctx.measureText(w.id).width, bw = tw + (now ? 14 : 10), bh = now ? 24 : 20, lx = X + r + 5 + bw > canvas.width ? X - r - 5 - bw : X + r + 5;
+    ctx.fillStyle = now ? '#7628b8' : 'rgba(255,255,255,0.92)'; ctx.strokeStyle = now ? '#7628b8' : home ? '#475569' : '#cbd5e1'; ctx.lineWidth = 1.2;
     roundRect(lx, Y - bh / 2, bw, bh, 6); ctx.fill(); ctx.stroke();
     ctx.fillStyle = now ? '#fff' : '#334155'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.fillText(w.id, lx + bw / 2, Y + 0.5);
   }
   // 로봇(MOCK 위치)은 맨 위에 — 지점에 서 있어도 보이게 (이름표는 옆이라 가리지 않음)
-  $('#lg-robot').hidden = !a.robot;
-  if (a.robot) {
+  $('#lg-robot').hidden = !position;
+  const mock = a.source === 'MOCK' && S.config.run_mode === 'MOCK';
+  $('#lg-robot').lastChild.nodeValue = '로봇';
+  if (position) {
     S.robotSeen = true;   // 위치를 주던 A 가 잠시 빼면 '미연동'이 아니라 '미확인'
-    const [X, Y] = px(a.robot.x, a.robot.y, v);
+    const [x, y] = position, [X, Y] = px(x, y, v);
     ctx.beginPath(); ctx.arc(X, Y, 8, 0, Math.PI * 2); ctx.fillStyle = '#2563eb'; ctx.fill();
     ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.stroke();
-    $('#robot-text').textContent = `${a.source === 'MOCK' ? 'MOCK 위치' : '위치'} x ${a.robot.x.toFixed(2)} y ${a.robot.y.toFixed(2)}`;
-  } else $('#robot-text').textContent = a.recovery_required ? '로봇 위치 미확인 — A 재시작·정지 뒤 위치 없음 (HOME으로 가정하지 않음)'
+    $('#robot-text').textContent = `${mock ? 'MOCK 예상 위치' : '위치'} x ${x.toFixed(2)} y ${y.toFixed(2)}`;
+  } else if (remaining) $('#robot-text').textContent = 'MOCK 예상 위치 미확인';
+  else $('#robot-text').textContent = a.recovery_required ? '로봇 위치 미확인 — A 재시작·정지 뒤 위치 없음 (HOME으로 가정하지 않음)'
     : S.robotSeen ? '로봇 위치 미확인 — A가 지금 위치를 주지 않음 (HOME으로 가정하지 않음)' : '실제 위치 미연동 — 목표만 표시';
 }
 function roundRect(x, y, w, h, r) {
@@ -651,13 +738,13 @@ function setupJobForm() {
       }
       try { sessionStorage.setItem(ORDER.key, JSON.stringify(ORDER.intent)); } catch { /* 저장 불가여도 이번 요청은 보낸다 */ }
       orderFormState();
-      const r = await api('/api/job-requests', { method: 'POST', body: JSON.stringify(ORDER.intent) });
+      const r = await api('/api/job-requests', { method: 'POST', body: JSON.stringify({ ...ORDER.intent, origin: 'pc' }) });
       if (r?.request_id !== `req-${ORDER.intent.intent_id}` || !r.job_id || !KO[r.status]) {
         throw new Error('접수 기록을 확인할 수 없습니다. 같은 요청 확인을 눌러 주세요.');
       }
       ORDER.received = true;
       try { sessionStorage.removeItem(ORDER.key); } catch { /* 무시 */ }
-      msg(`${r.request_id}: ${KO[r.status]} → 주문 #${shortJob(r.job_id)}${r.reason ? ` (${reasonKo(r.reason)})` : ''}`, r.status === 'ACCEPTED');
+      msg(`관제 접수 #${shortJob(r.job_id)} · ${KO[r.status]}${r.reason ? ` (${reasonKo(r.reason)})` : ''}`, r.status === 'ACCEPTED');
     } catch (err) {
       if (err.status === 422 || err.status === 409) {   // 거부·입력 오류: 새 주문으로 다시 작성
         try { sessionStorage.removeItem(ORDER.key); } catch { /* 무시 */ }
@@ -726,7 +813,11 @@ $('#sensor-enabled').onclick = () => api('/api/mock/sensors', { method: 'POST', 
   }
   $('#map-src').textContent = `지점: ${S.config.waypoint_source || '-'}${S.config.map ? ` · 지도: ${S.config.map.source}` : ''} (화면 표시용, 좌표는 E가 정하지 않음)${S.config.map ? ' · 점선: 지도 빈 공간을 따라 그린 예상 경로 (Nav2 실제 경로와 다를 수 있음)' : ''}`
     + (S.config.cost_revision ? ` · MOCK 시작 지점 ${S.config.start_waypoint} · 비용표 ${S.config.cost_revision}` : '');
-  if (S.config.map) loadMap(S.config.map).catch((e) => { $('#map-src').textContent += ` · 지도 표시 실패: ${e.message}`; });
+  if (S.config.map) loadMap(S.config.map).catch((e) => {
+    S.mapFailed = true;
+    $('#map-src').textContent += ` · 지도 표시 실패: ${e.message}`;
+    if (S.snap) render();
+  });
   // 수거·전달 후보는 서버 설정을 따른다 (공항 SIM: 수거 S*, 전달 G*)
   const opts = (ids) => ids.map((id) => `<option title="${esc(S.wps[id]?.role)}">${esc(id)}</option>`).join('');
   const pick = $('#job-form [name=pickup]'), drop = $('#job-form [name=dropoff]');
