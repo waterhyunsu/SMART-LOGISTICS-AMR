@@ -1,0 +1,5 @@
+experiment_id,scenario_id,map_variant,planner_id,algorithm,trials,plan_successes,success_rate,planned_distance_mean,planning_time_median,distinct_paths,min_clearance,body_margin,min_clearance_x,min_clearance_y,approach_heading_deg,goal_yaw_deg,turn_at_goal_deg,failure_reasons,mid_clearance,mid_body_margin,mid_clearance_x,mid_clearance_y
+20261230T013037Z_SIM_classroom_sim_r2_reference_f75,HOME-F75:fwd,,NavFnDijkstra,dijkstra,30,30,100.0,0.7527,0.103,1,0.61,0.39,2.2,2.35,0.4,0.0,-0.4,,,,,
+20261230T013037Z_SIM_classroom_sim_r2_reference_f75,HOME-F75:fwd,,NavFnAStar,astar,30,30,100.0,0.7527,0.081,1,0.61,0.39,2.2,2.35,0.4,0.0,-0.4,,,,,
+20261230T013037Z_SIM_classroom_sim_r2_reference_f75,HOME-F75:rev,,NavFnDijkstra,dijkstra,30,30,100.0,0.7914,0.113,1,0.61,0.39,2.2,2.35,180.0,0.0,180.0,,,,,
+20261230T013037Z_SIM_classroom_sim_r2_reference_f75,HOME-F75:rev,,NavFnAStar,astar,30,30,100.0,0.7914,0.086,1,0.61,0.39,2.2,2.35,180.0,0.0,180.0,,,,,

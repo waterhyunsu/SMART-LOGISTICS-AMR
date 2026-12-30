@@ -1,0 +1,17 @@
+experiment_id,scenario_id,map_variant,planner_id,algorithm,trials,plan_successes,success_rate,planned_distance_mean,planning_time_median,distinct_paths,min_clearance,body_margin,min_clearance_x,min_clearance_y,approach_heading_deg,goal_yaw_deg,turn_at_goal_deg,failure_reasons,mid_clearance,mid_body_margin,mid_clearance_x,mid_clearance_y
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-LOW:fwd,,NavFnDijkstra,dijkstra,30,30,100.0,3.3218,0.33,2,0.592,0.372,2.72,1.31,117.0,0.0,-117.0,,0.592,0.372,2.72,1.31
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-LOW:fwd,,NavFnAStar,astar,30,30,100.0,3.5524,0.314,2,0.585,0.365,2.9,1.29,122.0,0.0,-122.0,,0.585,0.365,2.9,1.29
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-LOW:rev,,NavFnDijkstra,dijkstra,30,30,100.0,2.9729,0.263,1,0.516,0.296,2.31,2.96,-102.3,0.0,102.3,,0.516,0.296,2.31,2.96
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-LOW:rev,,NavFnAStar,astar,30,30,100.0,3.321,0.316,1,0.586,0.366,2.7,1.29,60.1,0.0,-60.1,,0.586,0.366,2.7,1.29
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-HIGH:fwd,,NavFnDijkstra,dijkstra,30,30,100.0,2.9729,0.261,1,0.516,0.296,2.31,2.96,-102.3,0.0,102.3,,0.516,0.296,2.31,2.96
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-HIGH:fwd,,NavFnAStar,astar,30,30,100.0,3.321,0.341,1,0.586,0.366,2.7,1.29,60.1,0.0,-60.1,,0.586,0.366,2.7,1.29
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-HIGH:rev,,NavFnDijkstra,dijkstra,30,30,100.0,3.3218,0.332,2,0.592,0.372,2.72,1.31,117.0,0.0,-117.0,,0.592,0.372,2.72,1.31
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-HIGH:rev,,NavFnAStar,astar,30,30,100.0,3.5524,0.31,2,0.585,0.365,2.9,1.29,122.0,0.0,-122.0,,0.585,0.365,2.9,1.29
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-LOW:fwd:blocked,BOX-HOME-S1-LOW,NavFnDijkstra,dijkstra,30,30,100.0,3.0396,0.251,2,0.49,0.27,3.34,2.67,-69.9,0.0,69.9,,0.519,0.299,2.22,2.87
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-LOW:fwd:blocked,BOX-HOME-S1-LOW,NavFnAStar,astar,30,30,100.0,3.5379,0.349,1,0.499,0.279,2.2,2.77,-144.2,0.0,144.2,,0.518,0.298,2.22,2.86
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-LOW:rev:blocked,BOX-HOME-S1-LOW,NavFnDijkstra,dijkstra,30,30,100.0,2.9729,0.217,1,0.516,0.296,2.31,2.96,-102.3,0.0,102.3,,0.516,0.296,2.31,2.96
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-LOW:rev:blocked,BOX-HOME-S1-LOW,NavFnAStar,astar,30,30,100.0,3.0494,0.274,1,0.537,0.317,2.23,2.65,-96.5,0.0,96.5,,0.538,0.318,2.28,2.92
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-HIGH:fwd:blocked,BOX-HOME-S1-HIGH,NavFnDijkstra,dijkstra,30,30,100.0,3.4725,0.267,2,0.496,0.276,2.3,2.14,98.5,0.0,-98.5,,0.58,0.36,2.62,1.28
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-HIGH:fwd:blocked,BOX-HOME-S1-HIGH,NavFnAStar,astar,30,30,100.0,3.321,0.271,2,0.586,0.366,2.7,1.29,60.1,0.0,-60.1,,0.586,0.366,2.7,1.29
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-HIGH:rev:blocked,BOX-HOME-S1-HIGH,NavFnDijkstra,dijkstra,30,30,100.0,3.3218,0.268,2,0.592,0.372,2.72,1.31,117.0,0.0,-117.0,,0.592,0.372,2.72,1.31
+20261229T031657Z_SIM_classroom_sim_board_detour_box,BOX-HOME-S1-HIGH:rev:blocked,BOX-HOME-S1-HIGH,NavFnAStar,astar,30,30,100.0,3.5524,0.281,2,0.585,0.365,2.9,1.29,122.0,0.0,-122.0,,0.585,0.365,2.9,1.29

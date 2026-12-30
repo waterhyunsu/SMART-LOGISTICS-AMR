@@ -1,0 +1,5 @@
+experiment_id,planner_id,hub,point,arrival_heading_deg,departure_heading_deg,least_turn_deg,turn_with_yaw_deg,turn_with_proposed_deg
+20261228T054335Z_SIM_classroom_sim_board_detour,NavFnDijkstra,HOME,S1,117.0,59.5,57.5,176.5,167.3
+20261228T054335Z_SIM_classroom_sim_board_detour,NavFnDijkstra,HOME,S2,169.3,-5.2,174.5,174.5,174.5
+20261228T054335Z_SIM_classroom_sim_board_detour,NavFnDijkstra,HOME,G1,29.8,-151.6,178.6,181.4,178.6
+20261228T054335Z_SIM_classroom_sim_board_detour,NavFnDijkstra,HOME,G2,-123.0,71.4,165.6,194.4,194.4

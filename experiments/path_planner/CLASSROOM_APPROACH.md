@@ -157,4 +157,4 @@ python3 $P/scripts/approach_report.py "$out/<experiment_id>" --scenarios "$pair/
 - 여유는 정적 지도의 점유 칸까지의 거리다. 위치 추정 오차와 주행 중 센서로 보이는 장애물은 포함하지 않는다. 지도 해상도가 0.05 m이므로 값도 그 정도의 오차를 가진다.
 - 마지막 접근 방향은 경로의 끝 0.30 m로 계산한 값이다. 제어기(RPP)가 목표 근처에서 실제로 따라가는 방향과 다를 수 있다.
 - 계획 시간은 WSL2·Docker의 값이다. 다른 PC의 절대값과 비교하지 않는다.
-- Dijkstra가 HOME → S1에서 더 긴 아래쪽 경로를 고른 원인은 분석하지 않았다. NavFn은 두 모드 모두 최단 경로를 보장하지 않는다([REPORT §2.1](REPORT.md#21-정석-a와-navfn의-차이)).
+- Dijkstra가 HOME → S1과 S1 → HOME에서 다른 쪽으로 도는 이유는 12월 30일에 확인해 [`DEMO_ROUTE_PREP.md`](DEMO_ROUTE_PREP.md#home--s1-우회-방향이-다른-이유)에 적었다. 비용은 아래쪽이 낮고, 위쪽 경로는 NavFn이 목표에 처음 닿은 시점에 전파를 멈추기 때문에 나온다.

@@ -1,0 +1,111 @@
+{
+  "experiment_id": "20261229T031657Z_SIM_classroom_sim_board_detour_box",
+  "run_mode": "SIM",
+  "note": "planner-only, Gazebo 미사용. D 실차 초안과 같은 플래너·costmap 조건",
+  "config_version": "navfn_compare_real_draft@733047cb9ce4",
+  "map_version": "board_detour@b1f4a6f384fd",
+  "scenario_version": "classroom_sim_board_detour_box@46430bb18811",
+  "started": "2026-12-29T03:16:57.953Z",
+  "finished": "2026-12-29T03:17:06.711Z",
+  "repeat": 30,
+  "warmup": 1,
+  "trials": 496,
+  "scenario_file": "scenarios/classroom_sim_board_detour_box.yaml",
+  "params_file": "config/navfn_compare_real_draft.yaml",
+  "map_file": "../classroom_sim/2026-12-14/planning/maps/board_detour.yaml",
+  "frame_id": "map",
+  "loaded_map": {
+    "width": 102,
+    "height": 86,
+    "resolution": 0.05,
+    "origin": [
+      -0.1,
+      -0.1
+    ],
+    "frame_id": "map"
+  },
+  "planner_server_params": {
+    "planner_plugins": [
+      "NavFnAStar",
+      "NavFnDijkstra"
+    ],
+    "NavFnAStar.plugin": "nav2_navfn_planner::NavfnPlanner",
+    "NavFnAStar.use_astar": true,
+    "NavFnAStar.tolerance": 0.0,
+    "NavFnAStar.allow_unknown": false,
+    "NavFnDijkstra.plugin": "nav2_navfn_planner::NavfnPlanner",
+    "NavFnDijkstra.use_astar": false,
+    "NavFnDijkstra.tolerance": 0.0,
+    "NavFnDijkstra.allow_unknown": false
+  },
+  "lifecycle_before_measuring": {
+    "map_server": "active [3]",
+    "planner_server": "active [3]"
+  },
+  "map_variants": {
+    "BOX-HOME-S1-LOW": {
+      "map_version": "board_detour+BOX-HOME-S1-LOW@f317adc30126",
+      "obstacles": [
+        [
+          2.8,
+          1.3,
+          0.4,
+          0.4,
+          0.0
+        ]
+      ],
+      "map_file": "board_detour_BOX-HOME-S1-LOW.yaml",
+      "switch_s": 0.56
+    },
+    "BOX-HOME-S1-HIGH": {
+      "map_version": "board_detour+BOX-HOME-S1-HIGH@1dd9e71796e3",
+      "obstacles": [
+        [
+          2.825,
+          3.45,
+          0.4,
+          0.4,
+          0.0
+        ]
+      ],
+      "map_file": "board_detour_BOX-HOME-S1-HIGH.yaml",
+      "switch_s": 0.1
+    }
+  },
+  "planners": [
+    {
+      "planner_id": "NavFnAStar",
+      "algorithm": "astar",
+      "params": {
+        "plugin": "nav2_navfn_planner::NavfnPlanner",
+        "tolerance": 0.0,
+        "use_astar": true,
+        "allow_unknown": false
+      }
+    },
+    {
+      "planner_id": "NavFnDijkstra",
+      "algorithm": "dijkstra",
+      "params": {
+        "plugin": "nav2_navfn_planner::NavfnPlanner",
+        "tolerance": 0.0,
+        "use_astar": false,
+        "allow_unknown": false
+      }
+    }
+  ],
+  "request": {
+    "action": "compute_path_to_pose",
+    "use_start": true
+  },
+  "env": {
+    "ros_distro": "jazzy",
+    "nav2_planner": "1.3.14",
+    "nav2_navfn_planner": "1.3.14",
+    "bench_env": "docker:amr-path-planner-bench:jazzy",
+    "python": "3.12.3",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "cpu_count": 8,
+    "git_commit": "6c2d343"
+  }
+}
