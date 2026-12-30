@@ -1,0 +1,5 @@
+scenario_id,pair_id,direction,expected,planner_id,algorithm,trials,plan_successes,success_rate,expectation_met,planned_distance_mean,planned_distance_std,planned_distance_min,planned_distance_max,planning_time_median,planning_time_max,roundtrip_time_median,failure_reasons,map_variant,obstacle_crossings
+HOME-F75:fwd,HOME-F75,fwd,success,NavFnDijkstra,dijkstra,30,30,100.0,30,0.7527,0.0,0.7527,0.7527,0.103,0.268,3.218,,,
+HOME-F75:fwd,HOME-F75,fwd,success,NavFnAStar,astar,30,30,100.0,30,0.7527,0.0,0.7527,0.7527,0.081,0.163,3.367,,,
+HOME-F75:rev,HOME-F75,rev,success,NavFnDijkstra,dijkstra,30,30,100.0,30,0.7914,0.0,0.7914,0.7914,0.1125,0.285,3.418,,,
+HOME-F75:rev,HOME-F75,rev,success,NavFnAStar,astar,30,30,100.0,30,0.7914,0.0,0.7914,0.7914,0.0865,0.169,3.4065,,,

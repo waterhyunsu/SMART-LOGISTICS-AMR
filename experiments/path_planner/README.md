@@ -24,12 +24,13 @@
 | [`REPORT.md`](REPORT.md) | 기술 선정 보고서 (기획서 §12.4 양식, 작성 중) |
 | [`EXPERIMENT_LOG.md`](EXPERIMENT_LOG.md) | 날짜순 실험 기록: 실험마다 목적, 바꾼 조건, 관찰, 문제와 원인 |
 | [`CLASSROOM_APPROACH.md`](CLASSROOM_APPROACH.md) | 강의실 다섯 지점의 방향별 경로 검토: 성공률, 계획 거리, 계획 시간, 최소 여유, 마지막 접근 방향과 D 전달 제안, 실측본 측정 절차 |
-| [`DEMO_ROUTE_PREP.md`](DEMO_ROUTE_PREP.md) | 지점별 정차 방향 제안, HOME 왕복에서 도는 각도, 경로 위 상자의 우회 가능 여부, 실측본 재검증 명령 |
+| [`DEMO_ROUTE_PREP.md`](DEMO_ROUTE_PREP.md) | 지점별 정차 방향 제안, HOME 왕복에서 도는 각도, 경로 위 상자의 우회 가능 여부, HOME ↔ S1 우회 방향이 다른 이유, 첫 왕복(F75)과 다섯 지점 시연의 구분, 실측본 재검증 명령 |
 | [`config/navfn_compare.yaml`](config/navfn_compare.yaml) | planner_server 하나에 NavFn 두 개(`NavFnAStar`, `NavFnDijkstra`). `use_astar`만 다르고 같은 global costmap을 쓴다 |
 | [`config/navfn_compare_real_draft.yaml`](config/navfn_compare_real_draft.yaml) | D의 실차 설정 초안과 같은 플래너·costmap 값(`tolerance` 0.0, `allow_unknown` false, inflation 0.70 m)에서 `use_astar`만 다르게 둔 비교 설정 |
 | [`scenarios/lecture_hall_v1.yaml`](scenarios/lecture_hall_v1.yaml) | 고정 지점과 쌍: R1-A 개방, R1-B 장애물 우회, R1-C 좁은 통로(각각 정·역방향), FAIL-WALLED(벽으로 막힌 영역), FAIL-OFFMAP(지도 밖 목표) |
 | [`scenarios/lecture_hall_v1_r1d.yaml`](scenarios/lecture_hall_v1_r1d.yaml) | R1-D 경로 차단: R1-D1 복도 하나를 막아 우회 경로 재생성, R1-D2 복도 셋을 모두 막아 실패 처리(각각 정·역방향, 차단 전·후) |
 | `scenarios/classroom_sim_<지도>.yaml` | 공개 강의실 SIM 지도 3종(`r2_reference`, `board_detour`, `board_wait`)의 모의 지점 HOME·S1·S2·G1·G2, 방향별 20구간 **[초안-팀합의필요]** |
+| [`scenarios/classroom_sim_r2_reference_f75.yaml`](scenarios/classroom_sim_r2_reference_f75.yaml) | 공개 SIM 지도에서 모의 HOME과 그 정면 0.75 m 점(F75)의 왕복. 첫 왕복 검토용 **[초안-팀합의필요]** |
 | `scenarios/classroom_sim_<지도>_box.yaml` | 같은 지도·지점에서 경로 위에 0.40 m 상자를 둔 쌍(차단 전후). 우회 가능 6쌍, 경로 없음 2쌍 **[초안-팀합의필요]** |
 | [`launch/planner_bench.launch.py`](launch/planner_bench.launch.py) | planner-only 스택: map_server + planner_server + lifecycle_manager + 정적 TF `map → base_footprint` |
 | [`scripts/run_compare.py`](scripts/run_compare.py) | `ComputePathToPose`(`start` + `use_start: true`, `planner_id`)로 같은 쌍을 두 설정에서 반복 실행하고 결과를 기록 |
@@ -37,6 +38,7 @@
 | [`scripts/approach_report.py`](scripts/approach_report.py) | 측정 결과 폴더와 지도 파일로 구간·설정별 표(`approach.md`·`approach.csv`), 지점 주변 여유(`goal_sides.csv`), 경로 그림(`--svg`)을 만든다. ROS 불필요 |
 | [`scripts/approach_core.py`](scripts/approach_core.py) | ROS 없는 경로 기하: 점유 칸까지 거리, 마지막 접근 방향, 지점 주변 여유, 반환 경로 기록 |
 | [`scripts/yaw_proposal.py`](scripts/yaw_proposal.py) | 결과 폴더의 계획 경로에서 지점별 정차 방향 제안(`yaw_proposal.md`)과 왕복 회전 각도를 만든다. ROS 불필요 |
+| [`scripts/path_cost.py`](scripts/path_cost.py) | 지도 파일에서 NavFn 비용 격자를 다시 만들어 한 쌍의 방향별 기록 경로에 비용 합을 낸다. 두 방향이 다른 쪽으로 돌 때 어느 쪽이 비용이 낮은지 본다. ROS 불필요 |
 | [`scripts/reverify.sh`](scripts/reverify.sh) | 넘겨받은 시나리오 하나로 측정 → 접근 방향 표 → 정차 방향 제안까지 실행. 출력 폴더가 저장소 안이면 거부한다 |
 | [`scripts/run_planner_only.sh`](scripts/run_planner_only.sh) | 런치 → 비교 → 종료를 한 번에 실행. DDS 탐색 범위 기본값은 `LOCALHOST` |
 | [`docker/Dockerfile`](docker/Dockerfile) | ROS 2 Jazzy + Nav2 planner-only 실행 환경 |

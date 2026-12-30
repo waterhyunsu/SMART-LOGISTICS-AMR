@@ -1,0 +1,3 @@
+experiment_id,planner_id,scenario_id,from,to,departure_heading_deg,arrival_heading_deg,goal_yaw_deg,turn_at_goal_deg,proposed_yaw_deg,turn_with_proposed_deg
+20261230T013037Z_SIM_classroom_sim_r2_reference_f75,NavFnDijkstra,HOME-F75:fwd,HOME,F75,-0.6,0.4,0.0,-0.4,0.4,0.0
+20261230T013037Z_SIM_classroom_sim_r2_reference_f75,NavFnDijkstra,HOME-F75:rev,F75,HOME,180.0,180.0,0.0,180.0,180.0,0.0

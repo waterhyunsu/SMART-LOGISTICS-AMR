@@ -69,6 +69,7 @@ NavFn 내용은 Nav2 Jazzy 소스 기준이다:
 | `20261228T054404Z_SIM_classroom_sim_board_wait` | 2026-12-28 | 위와 같음, 입구 보드 2장 | 예열 1 + 30 | [approach.md](results/20261228T054404Z_SIM_classroom_sim_board_wait/approach.md). 1,200/1,200 성공 |
 | `20261229T031602Z_SIM_classroom_sim_r2_reference_box` | 2026-12-29 | SIM (planner-only), 경로 위 0.40 m 상자, 차단 전후 | 예열 1 + 30 | [approach.md](results/20261229T031602Z_SIM_classroom_sim_r2_reference_box/approach.md). 720/720 기대 일치 |
 | `20261229T031657Z_SIM_classroom_sim_board_detour_box` | 2026-12-29 | 위와 같음, 보드 1장 | 예열 1 + 30 | [approach.md](results/20261229T031657Z_SIM_classroom_sim_board_detour_box/approach.md). 480/480 기대 일치 |
+| `20261230T013037Z_SIM_classroom_sim_r2_reference_f75` | 2026-12-30 | SIM (planner-only), 모의 HOME과 정면 0.75 m 점 왕복 | 예열 1 + 30 | [approach.md](results/20261230T013037Z_SIM_classroom_sim_r2_reference_f75/approach.md). 120/120 성공 |
 | `20261229T031715Z_SIM_classroom_sim_board_wait_box` | 2026-12-29 | 위와 같음, 입구 보드 2장 | 예열 1 + 30 | [approach.md](results/20261229T031715Z_SIM_classroom_sim_board_wait_box/approach.md). 720/720 기대 일치(성공 480, 기대한 실패 240) |
 
 **R1-A~C, 도달 불가** (`20261118T061956Z`)
@@ -106,6 +107,11 @@ NavFn 내용은 Nav2 Jazzy 소스 기준이다:
 - HOME 왕복 12개 중 11개는 목적지에서 도는 각도의 합이 yaw와 거의 무관하게 166~180°다.
 - 0.40 m 상자를 둔 8쌍 중 6쌍은 두 설정 모두 30/30 우회 경로를 냈고, G1 칸 입구 가운데를 막은 2쌍은 두 설정 모두 0/30 `NO_VALID_PATH`였다.
 - 차단 후 성공한 12구간 중 10구간에서 A*가 5 cm 넘게 길었고(최대 +1.07 m), Dijkstra가 길었던 구간은 1개(+0.15 m)였다. 열린 지도의 HOME ↔ S1에서는 A*의 차체 여유가 0.42~0.48 m로 Dijkstra(0.13~0.22 m)보다 넓었다.
+
+**HOME ↔ S1 우회 방향과 첫 왕복 구간** (12월 30일, [`DEMO_ROUTE_PREP.md`](DEMO_ROUTE_PREP.md#home--s1-우회-방향이-다른-이유)).
+
+- `board_detour`의 Dijkstra가 방향에 따라 다른 쪽으로 도는 것은 지도 비용 때문이 아니다. 다시 만든 비용 격자에서 아래쪽 경로의 비용 합은 4,629, 위쪽은 5,467이다. NavFn이 목표 칸에 값이 처음 닿으면 전파를 멈추고 그 상태에서 경로를 그리기 때문이다(§2.1).
+- 모의 HOME의 정면 0.75 m 왕복은 두 설정이 같은 직선을 냈다(120/120). 전진 0.7527 m, 복귀 0.7914 m이고 계획 경로의 회전은 되돌아설 때와 HOME에서의 180° 두 번뿐이다.
 
 ## 5. 결과 차이와 실패 원인 분석
 
