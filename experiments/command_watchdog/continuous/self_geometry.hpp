@@ -18,6 +18,8 @@ struct SelfGeometry {
   bool enabled = false;
   std::array<Post, 4> posts{};
   double min_x_m{}, max_x_m{}, min_y_m{}, max_y_m{};
+  // Keep the original profile's isolated, in-range surface rule by default.
+  bool classroom_bands = false;
 
   bool valid() const {
     if (!enabled || !std::isfinite(min_x_m) || !std::isfinite(max_x_m) ||

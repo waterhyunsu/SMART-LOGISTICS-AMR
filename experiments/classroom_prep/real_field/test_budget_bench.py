@@ -8,7 +8,7 @@ import subprocess
 
 import pytest
 
-from .budget_bench import BudgetBench, PlanSample, ROUTE, estimate
+from .budget_bench import BudgetBench, LegBudget, PlanSample, ROUTE, estimate
 from .budget_trace import compare
 from .navigation import FieldNavigation, NavigationError
 from .test_navigation import initial_observation, odometry, FakeDriver, Transport
@@ -218,6 +218,19 @@ def test_projection_records_first_replan_stop():
     trace['plans'][1] = (0, [(0., 0.)], 2)
     with pytest.raises(ValueError, match='bad path'):
         compare(trace)
+
+
+@pytest.mark.parametrize('length', [.75, .79])
+def test_f75_leg_budget_includes_terminal_half_turn(length):
+    # F75는 도착 후 HOME을 바라보고, 복귀 후 원래 자세를 회복한다.
+    # 각 구간의 예산은 독립적이다. 복귀 계획의 작은 우회도 포함한다.
+    cap = LegBudget('goal', 'plan', 'rev', length, *estimate(length), 0.)
+    assert (cap.distance_m, cap.duration_s) == (.90, 105)
+    # 주행 마지막 6cm는 최소 접근 속도 0.01m/s로 감속한다.
+    travel_s = (length - .06) / .03 + .06 / .01
+    assert cap.fits(length - .06, 0., (length - .06) / .03, .06)
+    assert cap.fits(length, math.pi, travel_s + math.pi / .10, 0.)
+    assert not cap.fits(length, math.pi, 105., 0.)
 
 
 def test_cpp_and_python_agree(tmp_path):

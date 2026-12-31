@@ -9,8 +9,8 @@ namespace moveit_guard::continuous {
 // are front-left, front-right, back-left, back-right in base_scan.
 inline SelfGeometry read_geometry(std::istream & src) {
   std::string tag;
-  if (!(src >> tag) || tag != "base_scan_mm_v1")
-    throw std::invalid_argument("missing base_scan_mm_v1");
+  if (!(src >> tag) || (tag != "base_scan_mm_v1" && tag != "base_scan_mm_v2"))
+    throw std::invalid_argument("unsupported post profile");
   auto metres = [&src]() {
     double mm;
     if (!(src >> mm) || !std::isfinite(mm) || std::abs(mm)>300.)
@@ -19,6 +19,7 @@ inline SelfGeometry read_geometry(std::istream & src) {
   };
   SelfGeometry g{};
   g.enabled = true;
+  g.classroom_bands = tag == "base_scan_mm_v2";
   g.min_x_m=metres(); g.max_x_m=metres();
   g.min_y_m=metres(); g.max_y_m=metres();
   for (size_t i=0; i<g.posts.size(); ++i) {
@@ -69,6 +70,22 @@ inline PostViews split_scan(const PostLaser & raw, const SelfGeometry & model) {
     return x-error>model.min_x_m && x+error<model.max_x_m &&
            y-error>model.min_y_m && y+error<model.max_y_m;
   };
+  // A band is only a candidate. The measured post envelope and the
+  // surveyed interior must both contain the possible return. Keep the
+  // original range for all other hits, including adjacent obstacles.
+  const auto classroom_hit=[&](double angle, float r) {
+    if (!model.classroom_bands || r<.150f || r>.196f) return false;
+    const double deg=std::remainder(angle,turn)*360./turn;
+    const int mm=static_cast<int>(std::lround(double(r)*1000.));
+    const bool front=deg>=-57.5 && deg<=-51.5 && r>=.150f && r<=.165f;
+    const bool rear=(deg>=119.5 && deg<121.5 && mm==164) ||
+                    (deg>=121.5 && deg<=124.5 && mm>=192 && mm<=196);
+    if ((!front && !rear) || !interior(angle,r)) return false;
+    const auto &post=model.posts[front ? 1 : 2];
+    const double dx=r*std::cos(angle)-post.x_m;
+    const double dy=r*std::sin(angle)-post.y_m;
+    return std::hypot(dx,dy)<=post.radius_m;
+  };
   bool direct=false;
   const float missing=std::numeric_limits<float>::quiet_NaN();
   for (size_t i=0; i<raw.ranges.size(); ++i) {
@@ -78,8 +95,9 @@ inline PostViews split_scan(const PostLaser & raw, const SelfGeometry & model) {
     if (!valid) out.visibility.ranges[i]=missing;
     if (model.occluded(angle)) {
       out.visibility.ranges[i]=missing;
-      if (valid && r>.16f && r<=.30f && isolated(i) && interior(angle,r) &&
-          model.is_self(angle,r))
+      if ((r>0 && r<=.30f && classroom_hit(angle,r)) ||
+          (valid && r>.16f && r<=.30f && isolated(i) && interior(angle,r) &&
+           model.is_self(angle,r)))
         out.obstacles.ranges[i]=missing;
     } else if (valid) {
       direct=true;

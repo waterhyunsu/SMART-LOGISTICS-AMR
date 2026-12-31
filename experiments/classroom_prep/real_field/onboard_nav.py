@@ -19,7 +19,7 @@ def check_env(env):
         raise ValueError('ROS_DOMAIN_ID는 앞에 0이 없는 십진수여야 합니다.')
 
 
-def onboard_params(path, *, grid_10hz=False):
+def onboard_params(path, *, grid_10hz=False, f75_progress=False):
     """D의 기본 실차 설정을 검사한 뒤 기체 전용 플러그인 두 개를 함께 적용한다."""
     from amr_navigation.real_params import check
 
@@ -46,7 +46,13 @@ def onboard_params(path, *, grid_10hz=False):
             or scan.get('observation_persistence', 0.0) != 0.0):
         raise ValueError('고정 지도와 단일 /scan 장애물 표시·제거 설정이 필요합니다.')
 
-    follow = config['controller_server']['ros__parameters']['FollowPath']
+    controller = config['controller_server']['ros__parameters']
+    if f75_progress:
+        # D의 F75 접근→회전 조건. 기존 10초 정체 판정과 속도 제한은 유지한다.
+        controller['progress_checker'].update(
+            required_movement_radius=0.04, required_movement_angle=0.25)
+        check(config)
+    follow = controller['FollowPath']
     follow['plugin'] = 'moveit_field::LockedRPP'
     layer['plugin'] = 'moveit_field::ObservedObstacles'
     if grid_10hz:
@@ -56,13 +62,13 @@ def onboard_params(path, *, grid_10hz=False):
 
 
 @contextmanager
-def launch_description(params, map_file, env, *, grid_10hz=False):
+def launch_description(params, map_file, env, *, grid_10hz=False, f75_progress=False):
     check_env(env)
     for path in (params, map_file):
         if not path.is_absolute() or not path.is_file():
             raise ValueError('실차 설정과 지도는 존재하는 파일의 절대 경로로 지정하세요.')
 
-    config = onboard_params(params, grid_10hz=grid_10hz)
+    config = onboard_params(params, grid_10hz=grid_10hz, f75_progress=f75_progress)
     with TemporaryDirectory(prefix='moveit_nav_') as folder:
         private = Path(folder) / 'onboard.yaml'
         private.write_text(yaml.safe_dump(config, sort_keys=False))
@@ -99,10 +105,13 @@ def main(argv=None):
     parser.add_argument('--grid-10hz', action='store_true',
                         help='전역 비용지도의 갱신·발행을 10Hz로 시험합니다. '
                              '기본값은 원본을 유지하며 1Hz로는 180ms 이내 연속 갱신이 불가능합니다.')
+    parser.add_argument('--f75-progress', action='store_true',
+                        help='F75 전용 거리·회전 정체 판정 기준 0.04m·0.25rad를 적용합니다.')
     args = parser.parse_args(argv)
     try:
         with launch_description(args.params, args.map, os.environ,
-                                grid_10hz=args.grid_10hz) as description:
+                                grid_10hz=args.grid_10hz,
+                                f75_progress=args.f75_progress) as description:
             from launch import LaunchService
             service = LaunchService(argv=[])
             service.include_launch_description(description)

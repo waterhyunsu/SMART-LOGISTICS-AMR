@@ -195,3 +195,57 @@ def test_failed_alarm_write_still_requires_restoration_after_arrival(tmp_path, m
         send([0, 0])
         send([1, 0])
         assert node.slot_status()['handoff_ready']
+
+
+def test_classroom_profile_requires_beam_and_handoff_for_each_slot(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from std_msgs.msg import Int8MultiArray
+    from test_contract import mock_optimizer
+    from test_dds import job
+
+    profile = Path(__file__).resolve().parents[1] / 'config/classroom_demo.yaml'
+    ctx = Context()
+    ctx.init(args=['--ros-args', '--params-file', str(profile)])
+    callbacks = {}
+
+    def subscribe(self, kind, topic, callback, qos):
+        assert kind is Int8MultiArray and topic == '/bag_slots'
+        callbacks[topic] = callback
+        return SimpleNamespace(get_publisher_count=lambda: 1)
+
+    monkeypatch.setattr(MissionManager, 'create_subscription', subscribe)
+    monkeypatch.setattr(MissionManager, 'get_publishers_info_by_topic',
+                        lambda self, topic: [SimpleNamespace(endpoint_gid=[1])])
+    node = MissionManager(context=ctx)
+    try:
+        assert node.get_parameter('monitor_bag_slots').value is True
+        assert node.get_parameter('bag_slot_topic').value == '/bag_slots'
+        assert node.max_payload_bags == 2
+        state = node.state
+        state.add_steps(job('a') + job('b'))
+        plan = mock_optimizer(state.request('HOME', 'r'))
+        plan.ordered_step_ids = ['a-p', 'b-p', 'a-d', 'b-d']
+        assert state.apply(plan)
+
+        def publish(values):
+            callbacks['/bag_slots'](Int8MultiArray(data=values), {'source_timestamp': time_ns()})
+
+        assert node.claim_next_goal() is None
+        publish([0, 0])
+        for step, slot, expected in [
+                ('a-p', 1, [1, 0]), ('b-p', 2, [1, 1]),
+                ('a-d', 1, [0, 1]), ('b-d', 2, [0, 0])]:
+            assert node.claim_next_goal().step_id == step
+            assert node.arrive(step)
+            assert node.slot_status()['target_slot'] == slot
+            publish([-1, expected[1]])
+            assert node.handoff('unknown-' + step, state.mission_id, step) == 'rejected'
+            publish(expected)
+            assert node.slot_status()['handoff_ready']
+            assert node.claim_next_goal() is None
+            assert node.handoff(step, state.mission_id, step) == 'accepted'
+        assert state.slot_jobs == [None, None]
+    finally:
+        node.destroy_node()
+        ctx.shutdown()

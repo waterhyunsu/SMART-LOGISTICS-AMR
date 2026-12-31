@@ -65,6 +65,42 @@ int main() {
     zero_min.ranges[45]=r;
     assert(split_scan(zero_min,early).obstacles.ranges[45]==r);
   }
+  // Classroom profile with a synthetic, surveyed interior and post envelopes.
+  // The under-range point and the second point in the pair remain unknown.
+  std::istringstream survey("base_scan_mm_v2 -180 180 -190 190 "
+    "90 130 10 2 90 -130 16 2 -90 130 40 2 -55 -130 10 2");
+  const auto classroom=read_geometry(survey);
+  auto field=raw;
+  field.ranges.assign(360,2.f);
+  field.ranges[307]=.155f;
+  field.ranges[306]=.165f;
+  field.ranges[121]=.164f;
+  field.ranges[124]=.194f;
+  const auto posts=split_scan(field,classroom);
+  const auto diagnostic=ros_input::scan(field,false);
+  assert(diagnostic.raw_near_hits==4 && diagnostic.post_candidates==4);
+  assert(!diagnostic.coverage_ok);
+  assert(ros_input::scan(posts.obstacles,true).raw_near_hits==0);
+  for (auto i : {307,306,121,124}) {
+    assert(std::isnan(posts.obstacles.ranges[i]));
+    assert(std::isnan(posts.visibility.ranges[i]));
+    assert(field.ranges[i]>0);
+  }
+  assert(ros_input::scan(split_scan(field,model).obstacles,true).raw_near_hits==4);
+  for (auto i : {0,305,123}) {
+    auto target=field;
+    target.ranges[i]=.25f;
+    const auto retained=split_scan(target,classroom);
+    assert(retained.obstacles.ranges[i]==.25f);
+    assert(ros_input::scan(retained.obstacles,true).raw_near_hits==1);
+  }
+  auto narrow=classroom;
+  narrow.posts[2].radius_m=.010;
+  assert(split_scan(field,narrow).obstacles.ranges[124]==.194f);
+  auto beyond=classroom;
+  beyond.max_x_m=.1061;
+  assert(beyond.valid());
+  assert(split_scan(field,beyond).obstacles.ranges[306]==.165f);
   // Near the 0-degree seam the last beam is the left neighbour only on a full scan.
   auto seam=raw;
   seam.angle_min=45*raw.angle_increment;

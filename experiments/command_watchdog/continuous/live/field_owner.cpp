@@ -231,7 +231,7 @@ struct Supervisor {
     }
     if (op=="tick" || op=="stop") {
       if (seq==1) {
-        check(op=="tick" && local_time().mono-p.start<100000000,"stale stationary evidence");
+        check(op=="tick" && local_time().mono-p.start<Parked::limit_ns,"stale stationary evidence");
         p.intake.activate(p.stamp);
       }
       current=value;
