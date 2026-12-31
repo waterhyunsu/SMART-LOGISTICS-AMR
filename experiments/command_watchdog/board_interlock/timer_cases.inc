@@ -42,6 +42,28 @@ static void timer_run(const std::string &test) {
   assert(wheel_torque_authorized && motor_driver.torque_ons == 1);
   assert(motor_driver.ticks[0] == 5 && motor_driver.ticks[1] == 5);
   const auto heartbeat = []{ ++control_items.heart_beat; };
+#ifdef MOVEIT_PARKED_RECHECK
+  if (test.find("parked_")==0 && test!="parked_right_speed" && test!="parked_ticks_only") {
+    step(now+20);
+    assert(wheel_status.phase==WheelStatus::locked && !wheel_status.event);
+    motor_driver.speed[0]=2;
+    motor_driver.after_feedback=test.substr(7);
+    if (test=="parked_goal") motor_driver.goal[0]=1;
+    step(now+20, read_status);
+    assert(!wheels_armed && !motor_driver.motion_attempts && !wheel_status.event);
+    if (test=="parked_transient" || test=="parked_twice") {
+      assert(!bus_fault.latched() && motor_driver.port_open && wheel_torque_authorized);
+      assert(wheel_status.phase==WheelStatus::locked && !control_items.present_velocity[0]);
+      if (test=="parked_transient") return;
+      motor_driver.speed[0]=2;
+      motor_driver.after_feedback="transient";
+      step(now+20, read_status);
+    }
+    assert(bus_fault.latched() && !motor_driver.port_open && !wheel_torque_authorized);
+    assert(wheel_status.phase==WheelStatus::inhibited && !wheel_status.event);
+    return;
+  }
+#endif
   if (test=="parked_right_speed" || test=="parked_ticks_only") {
     // A previous link has timed out. No host zero, approval or motion command.
     for (int i=0; i<5; ++i) step(now+20, heartbeat);

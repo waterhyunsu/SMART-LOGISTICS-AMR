@@ -197,6 +197,7 @@ struct Motor {
   bool set_torque(bool on) { return torque_write(on); }
 #endif
   int32_t goal[2]{}, speed[2]{};
+  std::string after_feedback;
   int16_t current = 0;
   bool lose_stop_on_read = false, lose_stop_on_send = false;
   bool port_open = true;
@@ -295,6 +296,13 @@ struct Motor {
       std::memcpy(wheel.data + 22, &amps, 2);
       std::memcpy(wheel.data + 24, &measured, 4);
       std::memcpy(wheel.data + 28, &ticks, 4);
+    }
+    if (!after_feedback.empty()) {
+      if (after_feedback != "persistent") speed[0] = 0;
+      if (after_feedback == "moved") ++position;
+      if (after_feedback == "missing") fault = "loop_failed_read";
+      if (after_feedback == "expired") now += 100;
+      after_feedback.clear();
     }
     if (fault == "loop_wrong_id") result.xel[1].id = 1;
     if (fault == "loop_short") result.xel[0].length = 31;

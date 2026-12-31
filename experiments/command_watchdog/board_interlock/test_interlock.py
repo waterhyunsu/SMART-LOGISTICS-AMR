@@ -320,8 +320,17 @@ def test_timer_cutoff(timer_probe, case):
 
 @pytest.fixture(scope='module')
 def guarded_probes(probes, tmp_path_factory):
+    return stop_probes(probes, tmp_path_factory, 'guarded')
+
+
+@pytest.fixture(scope='module')
+def parked_probes(probes, tmp_path_factory):
+    return stop_probes(probes, tmp_path_factory, 'parked')
+
+
+def stop_probes(probes, tmp_path_factory, profile):
     from firmware_build import HEADERS, TRIAL_HEADERS, apply_stop_profile
-    folder = tmp_path_factory.mktemp('guarded')
+    folder = tmp_path_factory.mktemp(profile)
     original = probes[1].parent
     core = (folder / CPP).parent
     core.mkdir(parents=True)
@@ -330,7 +339,7 @@ def guarded_probes(probes, tmp_path_factory):
         shutil.copyfile(HERE / name, core / name)
     for item in original.glob('motor_*.inc'):
         shutil.copyfile(item, folder / item.name)
-    apply_stop_profile(folder, 'guarded')
+    apply_stop_profile(folder, profile)
     for item in core.glob('*.hpp'):
         # The #69 host and board include the same WheelStatus definition.
         if item.name != 'wheel_status.hpp':
@@ -348,6 +357,15 @@ def guarded_probes(probes, tmp_path_factory):
 ])
 def test_first_stop_observation(guarded_probes, case):
     subprocess.run([guarded_probes[0], case], timeout=3, check=True)
+
+
+@pytest.mark.parametrize('case', [
+    'parked_transient', 'parked_persistent', 'parked_moved', 'parked_missing',
+    'parked_expired', 'parked_twice', 'parked_goal', 'parked_right_speed',
+    'moving_boot', 'pulse_both_moving', 'guard_report_left', 'guard_stop_expiry',
+])
+def test_parked_recheck(parked_probes, case):
+    subprocess.run([parked_probes[0], case], timeout=3, check=True)
 
 
 @pytest.fixture(scope='module')

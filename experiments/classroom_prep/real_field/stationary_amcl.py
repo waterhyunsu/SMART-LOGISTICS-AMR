@@ -1,10 +1,27 @@
 """Private stationary localization observations. Never submits navigation goals."""
 from collections import deque
+from copy import deepcopy
 from itertools import pairwise
 import json
 import math
 from pathlib import Path
 import time
+
+
+def amcl_scan(raw):
+    """Mask the Waffle Pi's front-right post only in the localization copy."""
+    if raw.header.frame_id != 'base_scan':
+        raise ValueError('expected base_scan')
+    filtered = deepcopy(raw)
+    for index, distance in enumerate(raw.ranges):
+        if not .150 <= distance < .160:
+            continue
+        angle = math.degrees(math.remainder(raw.angle_min + index * raw.angle_increment,
+                                           math.tau))
+        # One degree on either side of the observed -56 to -53 degree bins.
+        if -57.5 <= angle <= -51.5:
+            filtered.ranges[index] = math.nan
+    return filtered
 
 
 class ScanWindow:
@@ -316,10 +333,10 @@ class Localization(Capture):
             # Limit beams and cap particle count. Keep more hypotheses than
             # the 500-particle floor that collapsed in the parked field run.
             if f75_refresh:
-                # On 225-229 sample scans Jazzy uses stride 4 at 57 beams.
+                # Limit only parked AMCL work. Obstacle detection keeps the full scan.
                 # Keep the packaged 0.2 m likelihood width: 0.075 m biased
                 # repeated stationary estimates on this 5 cm occupancy grid.
-                settings.update(min_particles=1500, max_particles=2000, max_beams=57,
+                settings.update(min_particles=1500, max_particles=2000, max_beams=38,
                                 sigma_hit=.2)
             self.parked_budget = {k: settings[k] for k in (
                 'min_particles', 'max_particles', 'max_beams', 'sigma_hit')}
@@ -511,7 +528,7 @@ class Localization(Capture):
         if not 0 <= time.time_ns()-stamp < self._MAX_AGE_NS:
             self.window.expired += 1
             return False
-        self.aligned.publish(msg)
+        self.aligned.publish(amcl_scan(msg) if self.parked_alignment and not self.replay else msg)
         if self.refresh_stack is not None:
             self.forwarded.add(stamp)
             return

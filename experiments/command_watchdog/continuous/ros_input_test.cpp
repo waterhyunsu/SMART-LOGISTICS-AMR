@@ -164,6 +164,15 @@ void scans() {
     CHECK(input::scan(ld08, true).coverage_ok);
   }
   {
+    auto edge = s;
+    edge.ranges[180-53] = .156f;
+    edge.ranges[180-52] = .156f;
+    edge.ranges[180-57] = .151f;
+    edge.ranges[180-51] = .155f;
+    edge.ranges[180-55] = .149f;
+    const auto observed = input::scan(edge, false);
+    CHECK(observed.raw_near_hits == 5 && observed.post_candidates == 3);
+    CHECK(!observed.coverage_ok);
     auto field = s;
     // 12/29 observations. A 1 mm outer residual and a 17 mm offset
     // remain real hits even if both neighbours look like post returns.

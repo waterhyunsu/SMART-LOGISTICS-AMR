@@ -1,0 +1,62 @@
+--- a/src/turtlebot3/wheel_guard.hpp
++++ b/src/turtlebot3/wheel_guard.hpp
+@@ -327,9 +327,9 @@
+
+ // Local-only review, scoped to this boot and this continuous stop. Each review
+ // is consumed once. No outstanding approvals may survive a board reset.
++static uint64_t last_review;
+ static uint64_t request_wheel_review()
+ {
+-  static uint64_t last_review;
+   const uint32_t now = millis();
+   if (enforce_wheel_guard(now) || unconfirmed_stop || stopped.samples < 4) return 0;
+   if (!stopped.review) {
+--- a/src/turtlebot3/wheel_io.hpp
++++ b/src/turtlebot3/wheel_io.hpp
+@@ -65,6 +65,32 @@
+ #endif
+ #endif
+
++#define MOVEIT_PARKED_RECHECK
++// Only before the first review of this boot. One fresh read may resolve
++// a velocity transient while parked. No additional writes or grants.
++static bool recheck_parked(uint32_t started, WheelReading (&pair)[2])
++{
++  static bool used;
++  if (used || last_review || wheels_armed || unconfirmed_stop || stopped.linked ||
++      control_items.heart_beat || !wheel_torque_authorized || !wheel_stop_ready() ||
++      !get_connection_state_with_motors() || getPushButton() ||
++      control_items.cmd_vel_linear[0] || control_items.cmd_vel_angular[2] ||
++      pair[0].goal || pair[1].goal || (!pair[0].velocity && !pair[1].velocity))
++    return false;
++
++  used = true;
++  lock_wheels();
++  const int32_t left = pair[0].ticks, right = pair[1].ticks;
++  if (millis() - started >= WHEEL_COMMAND_TIMEOUT_MS ||
++      !trial_watchdog(wheel_watchdog::Check::active) ||
++      millis() - started >= WHEEL_COMMAND_TIMEOUT_MS ||
++      !read_wheel_feedback(pair)) return false;
++  return millis() - started < WHEEL_COMMAND_TIMEOUT_MS &&
++         wheel_stop_ready() && !getPushButton() &&
++         !pair[0].goal && !pair[1].goal && !pair[0].velocity && !pair[1].velocity &&
++         pair[0].ticks == left && pair[1].ticks == right;
++}
++
+ // Verify physical readback immediately, before any lengthy IMU calibration.
+ // A successful syncWrite alone says nothing about either motor's state.
+ static inline bool check_wheel_reset(bool initialized)
+--- a/src/turtlebot3/turtlebot3.cpp
++++ b/src/turtlebot3/turtlebot3.cpp
+@@ -871,6 +871,11 @@
+         return;
+       }
+       if (!stop_feedback_permitted()) return;
++      if (!wheels_armed && !unconfirmed_stop && (pair[0].velocity || pair[1].velocity) &&
++          !recheck_parked(started, pair)) {
++        fail_wheel_bus(true);
++        return;
++      }
+       const bool ordinary_feedback = awaiting_stop_feedback();
+       const bool active = wheels_armed;
+       observe_wheels(started, pair[0], pair[1]);
