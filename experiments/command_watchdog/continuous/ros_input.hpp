@@ -162,8 +162,15 @@ inline Scan scan(const sensor_msgs::msg::LaserScan & msg, bool independently_cov
     if (r > 0 && r <= .30f) {
       ++hits;
       // Sensor-frame profile from recurring.post_labels_1228, not a free ray.
-      const double a = std::nearbyint(std::remainder(msg.angle_min + i*step, turn)*360/turn);
+      const double bearing = std::remainder(msg.angle_min + i*step, turn)*360/turn;
+      const double a = std::nearbyint(bearing);
       const double mm = std::nearbyint(double(r)*1000);
+      // Match the parked AMCL window for diagnosis. The raw stop count above
+      // includes every return in this window, including a possible obstacle.
+      if (bearing >= -57.5 && bearing <= -51.5 && r >= .150f && r < .160f) {
+        ++candidates;
+        continue;
+      }
       for (const auto & band : bands) {
         if (a < band.first || a > band.last) continue;
         if (mm >= band.low_mm && mm <= band.high_mm) ++candidates;

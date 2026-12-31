@@ -13,7 +13,8 @@ STOP_FIX_SHA256 = 'b7c86d179a93103acae9f7ef9f37e210008f3af08e72f47c83434c022c63e
 # 오프라인 후보의 모의 응답용이다. 실차 설치 이력은 별도로 대조한다.
 FIRST_GUARDED_SHA256 = '12061baa9984a1f3fbac1660927afd2424ac9287ff54dd3396f366509721dec5'
 GUARDED_SHA256 = 'bcd255246f18eb0da1a02986479e717b383d0237028dd82902e7dd60da1f658c'
-_STOP_IMAGES = (STOP_FIX_SHA256, FIRST_GUARDED_SHA256, GUARDED_SHA256)
+PARKED_SHA256 = '329432ecfabad494f1a867d27c2cff59c3b174f28e70769d5c8e954d32b6a540'
+_STOP_IMAGES = (STOP_FIX_SHA256, FIRST_GUARDED_SHA256, GUARDED_SHA256, PARKED_SHA256)
 _READ_LENGTHS = (184, 188, 198)
 _DEFAULT_LENGTH = object()
 _IDENTITY = bytes.fromhex('00500200000005c8')
@@ -37,6 +38,10 @@ def _boot(report, raw):
     if len(raw) >= 188:
         report['boot_diagnostic'], = unpack_from('<I', raw, 184)
     if len(raw) == 198:
+        # The watchdog probe starts at 0x300. Earlier zero-filled fields
+        # cannot identify either motor or establish a configuration mismatch.
+        if report['boot_diagnostic'] in (0, 0x100, 0x200) and not any(raw[188:198]):
+            return report
         wheels = tuple((*unpack_from('<HBB', raw, 188 + 4 * i), raw[196 + i]) for i in (0, 1))
         report['boot_motor_config'] = wheels  # 순서대로 모델, 펌웨어, 운전 모드, 감시 단위
         model, firmware, mode, ticks = wheels[0]
@@ -48,7 +53,7 @@ def _boot(report, raw):
 
 def _matches(result, left, right, image):
     """정지 수정본의 Stop::observe가 만들 수 있는 조합만 허용한다."""
-    if result == 'prior_stop_unconfirmed' and image == GUARDED_SHA256:
+    if result == 'prior_stop_unconfirmed' and image in (GUARDED_SHA256, PARKED_SHA256):
         return left == right == 'unknown' or (
             all(w in ('residual_goal', 'moving', 'zero') for w in (left, right))
             and not left == right == 'zero')

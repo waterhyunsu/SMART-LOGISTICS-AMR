@@ -35,7 +35,7 @@ int main(int argc, char ** argv) try {
     last = s.stamp;
     ++frames;
     if (profile.enabled) {
-      const auto views=split_scan(msg, profile);
+      const auto views=split_scan(msg, profile, true);
       auto indices = [&](const Laser & out) {
         const char * sep="";
         for (size_t i=0; i<out.ranges.size(); ++i) {

@@ -139,3 +139,14 @@ def test_capture_visibility_is_optional_and_preserves_all_readings(tmp_path, cas
         assert visibility['motion_authorized'] is False
     else:
         assert 'visibility' not in doc
+
+
+def test_post_filter_changes_only_localization_copy():
+    raw = NS(header=NS(frame_id='base_scan', stamp=42), angle_min=math.radians(-58),
+             angle_increment=math.radians(1),
+             ranges=[.155, .154, .159, .149, .160, .155, .158, .156])
+    filtered = loc.amcl_scan(raw)
+    assert raw.ranges == [.155, .154, .159, .149, .160, .155, .158, .156]
+    assert filtered.header == raw.header
+    assert [i for i, r in enumerate(filtered.ranges) if math.isnan(r)] == [1, 2, 5, 6]
+    assert [filtered.ranges[i] for i in (0, 3, 4, 7)] == [.155, .149, .160, .156]

@@ -321,7 +321,7 @@ def run_leg(node, executable, pair, leg, *, directory, drive, evidence, peer_gid
 
 
 def run_onboard_leg(node, executable, pair, *, directory, drive, evidence, map_gid=None,
-                    **settings):
+                    expected_arrival=None, **settings):
     """The PC selects one leg. Only the robot holds the map, plan and live operator.
 
     Call from the independent robot-side supervisor after freezing HOME. The
@@ -345,6 +345,8 @@ def run_onboard_leg(node, executable, pair, *, directory, drive, evidence, map_g
     with inbox(directory) as take:
         leg = take()
     previous = previous_f75(directory, pair.revision)
+    if expected_arrival is not None and (leg != 'HOME' or previous != expected_arrival):
+        raise ValueError('F75 arrival changed before return')
     if (leg not in ('F75', 'HOME') or (leg == 'HOME' and not previous)
             or (leg == 'F75' and (previous or (Path(directory)/'owner.db').exists()))):
         raise ValueError('expected F75 followed by a separate HOME request')

@@ -72,3 +72,39 @@ def test_duplicate_velocity_source_cannot_prepare(session):
     with pytest.raises(ValueError):
         prepare()
     owner.assert_not_called()
+
+
+def test_bind_reloaded_planner_only_for_confirmed_return(session, monkeypatch):
+    prepare, writers, node, capture, _, owner = session
+    from . import previous_goal
+    pair = Mock(revision='frozen')
+    capture.return_value = pair, writers[trip.AMCL][0].endpoint_gid
+    owner.return_value = 'a'*32
+    previous = Mock(return_value=None)
+    monkeypatch.setattr(previous_goal, 'previous_f75', previous)
+    run = prepare()
+    args = dict(drive='config', evidence='reports', return_after_reload=True)
+    with pytest.raises(ValueError):
+        run('exe', **args)
+    owner.assert_not_called()
+    run('exe', drive='config', evidence='reports')
+    for i, topic in enumerate((trip.GRID, '/plan', trip.PLAN_STATUS)):
+        writers[topic][0].endpoint_gid = bytes([80+i])*16
+    for previous.return_value in (None, 'b'*32):
+        with pytest.raises(ValueError):
+            run('exe', **args)
+    previous.return_value = 'a'*32
+    for topic in ('/map', trip.AMCL, *trip.NAV, trip.ONBOARD_REPLY):
+        pub = writers[topic][0]
+        original = pub.endpoint_gid
+        pub.endpoint_gid = b'z'*16
+        with pytest.raises(ValueError):
+            run('exe', **args)
+        pub.endpoint_gid = original
+    owner.assert_called_once()
+    run('exe', **args)
+    assert owner.call_args.args[2] is pair
+    assert owner.call_args.kwargs['grid_gid'] == b'P'*16
+    assert owner.call_args.kwargs['planner_gid'] == b'Q'*16
+    assert owner.call_args.kwargs['planner_status_gid'] == b'R'*16
+    capture.assert_called_once()

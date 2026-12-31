@@ -107,14 +107,16 @@ def _clear(node, extra=()):
 
 
 @contextmanager
-def sensor_session(node, *, relay=None):
-    """The caller must pin and review both relay descriptors before this session."""
+def sensor_session(node, *, relay=None, inspection_relay=None):
+    """Pin the profiled relay or use the local inspection-only band relay."""
     check_env(os.environ)
     if relay is not None and (type(relay) is not tuple or len(relay) != 2
                               or any(type(fd) is not int or fd <= 2 for fd in relay)
                               or relay[0] == relay[1]):
         raise ValueError('expected distinct executable and profile descriptors')
-    expected = EXTERNAL if relay is None else RELAY_SENSORS
+    if inspection_relay is not None and relay is not None:
+        raise ValueError('select one relay')
+    expected = EXTERNAL if relay is None and inspection_relay is None else RELAY_SENSORS
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as lock:
         lock.bind(b'\0moveit-field-69-sensors')
         _clear(node, expected)
@@ -123,11 +125,16 @@ def sensor_session(node, *, relay=None):
         with ExitStack() as stack:
             children = []
             driver = LIDAR
-            if relay is not None:
-                exe, profile = relay
-                command = (f'/proc/self/fd/{exe}', f'/proc/self/fd/{profile}',
+            if expected is RELAY_SENSORS:
+                if inspection_relay is not None:
+                    exe = stack.enter_context(Path(inspection_relay).open('rb')).fileno()
+                    profile_arg, descriptors = '--inspection-bands', (exe,)
+                else:
+                    exe, profile = relay
+                    profile_arg, descriptors = f'/proc/self/fd/{profile}', relay
+                command = (f'/proc/self/fd/{exe}', profile_arg, '--exclude-posts',
                            '--ros-args', '-r', '/moveit/body_scan:=/scan')
-                children.append(stack.enter_context(_child(command, pass_fds=relay)))
+                children.append(stack.enter_context(_child(command, pass_fds=descriptors)))
                 driver += ('-r', '/scan:=/moveit/scan_raw')
             children.append(stack.enter_context(_child(driver)))
             children.append(stack.enter_context(_child(CORRECTOR)))
@@ -167,11 +174,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--inspect', required=True, metavar='FIELD_OWNER')
     parser.add_argument('--peer', nargs=2, metavar=('CMD_GID', 'STATUS_GID'))
+    parser.add_argument('--exclude-posts', action='store_true',
+                        help='Inspect only the two front post bands with the sibling post_scan.')
     args = parser.parse_args()
     check_env(os.environ)
     if bool(args.peer) != ('ROS_STATIC_PEERS' in os.environ):
         parser.error('supply --peer only for one configured static peer')
+    if args.exclude_posts and (args.peer or 'MOVEIT_INSPECT_PROFILE' in os.environ):
+        parser.error('band inspection requires a local session without a geometry profile')
     binary = checked_owner(args.inspect)
+    inspection_relay = binary.with_name('post_scan') if args.exclude_posts else None
     os.environ['RMW_FASTRTPS_PUBLICATION_MODE'] = 'ASYNCHRONOUS'
     import rclpy
     from .inspect_feed import Audit, capture, prepare_codecs, summarize
@@ -184,6 +196,17 @@ def main():
             _wait_inspect_peer(node, tuple(bytes.fromhex(g) for g in args.peer))
         else:
             _clear(node, peer_nav.NAV)
+        if inspection_relay is not None:
+            with sensor_session(node, inspection_relay=inspection_relay) as pins:
+                _clear(node, peer_nav.NAV)
+                subprocess.run([binary, '--inspect'], stdin=subprocess.DEVNULL,
+                               check=True, timeout=40)
+                _clear(node, peer_nav.NAV)
+                current = peer_nav.pins(node, RELAY_SENSORS)
+                if current != tuple(gid.hex() for gid in pins.values()):
+                    raise RuntimeError('inspection sensor IDs changed')
+                print('inspection: /scan=moveit_post_scan /cmd_vel publishers=0 authorized=false')
+            return
         audit = Audit()
         with sensor_session(node) as pins:
             capture(binary, *(args.peer or ()), audit=audit)

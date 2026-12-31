@@ -179,10 +179,11 @@ def test_boot_config_mismatch_never_validates_braking(address, value):
     (0xa546, 'moving', 'zero', True), (0xa536, 'residual_goal', 'zero', False),
 ])
 def test_guarded_failed_normal_stop_retains_only_the_valid_first_read(word, left, right, goals):
-    from stop_diagnostic import STOP_FIX_SHA256, GUARDED_SHA256, decode
+    from stop_diagnostic import STOP_FIX_SHA256, GUARDED_SHA256, PARKED_SHA256, decode
 
     sample = response(word)
     result = decode(*sample, opencr_sha256=GUARDED_SHA256)
+    assert decode(*sample, opencr_sha256=PARKED_SHA256) == result
     assert result['state'] == 'unconfirmed' and result['result'] == 'prior_stop_unconfirmed'
     assert (result['left'], result['right'], result['zero_goals_observed']) == (left, right, goals)
     assert not result['braking_verified'] and not result['motion_authorized']
@@ -201,3 +202,15 @@ def test_unknown_image_never_starts_usb_query():
 
     for image in (None, '', 'a'*64):
         assert read_once(Reader(), None, opencr_sha256=image)['state'] == 'unknown'
+
+
+def test_parked_recheck_before_motor_config_is_not_a_config_mismatch():
+    from stop_diagnostic import STOP_FIX_SHA256, decode
+    data, rc, err = response(0xa006)
+    data += [0]*14
+    data[184:188] = [0, 2, 0, 0]
+    report = decode(data, rc, err, opencr_sha256=STOP_FIX_SHA256)
+    assert report['boot_diagnostic'] == 0x200
+    assert report['boot_motor_config'] is None and report['boot_config_matches'] is None
+    assert report['state'] == 'unconfirmed'
+    assert not report['motion_authorized'] and not report['braking_verified']

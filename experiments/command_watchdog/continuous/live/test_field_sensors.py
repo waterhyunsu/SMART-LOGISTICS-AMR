@@ -73,9 +73,13 @@ def rig(monkeypatch):
         assert kwargs['start_new_session'] and kwargs['stdin'] == sensors.subprocess.DEVNULL
         assert 'ttyACM' not in str(command) and 'turtlebot3_ros' not in str(command)
         if command[0].startswith('/proc/self/fd/'):
-            assert command == ('/proc/self/fd/11', '/proc/self/fd/12',
-                               '--ros-args', '-r', '/moveit/body_scan:=/scan')
-            assert kwargs['pass_fds'] == (11, 12)
+            if command[1] == '--inspection-bands':
+                fd, = kwargs['pass_fds']
+                assert command[0] == f'/proc/self/fd/{fd}'
+            else:
+                assert command[:2] == ('/proc/self/fd/11', '/proc/self/fd/12')
+                assert kwargs['pass_fds'] == (11, 12)
+            assert command[2:] == ('--exclude-posts', '--ros-args', '-r', '/moveit/body_scan:=/scan')
             publish('/scan', 3, sensors.RELAY_SENSORS)
             publish('/moveit/visibility_scan', 4, sensors.RELAY_SENSORS)
             return Mock(pid=3, poll=Mock(return_value=None))
@@ -116,6 +120,18 @@ def test_relay_pins_both_views_and_raw_source(rig, monkeypatch):
         assert pins == {'/moveit/scan_raw': bytes([1])*16, '/moveit/imu_corrected': bytes([2])*16,
                         '/scan': bytes([3])*16, '/moveit/visibility_scan': bytes([4])*16}
     assert stop.call_args_list == [call(i, signal.SIGINT) for i in (2, 1, 3)]
+
+
+def test_inspection_relay_forwards_only_filtered_scan(rig, tmp_path):
+    node, _, _, launch, _ = rig
+    binary = tmp_path / 'post_scan'
+    binary.touch(mode=0o700)
+    with sensors.sensor_session(node, inspection_relay=binary) as pins:
+        assert pins['/scan'] == bytes([3])*16
+        assert pins['/moveit/scan_raw'] == bytes([1])*16
+        assert pins['/moveit/visibility_scan'] == bytes([4])*16
+        assert launch.call_args_list[0].args[0][1:3] == ('--inspection-bands', '--exclude-posts')
+        assert launch.call_args_list[1].args[0][-1] == '/scan:=/moveit/scan_raw'
 
 
 @pytest.mark.parametrize('relay', [(2, 7), (7, 7), (5,), ('5', 8)])
@@ -246,6 +262,29 @@ def test_inspection_uses_only_passive_channel(rig, monkeypatch):
     monkeypatch.setattr(inspect_feed, 'summarize', summarize)
     sensors.main()
     assert stop.call_count == 2
+    ros.try_shutdown.assert_called_once()
+
+
+def test_band_mode_runs_only_inspector_with_relay(rig, monkeypatch, tmp_path):
+    from experiments.command_watchdog.continuous.live import inspect_feed
+    node, graph, _, launch, stop = rig
+    owner = tmp_path / 'field_owner'
+    owner.with_name('post_scan').touch(mode=0o700)
+    ros = Mock()
+    ros.create_node.return_value = node
+    monkeypatch.setitem(sensors.sys.modules, 'rclpy', ros)
+    monkeypatch.setattr(sensors.sys, 'argv', ['sensors', '--inspect', str(owner), '--exclude-posts'])
+    monkeypatch.setattr(sensors.time, 'sleep', Mock())
+    monkeypatch.setattr(sensors, 'checked_owner', lambda p: owner)
+    monkeypatch.setattr(inspect_feed, 'prepare_codecs', Mock())
+    run = Mock()
+    monkeypatch.setattr(sensors.subprocess, 'run', run)
+    sensors.main()
+    run.assert_called_once_with([owner, '--inspect'], stdin=sensors.subprocess.DEVNULL,
+                                check=True, timeout=40)
+    assert launch.call_args_list[0].args[0][1:3] == ('--inspection-bands', '--exclude-posts')
+    assert graph['/scan'][0].node_name == 'moveit_post_scan'
+    assert stop.call_count == 3
     ros.try_shutdown.assert_called_once()
 
 

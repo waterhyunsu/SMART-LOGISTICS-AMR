@@ -50,15 +50,31 @@ def prepare_trip(node, map_yaml, seed, *, started_ns, radius_m, reader, director
     if pose != writers[AMCL] or _writers(node) != writers:
         raise ValueError('Nav2 sources changed during HOME capture')
 
-    def run_one(executable, *, drive, evidence, relay_files=None, laser_offset_m=None):
-        if _writers(node) != writers:
+    arrival = None
+
+    def run_one(executable, *, drive, evidence, relay_files=None, laser_offset_m=None,
+                return_after_reload=False):
+        nonlocal arrival
+        from .previous_goal import previous_f75
+        current = _writers(node)
+        if return_after_reload is True:
+            # Restarting the LDS after F75 requires a fresh observation layer.
+            # Keep the map, AMCL, control, navigation status and clock pinned.
+            changed = {key for key in writers if current[key] != writers[key]}
+            if (not arrival or previous_f75(directory, pair.revision) != arrival
+                    or GRID not in changed or not changed <= {GRID, '/plan', PLAN_STATUS}):
+                raise ValueError('unconfirmed F75 arrival or unexpected Nav2 restart')
+            pair.load(pair.revision)
+        elif return_after_reload is not False or current != writers:
             raise ValueError('Nav2 sources changed after HOME capture')
-        return run_onboard_leg(
+        result = run_onboard_leg(
             node, executable, pair, directory=directory, drive=drive, evidence=evidence,
-            peer_gids=tuple(writers[t] for t in NAV), pose_gid=pose,
-            map_gid=writers['/map'], grid_gid=writers[GRID],
-            planner_gid=writers['/plan'], planner_status_gid=writers[PLAN_STATUS],
-            echo_gid=writers[ONBOARD_REPLY], relay_files=relay_files,
-            laser_offset_m=laser_offset_m)
+            peer_gids=tuple(current[t] for t in NAV), pose_gid=pose,
+            map_gid=current['/map'], grid_gid=current[GRID],
+            planner_gid=current['/plan'], planner_status_gid=current[PLAN_STATUS],
+            echo_gid=current[ONBOARD_REPLY], relay_files=relay_files,
+            laser_offset_m=laser_offset_m, expected_arrival=arrival)
+        arrival = result
+        return result
 
     return run_one

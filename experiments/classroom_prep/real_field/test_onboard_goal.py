@@ -123,6 +123,10 @@ def test_terminal_request_selects_leg_but_cannot_approve_it(tmp_path, monkeypatc
     # A finished or interrupted trial is not a new outbound session.
     from . import previous_goal
     monkeypatch.setattr(previous_goal, 'previous_f75', lambda *args: None)
+    target = 'HOME'
+    with pytest.raises(ValueError, match='arrival changed'):
+        direct_owner.run_onboard_leg('node', 'exe', pair, expected_arrival='a'*32, **settings)
+    target = 'F75'
     (tmp_path/'owner.db').touch()
     with pytest.raises(ValueError, match='F75'):
         direct_owner.run_onboard_leg('node', 'exe', pair, **settings)

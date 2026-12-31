@@ -1,12 +1,14 @@
 """Match the two PC topics to the same #69 scan and paired odometry."""
 from collections import deque
 from dataclasses import replace
+from math import ceil, hypot, remainder, tau
 import time
 
 from experiments.imu_drift.yaw import stamp_ns
 
 from .direct_inputs import LocalizedFrame
 from .field_inputs import _source, _stamp
+from .field_sensors import sensor_value
 from .navigation import _valid_gid
 
 VIEW = '/moveit/visibility_scan'
@@ -46,6 +48,35 @@ class DirectFeed:
         self.views = deque(maxlen=3)
         self.body = self.used_scan = None
 
+    def _bounded_sweep(self, stamp, now, observation):
+        # The LD08 stamp is at collection end. Check the whole interval
+        # against the paired wheel stream without assigning times to beams.
+        if not self.history or self.history[-1][0] < stamp:
+            return False
+        start = stamp - ceil(self.body.scan_time * 1e9)
+        previous = now
+        anchor = None
+        for sample_ns, odom, gid, _ in reversed(self.history):
+            if gid != observation.odom_gid or not 0 <= previous-sample_ns < 180_000_000:
+                return False
+            pose = sensor_value('/odom', odom)
+            twist = odom.twist.twist
+            if not 0 <= twist.linear.x <= .03 or abs(twist.angular.z) > .10:
+                return False
+            if observation.stopped and (twist.linear.x or twist.angular.z):
+                return False
+            if anchor is not None:
+                if observation.stopped and pose != anchor:
+                    return False
+                dt = (previous - sample_ns) / 1e9
+                if (dt <= 0 or hypot(pose[0]-anchor[0], pose[1]-anchor[1]) > .03*dt
+                        or abs(remainder(pose[2]-anchor[2], tau)) > .10*dt):
+                    return False
+            if sample_ns <= start:
+                return True
+            previous, anchor = sample_ns, pose
+        return False
+
     def restrict_posts(self, obs):
         """Only reduce an independent clearance. Never guess a missing view."""
         if self.posts is None:
@@ -65,7 +96,10 @@ class DirectFeed:
             # Later odometry cannot establish when each of those rays was acquired.
             self.posts.add(self.body, view, now_ns=now)
             self.used_scan = t
-        return self.posts.restrict(obs, scan_ns=t, now_ns=now)
+        result = self.posts.restrict(obs, scan_ns=t, now_ns=now)
+        if result.clearance and not self._bounded_sweep(t, now, obs):
+            return replace(result, clearance=False)
+        return result
 
     def scanned(self, scan):
         # Called only after the native and Python sensor checks.

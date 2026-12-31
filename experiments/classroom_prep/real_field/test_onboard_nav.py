@@ -132,6 +132,26 @@ def test_request_ten_hz_changes_only_the_private_global_grid(files):
     assert files[0].read_bytes() == original
 
 
+def test_f75_progress_changes_only_distance_and_rotation(files):
+    config, _ = files
+    original = config.read_bytes()
+    default = onboard_nav.onboard_params(config, grid_10hz=True)
+    f75 = onboard_nav.onboard_params(config, grid_10hz=True, f75_progress=True)
+    controller = f75['controller_server']['ros__parameters']
+    checker = controller['progress_checker']
+    assert checker['plugin'] == 'nav2_controller::PoseProgressChecker'
+    assert checker['movement_time_allowance'] == 10.0
+    assert checker['required_movement_radius'] == 0.04
+    assert checker['required_movement_angle'] == 0.25
+    assert controller['FollowPath']['desired_linear_vel'] == 0.03
+    assert controller['FollowPath']['rotate_to_heading_angular_vel'] == 0.10
+    assert f75['velocity_smoother']['ros__parameters']['max_velocity'] == [0.03, 0., 0.10]
+    # 정체 기준 이외의 모든 속도·시간·장애물 설정과 원본 파일은 동일하다.
+    checker.update(required_movement_radius=0.08, required_movement_angle=0.5)
+    assert f75 == default
+    assert config.read_bytes() == original
+
+
 @pytest.mark.parametrize('key,value', [
     ('topic', 'scan'), ('clearing', False), ('marking', False), ('data_type', 'PointCloud2'),
     ('observation_persistence', 0.1), ('inf_is_valid', True),

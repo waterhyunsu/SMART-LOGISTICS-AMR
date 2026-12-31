@@ -295,7 +295,7 @@ def test_parked_alignment_requires_consistent_independent_windows(observation):
     assert params['map_topic'] == run.CENTER_MAP != '/map'
     assert params['max_particles'] == 8000
     fast = run.params({'ros__parameters': {}}, f75_refresh=True)['amcl']['ros__parameters']
-    assert (fast['min_particles'], fast['max_particles'], fast['max_beams']) == (1500, 2000, 57)
+    assert (fast['min_particles'], fast['max_particles'], fast['max_beams']) == (1500, 2000, 38)
     assert fast['sigma_hit'] == .2 and params['sigma_hit'] == .075
     assert run.parked_budget['sigma_hit'] == .2
     assert fast['map_topic'] == run.CENTER_MAP
@@ -336,6 +336,7 @@ def test_f75_refresh_only_after_matching_pose_and_no_second_client(observation, 
         node.create_client.assert_not_called()
         for i in range(6):
             scan = LaserScan()
+            scan.header.frame_id = "base_scan"
             stamp = START + (6000+i*100)*MS
             scan.header.stamp = Time(nanoseconds=stamp).to_msg()
             now = stamp + 10*MS

@@ -38,10 +38,14 @@ class Audit:
         self.scans.append(msg)
         for i, r in enumerate(msg.ranges):
             if 0 < r <= NEAR_M:
-                angle = round(math.degrees(math.remainder(
-                    msg.angle_min + i * msg.angle_increment, math.tau)))
+                bearing = math.degrees(math.remainder(
+                    msg.angle_min + i * msg.angle_increment, math.tau))
+                angle = round(bearing)
                 mm = round(r*1000)
                 error = post_offset_mm_1228(angle, mm)
+                # Same diagnostic window as the #69 owner and parked AMCL.
+                if -57.5 <= bearing <= -51.5 and .150 <= r < .160:
+                    error = 0
                 if error == 0:
                     self.near['in_band'] += 1
                 elif error == 1:

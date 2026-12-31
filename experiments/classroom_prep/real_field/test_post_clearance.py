@@ -130,3 +130,23 @@ def test_clock_rollback_and_unconsumed_near_hit():
     obs = initial_observation(time.monotonic(), 'map_1', (0., 0., 0.))
     result = guard.restrict(obs, scan_ns=4_100_000_000, now_ns=4_180_000_000)
     assert result.raw_near_hits == 1
+
+
+@pytest.mark.parametrize('beams, clear', [({}, True), ({'0': .25}, False), ({'0': .30}, False),
+                                          ({'0': nan}, False), ({'20': .55}, False),
+                                          ({'20': .72}, True)])
+def test_untimed_stationary_pair_checks_only_current_measured_corridor(beams, clear):
+    guard = PostClearance(offset_m=(-.064, 0.), radius_m=.22)
+    scan = laser(0, **beams)
+    guard.add(scan, scan, poses=None, now_ns=4_010_000_000)
+    obs = initial_observation(time.monotonic(), 'map_1', (0., 0., 0.))
+    result = guard.restrict(obs, scan_ns=4_000_000_000, now_ns=4_020_000_000)
+    assert result.clearance is clear
+    assert result.raw_near_hits == int(0 < beams.get('0', 0) <= .30)
+    if '20' in beams:
+        assert scan.ranges[20] == beams['20']
+    assert not guard.fusion.frames
+    moving = guard.restrict(replace(obs, stopped=False), scan_ns=4_000_000_000,
+                            now_ns=4_030_000_000)
+    assert moving.clearance is (clear and beams != {'20': .72})
+    assert not guard.restrict(obs, scan_ns=4_000_000_000, now_ns=4_180_000_000).clearance

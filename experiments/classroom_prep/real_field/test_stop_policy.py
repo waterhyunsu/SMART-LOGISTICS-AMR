@@ -216,3 +216,37 @@ def test_post_filter_evidence_is_bound_to_exact_pair(reviewed, reports):
     for current in (base, replace(drive, post_filter_sha256='3' * 64),
                     replace(drive, body_profile_sha256='4' * 64)):
         assert observed().with_stop_evidence(current, filtered).stop_blockers() == ('drive_mismatch',)
+
+
+def test_demo_waiver_only_waives_absent_records(caplog, monkeypatch, reviewed):
+    import logging
+    from io import StringIO
+    from . import stop_policy
+
+    logger = logging.getLogger(stop_policy.__name__)
+    output = StringIO()
+    monkeypatch.setattr(logger, 'handlers', [logging.StreamHandler(output)])
+    monkeypatch.setattr(logger, 'propagate', False)
+    monkeypatch.setattr(logger, 'disabled', False)
+    caplog.set_level(logging.WARNING, logger=logger.name)
+    stop_blockers = stop_policy.stop_blockers
+    drive, evidence = reviewed
+    args = (None, None, drive, None)
+    expected = ('brake_unverified', 'comm_loss_unverified')
+    monkeypatch.delenv('demo_waiver', raising=False)
+    assert stop_blockers(*args) == expected
+    for value in ('OFF', '0', 'true', 'no'):
+        monkeypatch.setenv('demo_waiver', value)
+        assert stop_blockers(*args) == expected
+    stop_policy._log_demo_waiver.cache_clear()
+    for value in ('ON', '1'):
+        monkeypatch.setenv('demo_waiver', value)
+        assert not stop_blockers(*args)
+    for name in ('brake_report', 'command_loss_report', 'board_loss_report', 'reconnect_report'):
+        assert not stop_blockers(None, None, drive, replace(evidence, **{name: None}))
+        assert stop_blockers(None, None, drive, replace(evidence, **{name: 'invalid'}))
+    assert stop_blockers(False, None, drive, None)
+    assert stop_blockers(None, False, drive, None)
+    assert stop_blockers(None, None, drive, replace(evidence, environment='SIM')) == ('non_real_stop_evidence',)
+    assert output.getvalue().splitlines() == ['미확인 출발 승인 상태']
+    stop_policy._log_demo_waiver.cache_clear()

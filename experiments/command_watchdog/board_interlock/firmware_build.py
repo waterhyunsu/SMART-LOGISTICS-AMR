@@ -54,8 +54,10 @@ def apply_stop_profile(library, profile):
     # Keep the archived diagnostic image reproducible without a private source tree.
     for name in ('boot_observation.patch', 'stop_observation.patch'):
         subprocess.run(['git', 'apply', HERE / name], cwd=library, check=True)
-    if profile == 'guarded':
+    if profile in ('guarded', 'parked'):
         subprocess.run(['git', 'apply', HERE / 'stop_guard.patch'], cwd=library, check=True)
+    if profile == 'parked':
+        subprocess.run(['git', 'apply', HERE / 'parked_recheck.patch'], cwd=library, check=True)
 
 
 def build(opencr, dxl, out, cli, gcc, exercise=False, buttons=False, timer=False, settling=False,
@@ -140,8 +142,8 @@ def main():
                        help='build guarded XM430 timer and explicit host approval, no upload')
     parser.add_argument('--settling-trial', action='store_true',
                         help='offline ordinary-stop observation trial, requires --motor-timer')
-    parser.add_argument('--stop-profile', choices=('installed', 'guarded'),
-                        help='offline Dec 30 diagnostic image or guarded first stop observation')
+    parser.add_argument('--stop-profile', choices=('installed', 'guarded', 'parked'),
+                        help='offline diagnostic image, guarded stop, or guarded stop with one parked recheck')
     trial.add_argument('--button-trial', action='store_true',
                        help='compile SW1/SW2 inputs with an inert independent stop, offline only')
     trial.add_argument('--exercise-input', action='store_true',

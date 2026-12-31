@@ -11,6 +11,12 @@ VM에서 12/18~12/21 강의실 지도 화면을 확인할 때 쓴 도구다. **�
 
 지점 좌표는 **실측 전 임시값**이다. A·D가 실측 지점을 주면 그 값으로 바꾼다.
 
+## 강의실 물류 시연용 연결 준비
+
+- A는 [시연 설정](../../../ros2_ws/src/mission_manager/config/classroom_demo.yaml)을 별도 ROS 매개변수 파일로 사용한다. 두 칸을 감시하고 `/bag_slots`의 `std_msgs/msg/Int8MultiArray`를 구독한다. 1번·2번 칸 순서로 0은 빈 칸, 1은 적재, −1은 미확인이다. 도착 뒤 센서 상태와 휴대폰의 인계 확인이 모두 필요하다.
+- E는 [지점 미리보기](demo_targets.py)의 `classroom_layout(files, revision)`으로 실측 지도와 지점 인계를 대조한다. `files`는 D의 `FieldFiles`이고 `revision`은 확정한 지도 버전이다. HOME은 복귀용이고 주문은 S1·S2에서 G1·G2로만 받는다. 웹의 `waypoints_file`과 `map_file`에는 같은 `files.waypoints`와 `files.map_yaml`을 사용한다.
+- 목표는 키오스크 주문 → A의 계획·인계 판단 → `DispatchTicket` 순서로 준비한다. `preview_target(files, revision, ticket)`은 기존 목표와 지도 좌표를 대조한다. 실물 배선과 지점 좌표, 실제 목표 발송 연결은 미확인이다. 이 도구는 발송이나 승인을 하지 않는다.
+
 ## 실행 (저장소 루트)
 
 ```bash

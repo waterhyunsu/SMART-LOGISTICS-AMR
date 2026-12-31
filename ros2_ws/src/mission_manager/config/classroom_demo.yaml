@@ -1,0 +1,6 @@
+# Opt-in mission settings. The field publisher must provide both slot readings.
+mission_manager:
+  ros__parameters:
+    max_payload_bags: 2
+    monitor_bag_slots: true
+    bag_slot_topic: /bag_slots

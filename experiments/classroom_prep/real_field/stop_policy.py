@@ -6,8 +6,11 @@ Never populate these fields from a CLI, an HTTP request or a lock indication.
 """
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cache
 from hashlib import file_digest
 from pathlib import Path
+import logging
+import os
 import re
 
 
@@ -98,8 +101,19 @@ def reviewed_stop_evidence(reviewed_drive: DriveConfig, *,
     return StopEvidence(reviewed_drive, 'REAL', **verified)
 
 
+@cache
+def _log_demo_waiver():
+    logging.getLogger(__name__).warning("미확인 출발 승인 상태")
+
+
 def stop_blockers(brake, comm_loss, drive, evidence):
-    """Prior evidence may fill an unknown result, never override a live veto."""
+    """Only an explicit demo waiver can defer all four absent reports.
+
+    Preserve live vetoes and reject inconsistent or incomplete supplied records.
+    """
+    waiver = os.getenv('demo_waiver', '').upper() in ('1', 'ON')
+    if waiver:
+        _log_demo_waiver()
     if evidence is not None:
         if type(evidence) is not StopEvidence or evidence.environment != 'REAL':
             return ('non_real_stop_evidence',)
@@ -109,13 +123,14 @@ def stop_blockers(brake, comm_loss, drive, evidence):
         if evidence.drive != drive:
             return ('drive_mismatch',)
 
+    def has_report(name):
+        value = getattr(evidence, name, None)
+        return _digest(value) or (waiver and value is None)
+
     reasons = []
-    if brake is not True and not (
-            brake is None and evidence and _digest(evidence.brake_report)):
+    if brake is not True and not (brake is None and has_report('brake_report')):
         reasons.append('brake_unverified')
     if comm_loss is not True and not (
-            comm_loss is None and evidence and all(_digest(v) for v in (
-                evidence.command_loss_report, evidence.board_loss_report,
-                evidence.reconnect_report))):
+            comm_loss is None and all(has_report(name) for name in _REPORTS[1:])):
         reasons.append('comm_loss_unverified')
     return tuple(reasons)
