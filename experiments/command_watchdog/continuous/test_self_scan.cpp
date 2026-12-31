@@ -65,6 +65,50 @@ int main() {
     zero_min.ranges[45]=r;
     assert(split_scan(zero_min,early,true).obstacles.ranges[45]==r);
   }
+  // Diagnostic-only relay uses angular bands and preserves the raw input.
+  auto sample=raw;
+  sample.ranges.assign(360,2.f);
+  sample.ranges[56]=.158f;
+  sample.ranges[58]=.165f;
+  for (int mm=155; mm<=162; ++mm) {
+    auto scan=sample;
+    scan.ranges[305]=mm/1000.f;
+    const auto views=inspection_views(scan);
+    assert(std::isnan(views.obstacles.ranges[305]));
+    assert(std::isnan(views.visibility.ranges[305]));
+    assert(ros_input::scan(views.obstacles,false).raw_near_hits==0);
+    assert(scan.ranges[305]==mm/1000.f);
+  }
+  for (int mm=158; mm<=165; ++mm) {
+    auto scan=sample;
+    scan.ranges[56]=mm/1000.f;
+    const auto views=inspection_views(scan);
+    assert(std::isnan(views.obstacles.ranges[56]));
+    assert(std::isnan(views.visibility.ranges[56]));
+    assert(scan.ranges[56]==mm/1000.f);
+  }
+  for (float r : {.25f,.30f}) {
+    auto scan=sample;
+    scan.ranges[0]=r;
+    const auto views=inspection_views(scan);
+    assert(views.obstacles.ranges[0]==r);
+    assert(ros_input::scan(views.obstacles,false).raw_near_hits==1);
+  }
+  for (int i : {0,54,60,302,309,120,124}) {
+    auto scan=sample;
+    scan.ranges[i]=.160f;
+    assert(inspection_views(scan).obstacles.ranges[i]==.160f);
+  }
+  for (int i : {55,59,303,308}) {
+    auto scan=sample;
+    scan.ranges[i]=.166f;
+    assert(inspection_views(scan).obstacles.ranges[i]==.166f);
+  }
+  assert(front_post_candidate(-57.5,.150f) && front_post_candidate(-51.5,.165f));
+  assert(front_post_candidate(55.,.155f) && front_post_candidate(59.,.165f));
+  assert(!front_post_candidate(55.,.154f) && !front_post_candidate(-57.5,.149f));
+  assert(!front_post_candidate(-57.51,.155f) && !front_post_candidate(59.01,.155f));
+
   // Classroom profile with a synthetic, surveyed interior and post envelopes.
   // The under-range point and the second point in the pair remain unknown.
   std::istringstream survey("base_scan_mm_v2 -180 180 -190 190 "

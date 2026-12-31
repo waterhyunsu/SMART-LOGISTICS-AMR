@@ -40,6 +40,31 @@ struct PostViews {
   PostLaser visibility; // may only narrow free-space evidence
 };
 
+// Inspection has no measured body envelope. A band match is only a
+// diagnostic candidate: retain the original scan and mask its visibility.
+inline bool front_post_candidate(double degrees, float range) {
+  const bool left = degrees>=55. && degrees<=59. && range>=.155f;
+  const bool right = degrees>=-57.5 && degrees<=-51.5 && range>=.150f;
+  return (left || right) && range<=.165f;
+}
+
+inline PostViews inspection_views(const PostLaser &raw) {
+  ros_input::scan(raw,false);
+  PostViews out{raw,raw};
+  constexpr double turn=6.283185307179586;
+  const auto missing=std::numeric_limits<float>::quiet_NaN();
+  for (size_t i=0; i<raw.ranges.size(); ++i) {
+    const double angle=raw.angle_min+i*double(raw.angle_increment);
+    const double degrees=std::remainder(angle,turn)*360./turn;
+    if (front_post_candidate(degrees,raw.ranges[i])) {
+      out.obstacles.ranges[i]=missing;
+      out.visibility.ranges[i]=missing;
+    }
+  }
+  ros_input::scan(out.obstacles,false);
+  return out;
+}
+
 inline PostViews split_scan(const PostLaser & raw, const SelfGeometry & model,
                             bool exclude_posts=false) {
   ros_input::scan(raw,false); // validate frame, stamp and metadata, never grant coverage
