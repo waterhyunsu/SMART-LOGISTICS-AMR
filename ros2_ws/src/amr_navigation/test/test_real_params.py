@@ -65,6 +65,8 @@ def test_shipped_overrides_pass_every_invariant(base, overrides):
     (('controller_server', 'FollowPath', 'rotate_to_heading_angular_vel'), .4, 'speed'),
     (('controller_server', 'FollowPath', 'min_approach_linear_velocity'), .04, 'speed'),
     (('controller_server', 'progress_checker', 'required_movement_radius'), .5, 'progress'),
+    (('controller_server', 'progress_checker', 'required_movement_radius'), .08, 'final turn'),
+    (('controller_server', 'progress_checker', 'required_movement_angle'), .7, 'final turn'),
     (('planner_server', 'GridBased', 'allow_unknown'), True, 'known cells'),
     (('global_costmap', 'track_unknown_space'), False, 'known cells'),
     (('planner_server', 'GridBased', 'tolerance'), .5, 'tolerance'),
@@ -132,3 +134,14 @@ def test_cannot_silently_ignore_launch_remaps(base, overrides):
     overrides['remaps'] = {'docking_server': {'cmd_vel': 'cmd_vel_nav'}}
     with pytest.raises(ValueError, match='remaps require launch'):
         real_params.build(base, overrides)
+
+
+def test_final_turn_tree_must_exist_on_this_machine(base, overrides, tmp_path):
+    merged = real_params.build(base, overrides)
+    with pytest.raises(ValueError, match='not found'):
+        real_params.use_final_turn_tree(merged, tmp_path)
+    tree = tmp_path / 'behavior_trees' / real_params.TREE
+    tree.parent.mkdir()
+    tree.write_text('<root/>')
+    real_params.use_final_turn_tree(merged, tmp_path)
+    assert merged['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml'] == str(tree)

@@ -18,6 +18,7 @@ if not OVERRIDES.is_file():
 
 STAMPED_NODES = ('controller_server', 'behavior_server', 'velocity_smoother',
                  'collision_monitor', 'docking_server')
+TREE = 'navigate_w_replanning_only_if_path_becomes_invalid.xml'
 COSTMAPS = ('local_costmap', 'global_costmap')
 # Offline continuous-drive envelope only. The field driver's stricter gates still apply.
 GUARD_MAX_LINEAR, GUARD_MAX_ANGULAR = .03, .10
@@ -59,6 +60,21 @@ def build(base, overrides):
     for values in nodes.values():
         values.update(overrides.get('common', {}))
     check(params)
+    return params
+
+
+def use_final_turn_tree(params, share):
+    """Point NavigateToPose at the stock tree that replans only on a blocked path.
+
+    The default tree replans at 1 Hz. Every new path clears RPP's and the goal
+    checker's reached-position latch, so AMCL jitter around 5 cm can reverse the
+    180 degree final turn. It also spins or backs up after a controller failure,
+    outside the locked FollowPath controller.
+    """
+    tree = Path(share) / 'behavior_trees' / TREE
+    if not tree.is_file():
+        raise ValueError(f'behavior tree not found: {tree}')
+    dict(_walk(params))['bt_navigator']['default_nav_to_pose_bt_xml'] = str(tree)
     return params
 
 
@@ -127,6 +143,11 @@ def _check_velocities(nodes):
             or not _positive(progress.get('required_movement_radius'), speed * seconds)
             or not _positive(progress.get('required_movement_angle'), turn * seconds)):
         raise ValueError('controller_server: unreachable progress_checker thresholds')
+    # Slow approach hands over to in-place rotation with neither threshold met.
+    # A false stall there ends FollowPath and locks the single-goal controller.
+    if (progress['required_movement_radius'] / follow['min_approach_linear_velocity']
+            + progress['required_movement_angle'] / turn) >= seconds:
+        raise ValueError('controller_server: progress_checker can expire at the final turn')
     behavior = nodes['behavior_server']
     maximum = behavior.get('max_rotational_vel')
     if not _positive(maximum, angular) or not _positive(behavior.get('min_rotational_vel'), maximum):
@@ -176,6 +197,9 @@ def main():
     if any((directory / '.git').exists() for directory in args.output.resolve().parents):
         raise SystemExit('write the generated REAL parameters outside the repository')
     merged = build(yaml.safe_load(args.base.read_text()), yaml.safe_load(args.overrides.read_text()))
+    # The tree path is absolute. Generate on the machine that runs Nav2.
+    from ament_index_python.packages import get_package_share_directory
+    use_final_turn_tree(merged, get_package_share_directory('nav2_bt_navigator'))
     with args.output.open('x') as out:
         yaml.safe_dump(merged, out, sort_keys=False)
     print(args.output)

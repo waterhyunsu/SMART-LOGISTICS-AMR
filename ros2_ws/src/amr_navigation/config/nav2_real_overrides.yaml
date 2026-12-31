@@ -20,9 +20,11 @@ nodes:
     progress_checker:
       # 회전도 진행으로 센다. 정차 방향을 맞추는 제자리 회전이 정체로 판정되지 않게.
       plugin: nav2_controller::PoseProgressChecker
-      # 0.03 m/s로 10초간 이동 가능한 최대 거리는 0.30 m다. 실측 후 조정한다.
-      required_movement_radius: 0.08
-      required_movement_angle: 0.5
+      # 도착 직전에는 0.01 m/s로 접근하다가 0.10 rad/s 회전으로 바뀐다. 두 기준을 모두
+      # 못 채운 채 이어지는 최악은 0.04/0.01 + 0.25/0.10 = 6.5초로 10초 안이다.
+      # 이전 값 0.08/0.5는 13초라, 도착 회전 중 정체로 판정돼 LockedRPP가 잠겼다.
+      required_movement_radius: 0.04
+      required_movement_angle: 0.25
       movement_time_allowance: 10.0
     general_goal_checker:
       plugin: nav2_controller::SimpleGoalChecker
@@ -41,6 +43,10 @@ nodes:
       regulated_linear_scaling_min_speed: 0.02
       min_approach_linear_velocity: 0.01
       stateful: true
+  bt_navigator:
+    # 기본 20ms는 CPU가 바쁠 때 계획·추종 서버의 수락을 놓쳐 목표 전체를 중단한다.
+    # 공항 SIM의 주행 트리와 같은 100ms를 쓴다.
+    default_server_timeout: 100
   behavior_server:
     enable_stamped_cmd_vel: true
     max_rotational_vel: 0.10
