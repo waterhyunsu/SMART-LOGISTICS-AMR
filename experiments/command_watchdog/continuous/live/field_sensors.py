@@ -125,7 +125,7 @@ def sensor_session(node, *, relay=None):
             driver = LIDAR
             if relay is not None:
                 exe, profile = relay
-                command = (f'/proc/self/fd/{exe}', f'/proc/self/fd/{profile}',
+                command = (f'/proc/self/fd/{exe}', f'/proc/self/fd/{profile}', '--exclude-posts',
                            '--ros-args', '-r', '/moveit/body_scan:=/scan')
                 children.append(stack.enter_context(_child(command, pass_fds=relay)))
                 driver += ('-r', '/scan:=/moveit/scan_raw')

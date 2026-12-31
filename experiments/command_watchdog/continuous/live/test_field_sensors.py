@@ -73,7 +73,7 @@ def rig(monkeypatch):
         assert kwargs['start_new_session'] and kwargs['stdin'] == sensors.subprocess.DEVNULL
         assert 'ttyACM' not in str(command) and 'turtlebot3_ros' not in str(command)
         if command[0].startswith('/proc/self/fd/'):
-            assert command == ('/proc/self/fd/11', '/proc/self/fd/12',
+            assert command == ('/proc/self/fd/11', '/proc/self/fd/12', '--exclude-posts',
                                '--ros-args', '-r', '/moveit/body_scan:=/scan')
             assert kwargs['pass_fds'] == (11, 12)
             publish('/scan', 3, sensors.RELAY_SENSORS)

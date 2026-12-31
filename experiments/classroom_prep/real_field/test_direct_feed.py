@@ -266,3 +266,40 @@ def test_raw_feed_without_relay_keeps_independent_verdict(live):
     feed, *_ = live
     obs = initial_observation(4., 'map', (0., 0., 0.))
     assert feed.restrict_posts(obs) is obs
+
+
+@pytest.mark.parametrize('state', ['stationary', 'gap', 'moving', 'wrong_source', 'cruise', 'shadow', 'jump'])
+def test_untimed_sweep_requires_matching_odom_history(live, state):
+    from copy import deepcopy
+    from .test_navigation import initial_observation
+
+    feed, *_ = live
+    feed.track_posts(b'v'*16, raw_gid=b'r'*16, offset_m=(-.064, 0.), radius_m=.22)
+    t = WALL+10*MS
+    body = messages(t)['/scan']
+    body.scan_time = .04
+    body.time_increment = .0001
+    from dataclasses import replace
+    obs = initial_observation(4., 'map', (0., 0., 0.))
+    if state in ('cruise', 'shadow', 'jump'):
+        obs = replace(obs, stopped=False)
+    feed.scanned(body)
+    view = deepcopy(body)
+    if state == 'shadow':
+        view.ranges[180] = float('nan')  # angle_min is -pi
+    feed.views.append(view)
+    for dt in (-45, -20, 0, 10):
+        if state == 'gap' and dt == -45:
+            continue
+        odom = messages(t+dt*MS)['/odom']
+        if not obs.stopped:
+            odom.twist.twist.linear.x = .02
+            odom.pose.pose.position.x = (dt+45)*.00002
+        if state == 'jump' and dt == -20:
+            odom.pose.pose.position.x += .1
+        if state == 'moving' and dt == -20:
+            odom.twist.twist.linear.x = .01
+        gid = b'x'*16 if state == 'wrong_source' and dt == -20 else obs.odom_gid
+        feed.paired(odom, gid, 4.)
+    assert feed.restrict_posts(obs).clearance is (state in ('stationary', 'cruise'))
+    assert not feed.posts.fusion.frames

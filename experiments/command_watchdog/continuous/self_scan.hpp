@@ -40,7 +40,8 @@ struct PostViews {
   PostLaser visibility; // may only narrow free-space evidence
 };
 
-inline PostViews split_scan(const PostLaser & raw, const SelfGeometry & model) {
+inline PostViews split_scan(const PostLaser & raw, const SelfGeometry & model,
+                            bool exclude_posts=false) {
   ros_input::scan(raw,false); // validate frame, stamp and metadata, never grant coverage
   const double step=raw.angle_increment;
   constexpr double turn=6.283185307179586;
@@ -95,9 +96,11 @@ inline PostViews split_scan(const PostLaser & raw, const SelfGeometry & model) {
     if (!valid) out.visibility.ranges[i]=missing;
     if (model.occluded(angle)) {
       out.visibility.ranges[i]=missing;
-      if ((r>0 && r<=.30f && classroom_hit(angle,r)) ||
-          (valid && r>.16f && r<=.30f && isolated(i) && interior(angle,r) &&
-           model.is_self(angle,r)))
+      if (!exclude_posts) continue;
+      const bool self = model.classroom_bands
+          ? classroom_hit(angle,r)
+          : valid && r>.16f && r<=.30f && isolated(i) && interior(angle,r) && model.is_self(angle,r);
+      if (self)
         out.obstacles.ranges[i]=missing;
     } else if (valid) {
       direct=true;
